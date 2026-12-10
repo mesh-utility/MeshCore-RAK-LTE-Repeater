@@ -1,4 +1,7 @@
 #include "MyMesh.h"
+#ifdef LTE_CHECKIN
+#include "lte/LteCheckin.h"
+#endif
 #include <algorithm>
 #include <helpers/sensors/LPPDataHelpers.h>
 #include <helpers/UTF8Helpers.h>
@@ -870,7 +873,7 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
       if (is_retry) {
         *reply = 0;
       } else {
-        handleCommand(sender_timestamp, command, reply);
+        handleCommand(sender_timestamp, command, reply, client);
       }
       int text_len = strlen(reply);
       if (text_len > 0) {
@@ -1061,6 +1064,11 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   _prefs.advert_loc_policy = ADVERT_LOC_PREFS;
 
   _prefs.adc_multiplier = 0.0f; // 0.0f means use default board multiplier
+
+#ifdef POWERSAVING_DEFAULT_ON
+  // Before loadPrefs() in begin(), so a saved pwr_sav_en still wins.
+  _prefs.powersaving_enabled = 1;
+#endif
 
 #if defined(USE_SX1262) || defined(USE_SX1268)
 #ifdef SX126X_RX_BOOSTED_GAIN
@@ -1331,7 +1339,10 @@ void MyMesh::clearStats() {
   ((SimpleMeshTables *)getTables())->resetStats();
 }
 
-void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply) {
+void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply, ClientInfo* sender) {
+#ifndef LTE_CHECKIN
+  (void)sender;
+#endif
   if (region_load_active) {
     if (StrHelper::isBlank(command)) {  // empty/blank line, signal to terminate 'load' operation
       region_map = temp_map;  // copy over the temp instance as new current map
@@ -1373,6 +1384,16 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
     reply += 3;
     command += 3;
   }
+
+#ifdef LTE_CHECKIN
+  // Remote text CLI is already admin-gated in onPeerDataRecv. Reject LTE
+  // commands again here so a non-admin sender cannot reach them if another
+  // path calls handleCommand. USB serial passes a null sender.
+  if (sender != NULL && !sender->isAdmin() && lteCheckinIsCli(command)) {
+    strcpy(reply, "Err - admin only");
+    return;
+  }
+#endif
 
   // handle ACL related commands
   if (memcmp(command, "setperm ", 8) == 0) {   // format:  setperm {pubkey-hex} {permissions-int8}
@@ -1417,8 +1438,17 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
       sendNodeDiscoverReq();
       strcpy(reply, "OK - Discover sent");
     }
-  } else{
+  } else {
+#ifdef LTE_CHECKIN
+    // Mesh sender, or the dashboard worker path (queueCli sets the flag around gExec).
+    {
+      bool remote = (sender != NULL) || lteCheckinWorkerCli();
+      if (!lteCheckinHandleCli(command, reply, remote))
+        _cli.handleCommand(sender_timestamp, command, reply);  // common CLI commands
+    }
+#else
     _cli.handleCommand(sender_timestamp, command, reply);  // common CLI commands
+#endif
   }
 }
 

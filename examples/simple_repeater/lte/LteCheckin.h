@@ -1,0 +1,27 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(LTE_CHECKIN) && LTE_CHECKIN
+
+class Adafruit_LittleFS;
+namespace mesh { class MainBoard; }
+
+void lteCheckinBegin(Adafruit_LittleFS* fs, const char* meshVersion);
+void lteCheckinLoop(mesh::MainBoard& board);
+// True while a modem session must not sleep (PWRKEY pulse, AT, HTTP, SMS exchange).
+// False in periodic idle and in SMS eDRX listen, where RI or UART RX wakes the core.
+bool lteCheckinActive();
+// Returns true when the line was an LTE CLI command (handled or rejected).
+// remote: mesh admin or a dashboard "cli" job. USB serial passes false.
+bool lteCheckinHandleCli(char* command, char* reply, bool remote);
+// "lte", "lte ...", "get lte...", or "set lte...."
+bool lteCheckinIsCli(const char* command);
+// True while a dashboard cli job is inside the executor (sender is NULL there).
+bool lteCheckinWorkerCli();
+void lteCheckinSetExecutor(void (*fn)(char* cmd, char* reply));
+// Blocking modem power-off for SYSTEMOFF. Bounded. Already-off is a no-pulse.
+void lteCheckinShutdownModem();
+
+#endif

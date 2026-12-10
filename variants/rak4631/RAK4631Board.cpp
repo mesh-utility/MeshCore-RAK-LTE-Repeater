@@ -25,7 +25,16 @@ const PowerMgtConfig power_config = {
   .voltage_bootlock = PWRMGT_VOLTAGE_BOOTLOCK
 };
 
+#ifdef LTE_CHECKIN
+// examples/simple_repeater/lte/LteCheckin.cpp — only the LTE repeater links it.
+void lteCheckinShutdownModem();
+#endif
+
 void RAK4631Board::initiateShutdown(uint8_t reason) {
+#ifdef LTE_CHECKIN
+  // QPOWD / PWRKEY, then WB_IO2 low, while UART and millis still run.
+  lteCheckinShutdownModem();
+#endif
   // Disable LoRa module power before shutdown
   digitalWrite(SX126X_POWER_EN, LOW);
 

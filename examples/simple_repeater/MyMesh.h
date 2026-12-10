@@ -236,7 +236,9 @@ public:
   void saveIdentity(const mesh::LocalIdentity& new_id) override;
   void clearStats() override;
 
-  void handleCommand(uint32_t sender_timestamp, char* command, char* reply);
+  // sender is null for USB/ethernet serial. Mesh text CLI passes the client.
+  // Default keeps existing call sites. The LTE build uses it for the admin gate.
+  void handleCommand(uint32_t sender_timestamp, char* command, char* reply, ClientInfo* sender = nullptr);
   void loop();
 
 #if defined(WITH_BRIDGE)

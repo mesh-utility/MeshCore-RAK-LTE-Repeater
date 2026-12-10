@@ -3,6 +3,10 @@
 
 #include "MyMesh.h"
 
+#ifdef LTE_CHECKIN
+  #include "lte/LteCheckin.h"
+#endif
+
 #ifdef ETHERNET_ENABLED
   #define ETHERNET_CLI_BANNER "MeshCore Repeater CLI"
   #include <helpers/nrf52/EthernetCLI.h>
@@ -100,6 +104,14 @@ void setup() {
   sensors.begin();
 
   the_mesh.begin(fs);
+
+#ifdef LTE_CHECKIN
+  lteCheckinSetExecutor([](char* cmd, char* reply) {
+    // Sender stays null. lteCheckinWorkerCli() marks the dashboard path remote.
+    the_mesh.handleCommand(0, cmd, reply);
+  });
+  lteCheckinBegin(fs, FIRMWARE_VERSION);
+#endif
 
 #ifdef DISPLAY_CLASS
   ui_task.begin(the_mesh.getNodePrefs(), FIRMWARE_BUILD_DATE, FIRMWARE_VERSION, "< Repeater >");
@@ -200,7 +212,14 @@ void loop() {
 #ifdef HAS_EXTERNAL_WATCHDOG
   external_watchdog.loop();
 #endif
-  if (the_mesh.getNodePrefs()->powersaving_enabled && !the_mesh.hasPendingWork()) {
+#ifdef LTE_CHECKIN
+  lteCheckinLoop(board);
+#endif
+  if (the_mesh.getNodePrefs()->powersaving_enabled && !the_mesh.hasPendingWork()
+#ifdef LTE_CHECKIN
+      && !lteCheckinActive()
+#endif
+  ) {
 #if defined(NRF52_PLATFORM)
     board.sleep(0); // nrf ignores seconds param, sleeps whenever possible
 #else

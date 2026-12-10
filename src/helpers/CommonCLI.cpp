@@ -290,6 +290,16 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
       sprintf(reply, "File system erase: %s", s ? "OK" : "Err");
     } else if (memcmp(command, "ver", 3) == 0) {
       sprintf(reply, "%s (Build: %s)", _callbacks->getFirmwareVer(), _callbacks->getBuildDate());
+#ifdef FORK_BUILD_ID
+      {
+        // Serial and mesh CLI replies are 160 bytes. Skip the suffix if it
+        // would not fit. Envs that do not define FORK_BUILD_ID stay unchanged.
+        const char* id = FORK_BUILD_ID;
+        size_t n = strlen(reply);
+        size_t idn = id ? strlen(id) : 0;
+        if (idn && n + 7 + idn < 160) snprintf(reply + n, 160 - n, " build %s", id);
+      }
+#endif
     } else if (memcmp(command, "board", 5) == 0) {
       sprintf(reply, "%s", _board->getManufacturerName());
     } else if (strcmp(command, "power") == 0) {
