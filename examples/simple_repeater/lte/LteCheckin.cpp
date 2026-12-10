@@ -278,13 +278,27 @@ static bool configured() {
   return true;
 }
 
-static bool lteBusy() {
+// One word for `lte status` run= and every busy check. Ignores a stale gBench
+// once the phase is Idle. Listening (SMS build) reports checkin so it stays busy.
+static const char* busyWord() {
 #if defined(LTE_OTA) && LTE_OTA
-  if (lteOtaBusy()) return true;
-  if (gOtaHold && gPhase == Phase::Idle) return true;
+  if (lteOtaBusy()) return "ota";
 #endif
-  return gPhase != Phase::Idle;
+  if (gPhase == Phase::Shutting) return "shutdown";
+#if defined(LTE_OTA) && LTE_OTA
+  if (gOtaHold && gPhase == Phase::Idle) return "hold";
+#endif
+  if (gPhase == Phase::Idle) return "-";
+  if (gPhase == Phase::Bench || gPhase == Phase::Powering || gBench != BenchKind::None) {
+    if (gBench == BenchKind::Test || gBench == BenchKind::TestScan) return "test";
+    if (gBench == BenchKind::Gps) return "gps";
+    if (gBench == BenchKind::At) return "at";
+    if (gPhase == Phase::Bench) return "at";
+  }
+  return "checkin";
 }
+
+static bool lteBusy() { return strcmp(busyWord(), "-") != 0; }
 
 static uint32_t nextBackoffMs() {
   uint32_t cap = gInterval * 1000UL;
@@ -2674,13 +2688,7 @@ static const char* modeName() {
   return "periodic";
 }
 
-static const char* runName() {
-  if (gBench == BenchKind::Test || gBench == BenchKind::TestScan) return "test";
-  if (gBench == BenchKind::Gps) return "gps";
-  if (gBench == BenchKind::At) return "at";
-  if (gGoal == Goal::Checkin && gPhase != Phase::Idle) return "checkin";
-  return "-";
-}
+static const char* runName() { return busyWord(); }
 
 static const char* modemName() {
   if (gPhase == Phase::Shutting) return "shutting";
@@ -2706,9 +2714,11 @@ static void printLteHelp() {
 #if defined(LTE_OTA) && LTE_OTA
   Serial.println("  lte help [2|3]    short command pages");
   Serial.println("  lte update check|start|status|abort|clear|local [sha256] [ufs-name]");
+  Serial.println("  lte update local      serial only; skips the ed25519 signature");
   Serial.println("  lte ufs put|ls|rm serial only (bench). put: lte ufs put <name> <size>");
   Serial.println("  get/set lte.ota.url   https manifest (empty clears)");
   Serial.println("  get/set lte.ota.minv  OTA battery gate 3300..4300 (default 3900)");
+  Serial.println("  get/set lte.ota.pubkey  64 hex ed25519; get shows 8; - or none clears");
 #else
   Serial.println("  lte help [2]      short command pages");
 #endif
@@ -2831,6 +2841,8 @@ static void printLteStatus() {
   }
   Serial.print("  modem: ");
   Serial.println(mst);
+  Serial.print("  run: ");
+  Serial.println(runName());
   Serial.print("  csq: ");
   Serial.print(gCsq);
   Serial.print("  imei: ");
@@ -3151,6 +3163,31 @@ uint16_t lteBridgeForceBatt(mesh::MainBoard* board) {
   return gLastMv;
 }
 bool lteBridgePhaseIdle() { return gPhase == Phase::Idle; }
+const char* lteBridgeBusyWord() { return busyWord(); }
+void lteBridgeReleaseIdle() {
+#if defined(LTE_OTA) && LTE_OTA
+  // Idle AT session: leave the modem powered and hold it the way `lte ufs put` does.
+  if (atIdle() && gAtPending[0] == 0) {
+    gBench = BenchKind::None;
+    gBenchStep = 0;
+    gAtPending[0] = 0;
+    gAwait = false;
+    gGoal = Goal::None;
+    gPhase = Phase::Idle;
+    gOtaHold = true;
+    gOtaHoldUntil = millis() + 180000UL;
+    Serial.println("lte at: released, modem held");
+    return;
+  }
+  // Expired or otherwise unneeded hold: do not power the modem off under the next command.
+  if (gOtaHold && gPhase == Phase::Idle && !lteOtaBusy() && gBench == BenchKind::None) {
+    gOtaHold = true;
+    gOtaHoldUntil = millis() + 180000UL;
+  }
+#else
+  (void)0;
+#endif
+}
 void lteBridgeLastBegin(const char* kind, const char* head) { lastBegin(kind, head); }
 void lteBridgeLastAdd(const char* line) { lastBodyAdd(line); }
 bool lteBridgeSaveCfg() { return saveCfg(); }

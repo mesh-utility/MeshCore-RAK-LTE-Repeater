@@ -10,14 +10,18 @@ Flow:
   lte ufs put ota.bin <size>
   on `ufs: CONNECT` send 1024-byte blocks and wait for each 'A'
   on `ufs: CONNECT noack` send 256-byte blocks with a short sleep
-  check `ufs: done <size> <xor>`
-  unless --no-flash: `lte update local <sha256>` and follow status until the
-  port disappears (the flasher resets the chip)
+  check `ufs: done <size> <xor16hex>`
+  unless --no-flash: `lte update local <sha256>` (retries `Err - lte busy`
+  for up to 30 s) and follows status until the flasher resets the chip.
+  After the port vanishes, any /dev/ttyACM* is polled for up to 10 min,
+  `lte update status` is printed once, and the script stops.
 
-Commands are sent with CR only. Every received line is printed.
+Commands are sent with CR only. A stray `Unknown command` from an empty
+line is printed and ignored. Every other received line is printed.
 """
 
 import argparse
+import glob
 import hashlib
 import os
 import select
@@ -40,6 +44,10 @@ def quectel_xor16(data):
     if i < n:
         x ^= data[i] << 8
     return x & 0xFFFF
+
+
+class PortGone(Exception):
+    pass
 
 
 class Port:
@@ -87,15 +95,15 @@ class Port:
         try:
             r, _, _ = select.select([self.fd], [], [], timeout)
         except OSError as e:
-            raise SystemExit("port disappeared: %s (re-open and run: lte update status)" % e)
+            raise PortGone("port disappeared: %s" % e)
         if not r:
             return b""
         try:
             chunk = os.read(self.fd, 4096)
         except OSError as e:
-            raise SystemExit("port disappeared: %s (re-open and run: lte update status)" % e)
+            raise PortGone("port disappeared: %s" % e)
         if chunk == b"":
-            raise SystemExit("port closed (re-open and run: lte update status)")
+            raise PortGone("port closed")
         return chunk
 
     def lines(self, timeout):
@@ -129,12 +137,16 @@ class Port:
                 except Exception:
                     text = repr(raw)
                 print(text, flush=True)
+                # A blank CR is an empty CLI line and comes back as this.
+                if "Unknown command" in text:
+                    continue
                 yield text
             if time.time() >= deadline:
                 return
 
 
 def send_cmd(port, cmd):
+    # CR only. LF would be a second, empty command ("Unknown command").
     print(">> " + cmd, flush=True)
     port.write(cmd.encode("ascii") + b"\r")
 
@@ -230,6 +242,118 @@ def wait_done(port, size, xor_expect):
     raise SystemExit("no ufs: done")
 
 
+def reply_of(lines):
+    last = None
+    for line in lines:
+        if "->" in line:
+            last = line.split("->", 1)[1].strip()
+    return last
+
+
+def phase_of(reply):
+    if not reply:
+        return ""
+    head = reply.split("|", 1)[0].strip()
+    if not head:
+        return ""
+    return head.split(" ", 1)[0].lower()
+
+
+def send_local(port, digest):
+    """Retry while the modem hold or an AT session is still releasing."""
+    deadline = time.time() + 30
+    while True:
+        send_cmd(port, "lte update local " + digest)
+        last = reply_of(port.lines(4))
+        if last and last.startswith("Err - lte busy"):
+            if time.time() >= deadline:
+                raise SystemExit("lte update local stayed busy")
+            print("busy, retry in 2 s", flush=True)
+            time.sleep(2)
+            continue
+        if not last:
+            if time.time() >= deadline:
+                raise SystemExit("no reply to lte update local")
+            time.sleep(2)
+            continue
+        print("local reply: " + last, flush=True)
+        if last.startswith("Err -"):
+            raise SystemExit(last)
+        return
+
+
+def open_any_acm(old, seconds):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        found = sorted(glob.glob("/dev/ttyACM*"))
+        order = [p for p in found if p != old] + [p for p in found if p == old]
+        for path in order:
+            try:
+                return path, Port(path)
+            except OSError:
+                continue
+        time.sleep(1)
+    return None, None
+
+
+def reconnect_status(old):
+    print("port dropped; polling /dev/ttyACM* for up to 10 min", flush=True)
+    path, port = open_any_acm(old, 600)
+    if port is None:
+        raise SystemExit("no /dev/ttyACM* within 10 min")
+    try:
+        final = None
+        deadline = time.time() + 90
+        while time.time() < deadline and not final:
+            try:
+                send_cmd(port, "lte update status")
+                final = reply_of(port.lines(5))
+            except PortGone:
+                final = None
+                break
+            if not final:
+                time.sleep(1)
+        if not final:
+            raise SystemExit("reconnected on %s but lte update status did not answer" % path)
+        print(final, flush=True)
+    finally:
+        port.close()
+
+
+def follow_status(port, path):
+    """Poll until a terminal phase or the flasher drops the port, then stop."""
+    deadline = time.time() + 30 * 60
+    while time.time() < deadline:
+        try:
+            send_cmd(port, "lte update status")
+            reply = reply_of(port.lines(3))
+        except PortGone as e:
+            print(str(e), flush=True)
+            reconnect_status(path)
+            return
+        phase = phase_of(reply)
+        if phase == "err" or (reply and "update: err" in reply):
+            print(reply, flush=True)
+            return
+        if phase == "flashing" or (reply and "flashing" in reply):
+            print("flasher entered; waiting for the port to drop", flush=True)
+            drop_at = time.time() + 180
+            while time.time() < drop_at:
+                try:
+                    for _line in port.lines(1):
+                        pass
+                except PortGone as e:
+                    print(str(e), flush=True)
+                    reconnect_status(path)
+                    return
+            continue
+        if phase == "done":
+            print(reply, flush=True)
+            return
+        time.sleep(1)
+    print("still up after 30 min. re-open the port and run: lte update status", flush=True)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--port", required=True, help="USB CDC, e.g. /dev/ttyACM0")
@@ -263,22 +387,10 @@ def main():
             print("upload ok (--no-flash). sha256 %s" % digest, flush=True)
             return
 
-        send_cmd(port, "lte update local " + digest)
-        for _line in port.lines(2):
-            pass
-        # Follow until the flasher resets and the CDC port goes away.
-        deadline = time.time() + 30 * 60
-        while time.time() < deadline:
-            send_cmd(port, "lte update status")
-            try:
-                for line in port.lines(3):
-                    if "->" in line and "flashing" in line:
-                        print("flasher entered; waiting for the port to drop", flush=True)
-            except SystemExit as e:
-                print(str(e), flush=True)
-                return
-            time.sleep(1)
-        print("still up after 30 min. re-open the port and run: lte update status", flush=True)
+        send_local(port, digest)
+        follow_status(port, args.port)
+    except PortGone as e:
+        raise SystemExit(str(e))
     finally:
         port.close()
 

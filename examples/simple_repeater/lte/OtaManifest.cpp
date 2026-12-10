@@ -1,0 +1,224 @@
+#include "OtaManifest.h"
+
+#include <ed_25519.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const uint32_t kMinExclusive = 4096u;
+static const uint32_t kMaxSize = 0xC7000u;
+
+static int hexNibble(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+bool otaHexToBytes(const char* hex, uint8_t* out, size_t n) {
+  if (n == 0) return true;
+  if (!hex || !out) return false;
+  for (size_t i = 0; i < n; i++) {
+    if (hexNibble(hex[i * 2]) < 0 || hexNibble(hex[i * 2 + 1]) < 0) return false;
+  }
+  if (hex[n * 2] != 0) return false;
+  for (size_t i = 0; i < n; i++) {
+    int hi = hexNibble(hex[i * 2]);
+    int lo = hexNibble(hex[i * 2 + 1]);
+    out[i] = (uint8_t)((hi << 4) | lo);
+  }
+  return true;
+}
+
+static void setWhy(const char** why, const char* s) {
+  if (why) *why = s;
+}
+
+static bool copyTok(char* dst, size_t cap, const char* s, size_t n) {
+  if (!dst || n + 1 > cap) return false;
+  if (n) memcpy(dst, s, n);
+  dst[n] = 0;
+  return true;
+}
+
+static bool hexLower(const char* s, size_t n, char* dst, size_t dstCap) {
+  if (n + 1 > dstCap) return false;
+  for (size_t i = 0; i < n; i++) {
+    char c = s[i];
+    if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');
+    if (hexNibble(c) < 0) return false;
+    dst[i] = c;
+  }
+  dst[n] = 0;
+  return true;
+}
+
+static bool urlOk(const char* u) {
+  if (!u || strncmp(u, "https://", 8) != 0) return false;
+  size_t n = strlen(u);
+  if (n < 12 || n >= 200) return false;
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)u[i];
+    if (c <= 32 || c >= 127 || c == '"') return false;
+  }
+  return true;
+}
+
+bool otaManifestParse(const char* text, size_t len, OtaManifest* out, const char** why) {
+  setWhy(why, "manifest");
+  if (!text || !out) return false;
+  memset(out, 0, sizeof(*out));
+  bool gotB = false, gotV = false, gotS = false, gotH = false, gotU = false;
+  size_t i = 0;
+  while (i < len) {
+    size_t start = i;
+    while (i < len && text[i] != '\n') i++;
+    size_t end = i;
+    if (i < len && text[i] == '\n') i++;
+    if (end > start && text[end - 1] == '\r') end--;
+    while (start < end && (text[start] == ' ' || text[start] == '\t')) start++;
+    while (end > start && (text[end - 1] == ' ' || text[end - 1] == '\t')) end--;
+    if (start >= end || text[start] == '#') continue;
+    size_t eq = start;
+    while (eq < end && text[eq] != '=') eq++;
+    if (eq >= end) continue;
+    size_t keyEnd = eq;
+    while (keyEnd > start && (text[keyEnd - 1] == ' ' || text[keyEnd - 1] == '\t')) keyEnd--;
+    size_t val = eq + 1;
+    while (val < end && (text[val] == ' ' || text[val] == '\t')) val++;
+    char key[24];
+    if (keyEnd < start || keyEnd - start >= sizeof(key)) continue;
+    memcpy(key, text + start, keyEnd - start);
+    key[keyEnd - start] = 0;
+    const char* vs = text + val;
+    size_t vn = end - val;
+    char tmp[220];
+    if (vn >= sizeof(tmp)) {
+      if (strcmp(key, "url") == 0) {
+        setWhy(why, "url");
+        return false;
+      }
+      if (strcmp(key, "sig") == 0) {
+        setWhy(why, "sig");
+        return false;
+      }
+      if (strcmp(key, "board") == 0 || strcmp(key, "version") == 0 || strcmp(key, "build") == 0 ||
+          strcmp(key, "sha256") == 0) {
+        setWhy(why, strcmp(key, "sha256") == 0 ? "sha" : key);
+        return false;
+      }
+      continue;
+    }
+    memcpy(tmp, vs, vn);
+    tmp[vn] = 0;
+    if (strcmp(key, "board") == 0) {
+      if (tmp[0] == 0 || !copyTok(out->board, sizeof(out->board), tmp, strlen(tmp))) {
+        setWhy(why, "board");
+        return false;
+      }
+      gotB = true;
+    } else if (strcmp(key, "version") == 0) {
+      size_t n = strlen(tmp);
+      if (n == 0 || n > 31 || !copyTok(out->version, sizeof(out->version), tmp, n)) {
+        setWhy(why, "version");
+        return false;
+      }
+      gotV = true;
+    } else if (strcmp(key, "build") == 0) {
+      size_t n = strlen(tmp);
+      if (n > 23 || !copyTok(out->build, sizeof(out->build), tmp, n)) {
+        setWhy(why, "build");
+        return false;
+      }
+    } else if (strcmp(key, "size") == 0) {
+      char* e = nullptr;
+      unsigned long v = strtoul(tmp, &e, 10);
+      if (e == tmp || (e && *e) || v > 0xFFFFFFFFul) {
+        setWhy(why, "size");
+        return false;
+      }
+      out->size = (uint32_t)v;
+      gotS = true;
+    } else if (strcmp(key, "sha256") == 0) {
+      if (!hexLower(tmp, strlen(tmp), out->sha_hex, sizeof(out->sha_hex)) || strlen(out->sha_hex) != 64 ||
+          !otaHexToBytes(out->sha_hex, out->sha256, 32)) {
+        setWhy(why, "sha");
+        return false;
+      }
+      gotH = true;
+    } else if (strcmp(key, "url") == 0) {
+      if (!copyTok(out->url, sizeof(out->url), tmp, strlen(tmp)) || !urlOk(out->url)) {
+        setWhy(why, "url");
+        return false;
+      }
+      gotU = true;
+    } else if (strcmp(key, "sig") == 0) {
+      uint8_t sig[64];
+      if (strlen(tmp) != 128 || !otaHexToBytes(tmp, sig, 64)) {
+        setWhy(why, "sig");
+        return false;
+      }
+      memcpy(out->sig, sig, 64);
+      out->have_sig = true;
+    }
+  }
+  if (!gotB || !gotV || !gotS || !gotH || !gotU) {
+    setWhy(why, "manifest");
+    return false;
+  }
+  if (out->size <= kMinExclusive || out->size > kMaxSize) {
+    setWhy(why, "size");
+    return false;
+  }
+  setWhy(why, nullptr);
+  return true;
+}
+
+size_t otaManifestCanonical(const OtaManifest* m, char* out, size_t cap) {
+  if (!m || !out || cap == 0) return 0;
+  out[0] = 0;
+  int n = snprintf(out, cap,
+                   "rak-lte-ota-v1\n"
+                   "board=%s\n"
+                   "version=%s\n"
+                   "build=%s\n"
+                   "size=%lu\n"
+                   "sha256=%s\n"
+                   "url=%s\n",
+                   m->board, m->version, m->build, (unsigned long)m->size, m->sha_hex, m->url);
+  if (n < 0 || (size_t)n >= cap) {
+    out[0] = 0;
+    return 0;
+  }
+  return (size_t)n;
+}
+
+bool otaManifestVerify(const OtaManifest* m, const uint8_t pub[32]) {
+  if (!m || !pub || !m->have_sig) return false;
+  char msg[512];
+  size_t n = otaManifestCanonical(m, msg, sizeof(msg));
+  if (n == 0) return false;
+  return ed25519_verify(m->sig, (const unsigned char*)msg, n, pub) == 1;
+}
+
+bool otaParseQfupl(const char* line, uint32_t* size, uint16_t* xor16) {
+  if (!line || !size || !xor16) return false;
+  const char* p = strstr(line, "+QFUPL:");
+  if (!p) return false;
+  p += 7;
+  while (*p == ' ' || *p == '\t') p++;
+  char* end = nullptr;
+  unsigned long sz = strtoul(p, &end, 10);
+  if (end == p || *end != ',') return false;
+  p = end + 1;
+  while (*p == ' ' || *p == '\t') p++;
+  if (*p == '+') return false;
+  unsigned long x = strtoul(p, &end, 16);
+  if (end == p || x > 0xFFFFUL) return false;
+  while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') end++;
+  if (*end != 0) return false;
+  *size = (uint32_t)sz;
+  *xor16 = (uint16_t)x;
+  return true;
+}

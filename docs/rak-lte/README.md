@@ -211,7 +211,7 @@ Works on USB serial and remote admin (`MyMesh::handleCommand`). Every reply is o
 | Command | Effect |
 | --- | --- |
 | `lte` / `lte help` / `lte help 2` / `lte help 3` | Short command pages (serial also prints the full list). Page 3 is OTA and UFS |
-| `lte status` | One line: `mode=… int=… cfg=… modem=… run=… last=… fails=… csq=… batt=…` |
+| `lte status` | One line: `mode=… int=… cfg=… modem=… run=… last=… fails=… csq=… batt=…`. `run` is `-`, `test`, `gps`, `at`, `checkin`, `ota`, `hold`, or `shutdown` |
 | `lte test` / `lte test scan` | Non-blocking self-test; scan adds `AT+COPS=?` (~180 s). Reply `OK started - read result: lte last` |
 | `lte gps` | GNSS poll up to 5 min; IO2 high then low. Reply `OK started (up to 5 min) - read: lte last` |
 | `lte at <cmd>` | Raw AT; 10 s timeout; idle 120 s then off. Reply `OK sent - read: lte last` |
@@ -225,10 +225,11 @@ Works on USB serial and remote admin (`MyMesh::handleCommand`). Every reply is o
 | `get lte` / `get lte.*` / `set lte.*` | Prefs in `/lte.cfg`. Token and SMS pass never echoed |
 | `set lte.ota.url <https>` / `get lte.ota.url` | Manifest URL. Empty set clears it. `get` prints `(empty)` when unset. `Err - https only` otherwise |
 | `set lte.ota.minv <mV>` / `get lte.ota.minv` | OTA battery gate, default 3900, range 3300..4300 (`Err - 3300..4300`) |
-| `lte update check` | `OK checking - read: lte update status`, or `Err - lte busy`, `Err - set lte.ota.url first`, `Err - uicr bootloader`, `Err - acl locks app flash`, `Err - bootloader locks settings; flash once by UF2 to enable OTA` |
-| `lte update start` | `OK started - read: lte update status`. Also `Err - batt 3712mV < 3900` when the last sample is already low |
-| `lte update local [sha256] [ufs-name]` | Bench flash of an existing UFS file. Same battery and preflight replies. `Err - sha256` if the hex is not 64 digits |
-| `lte update status` | One line: `idle \| none \| last flash: none` or `done \| update: available 1.2.3 abcdef01 487116 \| 1.2.3 487116 \| last flash: ok 487116B` |
+| `set lte.ota.pubkey <64 hex>` / `get lte.ota.pubkey` | Ed25519 public key, stored in `/lte.cfg` as `ota_pub`. `set lte.ota.pubkey -` or `none` clears it. `get` prints `(none)` or `ed25519 a1b2c3d4...` (first 8 hex digits only). Bad length: `Err - 64 hex chars` |
+| `lte update check` | `OK checking - read: lte update status`, or `Err - set lte.ota.pubkey`, `Err - lte busy`, `Err - set lte.ota.url first`, `Err - uicr bootloader`, `Err - acl locks app flash`, `Err - bootloader locks settings; flash once by UF2 to enable OTA` |
+| `lte update start` | `OK started - read: lte update status`. Also `Err - set lte.ota.pubkey` and `Err - batt 3712mV < 3900` when the last sample is already low |
+| `lte update local [sha256] [ufs-name]` | Serial-only bench flash of an existing UFS file. Skips the signature (no manifest). Remote admin gets `Err - serial only`. Same battery and preflight replies. `Err - sha256` if the hex is not 64 digits |
+| `lte update status` | One line ending in `pub=set` or `pub=none`: `idle \| none \| last flash: none \| pub=none` or `done \| update: available … \| ver size \| last flash: ok … \| pub=set` |
 | `lte update abort` | `OK - aborting` before the flasher. `Err - nothing running` when idle |
 | `lte update clear` | Deletes `UFS:ota.bin` and `UFS:ota.sha`. `OK - read: lte update status` |
 | `lte ufs put <name> <size>` | Serial only (`Err - serial only` on the mesh). Prints `ufs: CONNECT` or `ufs: CONNECT noack`, then `ufs: done <size> <xor16hex>` |
@@ -241,9 +242,10 @@ Admin text over the mesh, and a dashboard `cli` job, both get a single-line repl
 | Command | Reply |
 | --- | --- |
 | `lte` / `lte help` | `lte: status test[ scan] gps at <c> at! <s> <c> off abort checkin last [n] ver help 2\|3` |
-| `lte help 3` | `update check\|start\|status\|abort\|clear\|local [sha] [name] \| ufs put <n> <sz>\|ls\|rm \| get/set lte.ota.url minv` |
+| `lte help 3` | `update check\|start\|status\|abort\|clear\|local [sha] [name] \| ufs put <n> <sz>\|ls\|rm \| get/set lte.ota.url minv pubkey` |
 | `lte help 2` | `set/get lte.url id token apn interval minv mode sms.allow sms.pass \| lte timeout <s> \| lte idle <s>` |
-| `lte status` | `mode=periodic int=3600 cfg=no modem=off run=- last=none fails=0 csq=99 batt=4012mV` (`run` is `test`, `gps`, `at`, `checkin`, or `-`) |
+| `lte status` | `mode=periodic int=3600 cfg=no modem=off run=- last=none fails=0 csq=99 batt=4012mV` (`run` is `-`, `test`, `gps`, `at`, `checkin`, `ota`, `hold`, or `shutdown`) |
+| `get lte.ota.pubkey` | `(none)` or `ed25519` plus the first 8 hex digits and `...`. The full key is never in a reply |
 | `lte test` / `lte test scan` | `OK started - read result: lte last`, or `Err - lte busy` |
 | `lte gps` | `OK started (up to 5 min) - read: lte last` |
 | `lte at <c>` / `lte at! <s> <c>` | `OK sent - read: lte last` (also when an AT session is already open) |
@@ -316,24 +318,47 @@ build=<git short sha>
 size=<decimal bytes>
 sha256=<64 lowercase hex>
 url=<https url of the raw app .bin>
+sig=<128 lowercase hex>
 ```
 
-`board` must match the compiled env. `4096 < size <= 0xC7000`. Build the file on a host with:
+`sig` is optional in the file format and required by `lte update check` and `lte update start`. `board` must match the compiled env. `4096 < size <= 0xC7000`. The signature is not over the raw file bytes. Firmware and `make-ota-manifest.py` both sign this canonical message, built from the parsed fields (order, comments, whitespace, and CRLF do not matter):
+
+```
+rak-lte-ota-v1
+board=<board>
+version=<version>
+build=<build>
+size=<decimal>
+sha256=<64 lowercase hex>
+url=<url>
+```
+
+Each line ends with `\n`. The `sig=` line is not part of the message. Any change to a signed field changes the message.
+
+Generate a key once, sign each image, publish the public key to the repeater:
 
 ```sh
+python3 tools/rak-lte/ota-keygen.py --out ota-key
+# prints the public key and the two paths. The seed stays in ota-key.key (mode 0600).
+
 python3 tools/rak-lte/make-ota-manifest.py firmware.bin \
   --version 0.2.0 --build abcdef1 \
   --url https://<your-host>/rak-lte/firmware.bin \
+  --key ota-key.key \
   -o manifest.txt
+
+python3 tools/rak-lte/make-ota-manifest.py manifest.txt --verify ota-key.pub
 ```
 
-`firmware.bin` is the PlatformIO app image (vector table at byte 0, not a full-chip dump). The script checks the stack pointer, the reset vector, and the size, and prints the lowercase SHA-256.
+`firmware.bin` is the PlatformIO app image (vector table at byte 0, not a full-chip dump). The script checks the stack pointer, the reset vector, and the size, and prints the lowercase SHA-256. It never prints the seed. Without `--key` the manifest is unsigned, which the device will reject once a pubkey is required.
+
+On the repeater (admin, USB or remote): `set lte.ota.pubkey <64 hex>`. `get lte.ota.pubkey` shows only the first 8 hex digits. `set lte.ota.pubkey -` clears it. Old `/lte.cfg` files with no `ota_pub` line still load; the key stays unset.
 
 ### Flow
 
-1. `lte update check` powers the modem the same way a check-in does, HTTPS GETs the manifest (at most 1 KB) into RAM, and hashes the running app from `0x26000` for `size` bytes. Immediate reply: `OK checking - read: lte update status`. Result, also in `lte last`: `update: current <ver> (<build>)`, `update: available <ver> <build> <size>`, or `update: err <reason>`. Whether the image is current is the SHA-256 of those flash bytes compared to the manifest `sha256`. The manifest `build` is only a label: a firmware built from the commit before it is committed embeds the parent sha, so the ids can match while the bytes differ.
-2. `lte update start` runs that check again, then refuses unless the battery is at least `lte.ota.minv`, an update is available, and preflight passes. It deletes any old `UFS:ota.bin`, downloads the bin, checks `AT+QFLST` size, verifies, and flashes. A SHA mismatch deletes the file and reports `update: err sha mismatch`.
-3. `lte update status` is one line: phase (`idle`, `checking`, `downloading`, `verifying N%`, `ready`, `flashing`, `done`, `err`), the last result, manifest version and size when known, and the previous reboot's flasher record (`last flash: ok 487116B`, `last flash: dryrun fail p37 -> old app kept`, or `last flash: none`).
+1. `lte update check` and `lte update start` refuse immediately with `Err - set lte.ota.pubkey` when no key is stored, before they look at the URL. With a key, check powers the modem the same way a check-in does and HTTPS GETs the manifest (at most 1 KB) into RAM. The signature over the stored manifest is checked before anything else: a missing or bad signature is `update: err sig` (status and `lte last`). The immediate command reply stays `OK checking - read: lte update status`. Only after the signature verifies does it hash the running app from `0x26000` for `size` bytes. Result, also in `lte last`: `update: current <ver> (<build>)`, `update: available <ver> <build> <size>`, or `update: err <reason>`. Whether the image is current is the SHA-256 of those flash bytes compared to the manifest `sha256`. The manifest `build` is only a label: a firmware built from the commit before it is committed embeds the parent sha, so the ids can match while the bytes differ.
+2. `lte update start` runs that check again, then refuses unless the battery is at least `lte.ota.minv`, an update is available, and preflight passes. It deletes any old `UFS:ota.bin`, downloads the bin, checks `AT+QFLST` size, and verifies the file SHA-256. Immediately before the flasher it checks the signature again, over the stored manifest, with the public key currently in RAM, and requires that manifest hash to equal the file hash. A cleared key or a bad signature aborts with `update: err sig` and deletes the file. A SHA mismatch deletes the file and reports `update: err sha mismatch`.
+3. `lte update status` is one line: phase (`idle`, `checking`, `downloading`, `verifying N%`, `ready`, `flashing`, `done`, `err`), the last result, manifest version and size when known, the previous reboot's flasher record (`last flash: ok 487116B`, `last flash: dryrun fail p37 -> old app kept`, or `last flash: none`), and `pub=set` or `pub=none`.
 4. `lte update abort` works until the CPU enters the flasher. `lte abort` and `lte off` do the same. After the jump the CLI is not running.
 5. `lte update clear` deletes `UFS:ota.bin` and `UFS:ota.sha`.
 
@@ -375,9 +400,9 @@ python3 tools/rak-lte/ota-local-test.py --port /dev/ttyACM0 \
   --bin mc/.pio/build/RAK_4631_repeater_lte/firmware.bin
 ```
 
-`--no-flash` stops after the upload. The script removes `ota.bin`, uploads it with `lte ufs put` (1024-byte blocks waiting for `A`, or 256-byte writes if the modem rejects ack mode), checks the size, and warns if the Quectel XOR-16 does not match the local guess. It then sends `lte update local <sha256>`. When the port disappears, re-open it and run `lte update status`. The boot log prints `lte ota: last flash: ...` and the status line repeats it once; the record is cleared after that boot reads it.
+`--no-flash` stops after the upload. The script removes `ota.bin`, uploads it with `lte ufs put` (1024-byte blocks waiting for `A`, or 256-byte writes if the modem rejects ack mode), checks the size, and warns if the Quectel XOR-16 does not match the local guess. Commands are CR only. A stray `Unknown command` from an empty line is ignored. It then sends `lte update local <sha256>`. `Err - lte busy` is retried every 2 s for about 30 s, which covers the modem hold or an AT session that is still releasing. The script follows `lte update status` until `done`, an error, or the flasher drops the USB port. After the port vanishes it polls any `/dev/ttyACM*` for up to 10 minutes (the number often changes, `ttyACM0` to `ttyACM1`), sends `lte update status` again, prints that line, and stops. `lte update local` is serial only and does not check a signature: there is no manifest on this path.
 
-`lte ufs put` is blocking and serial-only. After `ufs: CONNECT` do not type on that port until `ufs: done`. A good upload leaves the modem on for 180 s so the next command does not pulse PWRKEY.
+`lte ufs put` is blocking and serial-only. After `ufs: CONNECT` do not type on that port until `ufs: done <size> <xor16hex>`. The checksum is hex with no `0x` prefix (`+QFUPL: 487780,ea26`). A good upload leaves the modem on for 180 s (`lte status` shows `run=hold`) so the next command does not pulse PWRKEY. An idle `lte at` session is released the same way, modem left on, when the next `lte update` or `lte ufs` command needs it. A test, a GPS poll, an AT command still in flight, or a running OTA job still returns `Err - lte busy`.
 
 ### Ranked risks
 
@@ -390,7 +415,19 @@ python3 tools/rak-lte/ota-local-test.py --port /dev/ttyACM0 \
 7. If `AT+QPOWD` fails, the reset still happens. The next boot's power-on pulse can toggle the modem off; `lte test` or another command turns it back on.
 8. Each verify chunk spins the CPU, so LoRa is late for a few hundred milliseconds per page. The multi-minute HTTPS download does not spin; the modem writes UFS itself.
 9. The 180 s modem hold after `lte ufs put` draws BG77 current until `lte update local`, `lte off`, or the hold expires.
-10. TLS certificate check stays off (`seclevel` 0), same as check-in. The manifest and the image are authenticated by the SHA-256 you publish, not by the modem's PKI.
+10. TLS certificate check stays off (`seclevel` 0), same as check-in. The modem will complete TLS with any peer. The manifest and the image are authenticated by the ed25519 signature (`sig=`) over the canonical fields, checked before the download and again immediately before the flasher. SHA-256 still decides whether the running image is already that build.
+
+### What the signature does
+
+Signing stops a forged or edited manifest, and a swapped image, on a link whose TLS certificate is not checked. The device will not report an update or enter the flasher for a download unless `sig` verifies with `lte.ota.pubkey` and the file hash matches the signed `sha256`.
+
+It does not add rollback protection. `lte update` offers an update when the running image hash differs from the signed hash, so an older signed build can be installed on purpose, and a replayed older signed manifest is accepted if the device is told to fetch it. There is no minimum version. A compromised seed is rotated with `set lte.ota.pubkey` (and by publishing only manifests signed by the new key). The bench path `lte update local` skips the signature; it is refused over the mesh (`Err - serial only`).
+
+### Bench fixes (v1.19 LTE)
+
+1. `lte ufs put` parsed `+QFUPL: 487780,ea26` as a decimal checksum, so `ea26` became `ufs: err parse`. The XOR-16 field is hex.
+2. `lte ufs ls` stored the head `ufs: listed` and an empty body, because the `+QFLST` lines were copied and then cleared when the job finished. The listing is copied after that. `lte at AT+QFLST="UFS:*"` was already fine.
+3. `lte update local` returned `Err - lte busy` right after `lte at` while `lte status` showed `run=-`. Status and the busy check now share one word. `run=hold` while the modem is held on. An idle AT session, or a hold that is no longer needed, is released without powering the modem off so the next OTA command can use it.
 
 ## Build id
 

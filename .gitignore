@@ -17,3 +17,8 @@ compile_commands.json
 .venv/
 venv/
 platformio.local.ini
+
+# OTA signing keys never go in git
+keys/
+*.key
+__pycache__/

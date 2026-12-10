@@ -3,6 +3,7 @@
 #if defined(LTE_OTA) && LTE_OTA
 
 #include "OtaFlasher.h"
+#include "OtaManifest.h"
 
 #include <Arduino.h>
 #include <helpers/nrf52/BG77Modem.h>
@@ -19,6 +20,8 @@ extern const char* lteBridgeApn();
 extern uint16_t lteBridgeBattMv();
 extern uint16_t lteBridgeForceBatt(mesh::MainBoard* board);
 extern bool lteBridgePhaseIdle();
+extern const char* lteBridgeBusyWord();
+extern void lteBridgeReleaseIdle();
 extern void lteBridgeLastBegin(const char* kind, const char* head);
 extern void lteBridgeLastAdd(const char* line);
 extern bool lteBridgeSaveCfg();
@@ -33,6 +36,9 @@ static const int kUrlMax = 120;
 static mesh::MainBoard* gBoard = nullptr;
 static char gUrl[kUrlMax + 1];
 static uint16_t gMinV = 3900;
+static uint8_t gPub[32];
+static bool gHavePub = false;
+static OtaManifest gMan;
 
 static bool gBusy = false;
 static bool gAbort = false;
@@ -57,7 +63,7 @@ static char gPhaseWord[24] = "idle";
 static char gResult[96] = "none";
 static char gVer[32];
 static char gBuild[20];
-static char gBinUrl[180];
+static char gBinUrl[200];
 static char gFetchUrl[kUrlMax + 1];
 static char gFile[44];
 static char gShaHex[65];
@@ -311,8 +317,17 @@ static bool issueRaw(const uint8_t* data, size_t len, uint32_t ms) {
   return true;
 }
 
+// Snapshot of the modem text taken before takeStatus(). The listing job adds
+// this after stopJob(), which clears lte last.
+static char gTaken[1900];
+
+static void snapResp() {
+  copyClip(gTaken, sizeof(gTaken), lteBridgeModem().response());
+}
+
 static bool take(BG77Modem::Status* st) {
   if (!gWait) return false;
+  snapResp();
   BG77Modem::Status s = lteBridgeModem().takeStatus();
   if (s == BG77Modem::Status::Pending || s == BG77Modem::Status::None) return false;
   gWait = false;
@@ -325,6 +340,7 @@ static bool spinStatus(uint32_t ms, BG77Modem::Status* st) {
   while ((uint32_t)(millis() - t0) < ms) {
     feedWdt();
     lteBridgeModem().poll();
+    snapResp();
     BG77Modem::Status s = lteBridgeModem().takeStatus();
     if (s != BG77Modem::Status::Pending && s != BG77Modem::Status::None) {
       gWait = false;
@@ -418,81 +434,44 @@ static bool extractBody(const char* rx, char* dst, size_t cap) {
   return true;
 }
 
-static const char* skipSp(const char* s) {
-  while (*s == ' ' || *s == '\t' || *s == '\r') s++;
-  return s;
-}
-
-static bool parseManifest(char* text, char* err, size_t errCap) {
-  bool gotB = false, gotV = false, gotS = false, gotH = false, gotU = false;
+static bool parseManifest(const char* text, char* err, size_t errCap) {
+  const char* why = nullptr;
   gVer[0] = 0;
   gBuild[0] = 0;
   gBinUrl[0] = 0;
   gSize = 0;
-  char* save = nullptr;
-  for (char* line = strtok_r(text, "\n", &save); line; line = strtok_r(nullptr, "\n", &save)) {
-    line = (char*)skipSp(line);
-    if (*line == 0 || *line == '#') continue;
-    char* cr = strchr(line, '\r');
-    if (cr) *cr = 0;
-    char* eq = strchr(line, '=');
-    if (!eq) continue;
-    *eq = 0;
-    char* key = line;
-    char* val = (char*)skipSp(eq + 1);
-    size_t kl = strlen(key);
-    while (kl && (key[kl - 1] == ' ' || key[kl - 1] == '\t')) key[--kl] = 0;
-    if (strcmp(key, "board") == 0) {
-      if (strcmp(val, LTE_OTA_BOARD) != 0) {
-        copyClip(err, errCap, "board");
-        return false;
-      }
-      gotB = true;
-    } else if (strcmp(key, "version") == 0) {
-      if (strlen(val) == 0 || strlen(val) > 31) {
-        copyClip(err, errCap, "version");
-        return false;
-      }
-      copyClip(gVer, sizeof(gVer), val);
-      gotV = true;
-    } else if (strcmp(key, "build") == 0) {
-      copyClip(gBuild, sizeof(gBuild), val);
-    } else if (strcmp(key, "size") == 0) {
-      char* end = nullptr;
-      unsigned long v = strtoul(val, &end, 10);
-      if (end == val || *end) {
-        copyClip(err, errCap, "size");
-        return false;
-      }
-      gSize = (uint32_t)v;
-      gotS = true;
-    } else if (strcmp(key, "sha256") == 0) {
-      if (!parseSha(val, gExpect, gShaHex)) {
-        copyClip(err, errCap, "sha");
-        return false;
-      }
-      gotH = true;
-    } else if (strcmp(key, "url") == 0) {
-      if (strncmp(val, "https://", 8) != 0 || strlen(val) < 12 || strlen(val) >= sizeof(gBinUrl)) {
-        copyClip(err, errCap, "url");
-        return false;
-      }
-      copyClip(gBinUrl, sizeof(gBinUrl), val);
-      gotU = true;
-    }
-  }
-  if (!gotB || !gotV || !gotS || !gotH || !gotU) {
-    copyClip(err, errCap, "manifest");
+  gHaveMan = false;
+  gHaveSha = false;
+  memset(&gMan, 0, sizeof(gMan));
+  if (!text || !otaManifestParse(text, strlen(text), &gMan, &why)) {
+    copyClip(err, errCap, why ? why : "manifest");
     return false;
   }
-  if (gSize <= kOtaPage || gSize > kOtaMaxSize) {
-    copyClip(err, errCap, "size");
+  if (strcmp(gMan.board, LTE_OTA_BOARD) != 0) {
+    copyClip(err, errCap, "board");
     return false;
   }
+  copyClip(gVer, sizeof(gVer), gMan.version);
+  copyClip(gBuild, sizeof(gBuild), gMan.build);
+  copyClip(gBinUrl, sizeof(gBinUrl), gMan.url);
+  gSize = gMan.size;
+  memcpy(gExpect, gMan.sha256, 32);
+  memcpy(gShaHex, gMan.sha_hex, 65);
   gPages = (gSize + kOtaPage - 1u) / kOtaPage;
   gHaveMan = true;
   gHaveSha = true;
   return true;
+}
+
+// ed25519_verify uses a few KB of stack. Call only from the main loop.
+static bool sigOkNow() {
+  if (!gHavePub || !gMan.have_sig) return false;
+  feedWdt();
+  yield();
+  bool ok = otaManifestVerify(&gMan, gPub);
+  feedWdt();
+  yield();
+  return ok;
 }
 
 static bool battHard(char* why, size_t cap) {
@@ -660,22 +639,21 @@ static bool issueNet() {
 
 static void pumpNet() {
   BG77Modem::Status st;
-  const char* resp = lteBridgeModem().response();
   if (gWaitUntil && !gWait && (int32_t)(millis() - gWaitUntil) < 0) return;
   if (!gWait) gWaitUntil = 0;
   if (gWait) {
     if (!take(&st)) return;
     if (gStep == 1) {
-      if (simMissing(resp)) {
+      if (simMissing(gTaken)) {
         fail("sim missing");
         return;
       }
-      if (st != BG77Modem::Status::Ok || !strstr(resp, "READY")) {
+      if (st != BG77Modem::Status::Ok || !strstr(gTaken, "READY")) {
         fail("sim not ready");
         return;
       }
     } else if (gStep == 5) {
-      int reg = (st == BG77Modem::Status::Ok) ? ceregStat(resp) : -1;
+      int reg = (st == BG77Modem::Status::Ok) ? ceregStat(gTaken) : -1;
       if (reg == 1 || reg == 5) {
         gStep = 6;
         return;
@@ -690,7 +668,7 @@ static void pumpNet() {
       fail("qicsgp");
       return;
     } else if (gStep == 13) {
-      if (st != BG77Modem::Status::Ok || !haveIp(resp)) {
+      if (st != BG77Modem::Status::Ok || !haveIp(gTaken)) {
         fail("no ip");
         return;
       }
@@ -786,7 +764,6 @@ static void pumpHash() {
 
 static void pumpMan() {
   BG77Modem::Status st;
-  const char* resp = lteBridgeModem().response();
   if (gWaitUntil && !gWait && (int32_t)(millis() - gWaitUntil) < 0) return;
   if (!gWait) gWaitUntil = 0;
   if (gWait) {
@@ -811,7 +788,7 @@ static void pumpMan() {
     }
     if (gStep == 3) {
       int err = -1, code = 0;
-      if (st != BG77Modem::Status::Urc || !httpPair(resp, "+QHTTPGET:", &err, &code) || err || code != 200) {
+      if (st != BG77Modem::Status::Urc || !httpPair(gTaken, "+QHTTPGET:", &err, &code) || err || code != 200) {
         fail("manifest http");
         return;
       }
@@ -834,13 +811,17 @@ static void pumpMan() {
         fail("manifest read");
         return;
       }
-      if (!extractBody(lteBridgeModem().response(), gManBuf, sizeof(gManBuf))) {
+      if (!extractBody(gTaken, gManBuf, sizeof(gManBuf))) {
         fail("manifest");
         return;
       }
       char why[32];
       if (!parseManifest(gManBuf, why, sizeof(why))) {
         fail(why);
+        return;
+      }
+      if (!sigOkNow()) {
+        fail("sig");
         return;
       }
       OtaGate gate;
@@ -869,7 +850,6 @@ static void pumpMan() {
 
 static void pumpDl() {
   BG77Modem::Status st;
-  const char* resp = lteBridgeModem().response();
   if (gWaitUntil && !gWait && (int32_t)(millis() - gWaitUntil) < 0) return;
   if (!gWait) gWaitUntil = 0;
   if (gWait) {
@@ -909,7 +889,7 @@ static void pumpDl() {
         if (!issueUrc(gCmd, (uint32_t)gHttpSecs * 1000UL + 20000UL, "+QHTTPGET:")) fail("get");
         return;
       }
-      if (st != BG77Modem::Status::Urc || !httpPair(resp, "+QHTTPGET:", &err, &code) || err || code != 200) {
+      if (st != BG77Modem::Status::Urc || !httpPair(gTaken, "+QHTTPGET:", &err, &code) || err || code != 200) {
         fail("image http");
         return;
       }
@@ -930,7 +910,7 @@ static void pumpDl() {
         if (!issueUrc(gCmd, 100000, "+QHTTPREADFILE:")) fail("readfile");
         return;
       }
-      if (st != BG77Modem::Status::Urc || !httpPair(resp, "+QHTTPREADFILE:", &err, nullptr) || err) {
+      if (st != BG77Modem::Status::Urc || !httpPair(gTaken, "+QHTTPREADFILE:", &err, nullptr) || err) {
         fail("readfile");
         return;
       }
@@ -941,7 +921,7 @@ static void pumpDl() {
     }
     if (gStep == 6) {
       uint32_t sz = 0;
-      if (st != BG77Modem::Status::Ok || !qflstSize(resp, &sz) || sz != gSize) {
+      if (st != BG77Modem::Status::Ok || !qflstSize(gTaken, &sz) || sz != gSize) {
         gDelBin = true;
         copyClip(gFailWhy, sizeof(gFailWhy), "size mismatch");
         gPh = Ph::Clean;
@@ -1021,6 +1001,14 @@ static void finishVerify() {
     goClean("crc16 is 0", false);
     return;
   }
+  // Download path only. `lte update local` has no manifest and skips this.
+  if (gJob != Job::Local) {
+    bool hashOk = memcmp(dig, gMan.sha256, 32) == 0;
+    if (!sigOkNow() || !hashOk) {
+      goClean("sig", true);
+      return;
+    }
+  }
   OtaFlashArgs args;
   memset(&args, 0, sizeof(args));
   args.image_size = gSize;
@@ -1040,11 +1028,10 @@ static void finishVerify() {
 
 static void pumpVer() {
   BG77Modem::Status st;
-  const char* resp = lteBridgeModem().response();
   if (gWait) {
     if (!take(&st)) return;
     if (gStep == 0) {
-      if (st != BG77Modem::Status::Ok || !qfopenHandle(resp, &gHandle)) {
+      if (st != BG77Modem::Status::Ok || !qfopenHandle(gTaken, &gHandle)) {
         fail("qfopen");
         return;
       }
@@ -1115,19 +1102,35 @@ static void pumpVer() {
   gStep = 1;
 }
 
+static void addQflstBody(const char* raw) {
+  if (!raw) return;
+  const char* p = raw;
+  while ((p = strstr(p, "+QFLST:"))) {
+    const char* e = p;
+    while (*e && *e != '\n' && *e != '\r') e++;
+    char line[160];
+    size_t n = (size_t)(e - p);
+    if (n >= sizeof(line)) n = sizeof(line) - 1;
+    memcpy(line, p, n);
+    line[n] = 0;
+    lteBridgeLastAdd(line);
+    p = (*e) ? e + 1 : e;
+  }
+}
+
 static void pumpLocal() {
   BG77Modem::Status st;
-  const char* resp = lteBridgeModem().response();
   if (gWait) {
     if (!take(&st)) return;
     if (gJob == Job::Ls) {
-      lteBridgeLastBegin("ufs", st == BG77Modem::Status::Ok ? "ufs: listed" : "ufs: err list");
-      lteBridgeLastAdd(resp);
-      if (st != BG77Modem::Status::Ok) fail("qflst");
-      else {
+      // stopJob() rewrites lte last and clears the body, so add QFLST after it.
+      if (st != BG77Modem::Status::Ok) {
+        fail("qflst");
+      } else {
         setResult("ufs: listed");
         succeed();
       }
+      addQflstBody(gTaken);
       return;
     }
     if (gJob == Job::Rm) {
@@ -1149,7 +1152,7 @@ static void pumpLocal() {
     // local flash
     if (gStep == 0) {
       uint32_t sz = 0;
-      if (st != BG77Modem::Status::Ok || !qflstSize(resp, &sz)) {
+      if (st != BG77Modem::Status::Ok || !qflstSize(gTaken, &sz)) {
         fail("no file");
         return;
       }
@@ -1173,7 +1176,7 @@ static void pumpLocal() {
       return;
     }
     if (gStep == 1) {
-      if (st != BG77Modem::Status::Ok || !qfopenHandle(resp, &gHandle)) {
+      if (st != BG77Modem::Status::Ok || !qfopenHandle(gTaken, &gHandle)) {
         fail("no sha");
         return;
       }
@@ -1325,6 +1328,8 @@ void lteOtaRequestAbort() { gAbort = true; }
 void lteOtaApplyDefaults() {
   gUrl[0] = 0;
   gMinV = 3900;
+  gHavePub = false;
+  memset(gPub, 0, sizeof(gPub));
 }
 
 bool lteOtaLoadKey(const char* key, const char* val) {
@@ -1343,6 +1348,28 @@ bool lteOtaLoadKey(const char* key, const char* val) {
     gMinV = (mv >= 3300 && mv <= 4300) ? (uint16_t)mv : 3900;
     return true;
   }
+  if (strcmp(key, "ota_pub") == 0) {
+    char tmp[80];
+    copyClip(tmp, sizeof(tmp), val);
+    size_t n = strlen(tmp);
+    while (n && (tmp[n - 1] == '\r' || tmp[n - 1] == ' ' || tmp[n - 1] == '\t')) tmp[--n] = 0;
+    const char* p = tmp;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!p[0]) {
+      gHavePub = false;
+      memset(gPub, 0, sizeof(gPub));
+      return true;
+    }
+    uint8_t keyb[32];
+    if (!otaHexToBytes(p, keyb, 32)) {
+      gHavePub = false;
+      memset(gPub, 0, sizeof(gPub));
+      return true;
+    }
+    memcpy(gPub, keyb, 32);
+    gHavePub = true;
+    return true;
+  }
   return false;
 }
 
@@ -1350,7 +1377,12 @@ void lteOtaCfgAppend(char* buf, size_t cap) {
   if (!buf || !cap) return;
   size_t n = strlen(buf);
   if (n >= cap) return;
-  snprintf(buf + n, cap - n, "ota_url=%s\nota_minv=%u\n", gUrl, (unsigned)gMinV);
+  char pub[65];
+  pub[0] = 0;
+  if (gHavePub) {
+    for (int i = 0; i < 32; i++) snprintf(pub + i * 2, 3, "%02x", gPub[i]);
+  }
+  snprintf(buf + n, cap - n, "ota_url=%s\nota_minv=%u\nota_pub=%s\n", gUrl, (unsigned)gMinV, pub);
 }
 
 void lteOtaLoop() {
@@ -1380,12 +1412,14 @@ void lteOtaLoop() {
 }
 
 static bool replyStatus(char* reply) {
-  char line[220];
+  // Widths keep " | pub=none" inside the 159-char reply even at max field sizes.
+  char line[200];
+  const char* pub = gHavePub ? "set" : "none";
   if (gHaveMan && gVer[0]) {
-    snprintf(line, sizeof(line), "%s | %.88s | %.31s %lu | last flash: %.40s", gPhaseWord, gResult, gVer,
-             (unsigned long)gSize, otaPersistText());
+    snprintf(line, sizeof(line), "%s | %.48s | %.16s %lu | last flash: %.24s | pub=%s", gPhaseWord, gResult, gVer,
+             (unsigned long)gSize, otaPersistText(), pub);
   } else {
-    snprintf(line, sizeof(line), "%s | %.80s | last flash: %.48s", gPhaseWord, gResult, otaPersistText());
+    snprintf(line, sizeof(line), "%s | %.64s | last flash: %.40s | pub=%s", gPhaseWord, gResult, otaPersistText(), pub);
   }
   return lteBridgeReply(reply, line);
 }
@@ -1396,19 +1430,24 @@ static void printHelp3() {
   Serial.println("  lte update status  phase, result, last reboot's flash result");
   Serial.println("  lte update abort   stop before the flasher (not during flash)");
   Serial.println("  lte update clear   delete UFS:ota.bin and UFS:ota.sha");
-  Serial.println("  lte update local [sha256] [ufs-name]");
+  Serial.println("  lte update local [sha256] [ufs-name]  serial only, no signature");
   Serial.println("  lte ufs put <name> <size>   serial only, bench upload");
   Serial.println("  lte ufs ls                  serial only");
   Serial.println("  lte ufs rm <name>           serial only");
   Serial.println("  get/set lte.ota.url        https manifest URL");
   Serial.println("  get/set lte.ota.minv       battery gate 3300..4300 (default 3900)");
+  Serial.println("  get/set lte.ota.pubkey     64 hex; get shows 8; - or none clears");
 }
 
 static const char kHelp3[] =
-    "update check|start|status|abort|clear|local [sha] [name] | ufs put <n> <sz>|ls|rm | get/set lte.ota.url minv";
+    "update check|start|status|abort|clear|local [sha] [name] | ufs put <n> <sz>|ls|rm | get/set lte.ota.url minv pubkey";
 
 static bool needIdle(char* reply) {
-  if (gBusy || !lteBridgePhaseIdle()) return lteBridgeReply(reply, "Err - lte busy");
+  lteBridgeReleaseIdle();
+  const char* w = lteBridgeBusyWord();
+  // hold: modem left on after ufs put or an idle AT session. OTA may use it.
+  if (gBusy || !w || (strcmp(w, "-") != 0 && strcmp(w, "hold") != 0))
+    return lteBridgeReply(reply, "Err - lte busy");
   return false;
 }
 
@@ -1581,23 +1620,9 @@ static bool cmdUfsPut(char* args, char* reply) {
       line[n++] = (char)c;
     }
   }
-  const char* colon = hold[0] ? strchr(hold, ':') : nullptr;
-  char* xend = nullptr;
-  unsigned long up = 0;
-  unsigned long xorv = 0;
-  bool parsed = false;
-  if (colon) {
-    const char* p = colon + 1;
-    while (*p == ' ') p++;
-    up = strtoul(p, &xend, 10);
-    if (xend != p && *xend == ',') {
-      p = xend + 1;
-      while (*p == ' ') p++;
-      xorv = strtoul(p, &xend, 0);
-      parsed = (xend != p);
-    }
-  }
-  if (!parsed) {
+  uint32_t up = 0;
+  uint16_t xorv = 0;
+  if (!hold[0] || !otaParseQfupl(hold, &up, &xorv)) {
     Serial.println("ufs: err parse");
     lteBridgeHoldModem(30000);
     return lteBridgeReply(reply, "Err - ufs parse");
@@ -1606,7 +1631,7 @@ static bool cmdUfsPut(char* args, char* reply) {
   Serial.print(up);
   Serial.print(" ");
   char hex[8];
-  snprintf(hex, sizeof(hex), "%04lx", xorv & 0xFFFFUL);
+  snprintf(hex, sizeof(hex), "%04x", (unsigned)xorv);
   Serial.println(hex);
   Serial.flush();
   if (up != sz) {
@@ -1631,6 +1656,14 @@ bool lteOtaHandleCli(char* command, char* reply, bool remote) {
       snprintf(b, sizeof(b), "%u", (unsigned)gMinV);
       return lteBridgeReply(reply, b);
     }
+    if (strcmp(k, "pubkey") == 0) {
+      if (!gHavePub) return lteBridgeReply(reply, "(none)");
+      char hex8[9];
+      snprintf(hex8, sizeof(hex8), "%02x%02x%02x%02x", gPub[0], gPub[1], gPub[2], gPub[3]);
+      char b[32];
+      snprintf(b, sizeof(b), "ed25519 %.8s...", hex8);
+      return lteBridgeReply(reply, b);
+    }
     return lteBridgeReply(reply, "Err - unknown lte key");
   }
   if (strncmp(command, "set lte.ota.", 12) == 0) {
@@ -1648,6 +1681,22 @@ bool lteOtaHandleCli(char* command, char* reply, bool remote) {
       long mv = strtol(rest + 5, nullptr, 10);
       if (mv < 3300 || mv > 4300) return lteBridgeReply(reply, "Err - 3300..4300");
       gMinV = (uint16_t)mv;
+      if (!lteBridgeSaveCfg()) return lteBridgeReply(reply, "Err - prefs");
+      return lteBridgeReply(reply, "OK");
+    }
+    if (strncmp(rest, "pubkey", 6) == 0 && (rest[6] == 0 || rest[6] == ' ')) {
+      const char* v = (rest[6] == ' ') ? rest + 7 : "";
+      while (*v == ' ') v++;
+      if (strcmp(v, "-") == 0 || strcmp(v, "none") == 0) {
+        gHavePub = false;
+        memset(gPub, 0, sizeof(gPub));
+        if (!lteBridgeSaveCfg()) return lteBridgeReply(reply, "Err - prefs");
+        return lteBridgeReply(reply, "OK");
+      }
+      uint8_t key[32];
+      if (!otaHexToBytes(v, key, 32)) return lteBridgeReply(reply, "Err - 64 hex chars");
+      memcpy(gPub, key, 32);
+      gHavePub = true;
       if (!lteBridgeSaveCfg()) return lteBridgeReply(reply, "Err - prefs");
       return lteBridgeReply(reply, "OK");
     }
@@ -1687,6 +1736,7 @@ bool lteOtaHandleCli(char* command, char* reply, bool remote) {
     return lteBridgeReply(reply, "OK - aborting");
   }
   if (strcmp(rest, "check") == 0) {
+    if (!gHavePub) return lteBridgeReply(reply, "Err - set lte.ota.pubkey");
     if (!gUrl[0]) return lteBridgeReply(reply, "Err - set lte.ota.url first");
     if (needIdle(reply)) return true;
     if (gateNow(reply)) return true;
@@ -1696,6 +1746,7 @@ bool lteOtaHandleCli(char* command, char* reply, bool remote) {
     return lteBridgeReply(reply, "OK checking - read: lte update status");
   }
   if (strcmp(rest, "start") == 0) {
+    if (!gHavePub) return lteBridgeReply(reply, "Err - set lte.ota.pubkey");
     if (!gUrl[0]) return lteBridgeReply(reply, "Err - set lte.ota.url first");
     if (needIdle(reply)) return true;
     if (battNow(reply)) return true;
@@ -1712,6 +1763,7 @@ bool lteOtaHandleCli(char* command, char* reply, bool remote) {
     return lteBridgeReply(reply, "OK - read: lte update status");
   }
   if (isWord(rest, "local")) {
+    if (remote) return lteBridgeReply(reply, "Err - serial only");
     const char* a = rest + 5;
     while (*a == ' ') a++;
     gHaveSha = false;
