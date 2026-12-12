@@ -20,15 +20,27 @@
 
 // Status JSON (buildStatusJson), extra location keys when meaningful:
 //   loc_src   string  "gps" | "manual" | "none"
-//   lat, lon  number  WGS84 degrees, 6 decimal places (omitted when loc_src is none)
-//   loc_hdop  number  1 decimal (gps only)
-//   loc_sats  number  (gps only)
-//   loc_age_s number  seconds since that GPS fix (gps only)
+//             gps    = exact fix in the LTE-only store (this boot, or fix_lat/fix_lon
+//                      reloaded from /lte.cfg). Never copied into node_lat/node_lon.
+//             manual = prefs node lat/lon (coarse cell from GPS, or typed by hand)
+//             none   = no exact fix and no stored node location
+//   lat, lon  number  WGS84 degrees, 6 decimal places. Exact when loc_src is gps.
+//                     Omitted when loc_src is none.
+//   loc_hdop  number  1 decimal. Only after a fix taken this boot (not after reload).
+//   loc_sats  number  same
+//   loc_age_s number  seconds since that fix. Same: omitted until a new fix this boot.
+//   loc_mesh  string  "coarse" | "off" (lte.gps.mesh). Always present.
 //   loc_res   string  ok|moved|unchanged|nofix|poor|lowbatt|modem|off|aborted
 //                     (omit if no auto-location run yet)
 //   loc_req   string  "server"|"sms" on a follow-up check-in answering a locate request
 // Wake codes: 0 timer, 1 boot, 2 sms, 3 locate follow-up.
 // A check-in that becomes due while a GPS run is in progress waits until Idle.
+//
+// Exact vs coarse: only the LTE check-in JSON, serial, and a dashboard cli job
+// (lteCheckinWorkerCli) may carry the exact fix. The mesh advert and every
+// mesh-admin reply see a grid cell (lte.gps.mesh=coarse) or nothing (off).
+// The cell is deterministic (no noise). The advert is sent only when the cell
+// changes. A cell still reveals the area to about lte.gps.grid metres.
 
 using Adafruit_LittleFS_Namespace::FILE_O_READ;
 using Adafruit_LittleFS_Namespace::FILE_O_WRITE;
@@ -218,6 +230,9 @@ static char gGpsExtra[160];
 static bool gGpsOn = true;
 static uint32_t gGpsIntHours = 12;
 static uint32_t gGpsMoveM = 200;
+enum class GpsMesh : uint8_t { Off, Coarse };
+static GpsMesh gGpsMesh = GpsMesh::Coarse;
+static uint32_t gGpsGridM = 1000;
 static bool gGpsAuto = false;
 static GpsRunKind gGpsRunKind = GpsRunKind::Boot;
 static GpsRunKind gGpsSchedKind = GpsRunKind::Boot;
@@ -236,15 +251,21 @@ static bool gGpsSawPoor = false;
 static float gGpsPoorHdop = 0;
 static int gGpsPoorSats = 0;
 static GpsFix gGpsCurFix;
-struct LastFix {
-  double lat;
-  double lon;
-  float hdop;
-  int sats;
-  uint32_t ms;
-  bool valid;
-};
-static LastFix gLastFix;
+// LTE-only exact fix. Never written to node_lat/node_lon or sensors.
+// fix_lat/fix_lon persist; hdop, sats and gExactMs are RAM (this boot only).
+static double gExactLat = 0;
+static double gExactLon = 0;
+static bool gExactValid = false;
+static bool gExactFresh = false;
+static float gExactHdop = 0;
+static int gExactSats = 0;
+static uint32_t gExactMs = 0;
+// Mesh-visible last/gps text stays in gLastHead/gLastBody/gGpsAutoSummary/gGpsExtra.
+// These overlays are shown only when exactAllowed() (serial or dashboard cli).
+static char gExactHead[96];
+static char gExactBody[512];
+static char gExactSummary[96];
+static bool gExactOverlay = false;
 static bool (*gGetStored)(double* lat, double* lon) = nullptr;
 static bool (*gApplyLoc)(double lat, double lon) = nullptr;
 static char gAtShown[44];
@@ -263,7 +284,7 @@ static char gCmd[160];
 static char gHttp[1400];
 static uint16_t gHttpLen = 0;
 static char gUrlBuf[180];
-static char gJson[900];
+static char gJson[960];
 static_assert(sizeof(gJson) + 400 <= sizeof(gHttp), "HTTP buffer must fit headers+JSON");
 static HSub gHsub = HSub::Prep;
 static int gHttpPhase = 0; // 0 deferred, 1 status, 2 get, 3 acks, 4 done
@@ -332,12 +353,16 @@ static bool tokenReady() { return gToken[0] != 0 && strstr(gToken, "REPLACE") ==
 static bool validId(const char* s);
 static bool validUrl(const char* u);
 static void copyClip(char* dst, size_t cap, const char* src);
+static void sanitizeInto(char* dst, size_t cap, const char* src);
+static bool containsNoCase(const char* hay, const char* needle);
 static void lastSetHead(const char* fmt, ...);
 static void lastBegin(const char* kind, const char* head);
 static void gpsBodyWrite(const char* extra);
 static void noteUserCheckinResult(bool ok);
 static bool startBench(BenchKind k);
-static void gpsAutoNote(LocRes res, const char* summary);
+static bool saveCfg();
+static void storeExactFix(const GpsFix& f, bool persist);
+static void gpsAutoNote(LocRes res, const char* summary, const char* exactSummary = nullptr);
 static void gpsAutoOnDone();
 static bool startGpsAuto(GpsRunKind kind);
 static void gpsScheduleAfterRun(bool failed);
@@ -348,6 +373,8 @@ static void startLocPoll();
 static void locPollOnResult(BG77Modem::Status st);
 static void gpsApplyAcceptedFix();
 static void gpsNoteNoFix();
+static bool atAsksPosition(const char* cmd);
+static void clearExactOverlay();
 
 static bool configured() {
   if (!tokenReady()) return false;
@@ -521,13 +548,27 @@ static void noteImei(const char* buf) {
   }
 }
 
-static void recordLastFix(const GpsFix& f) {
-  gLastFix.lat = f.lat;
-  gLastFix.lon = f.lon;
-  gLastFix.hdop = f.hdop;
-  gLastFix.sats = f.sats;
-  gLastFix.ms = millis();
-  gLastFix.valid = true;
+static void clearExactOverlay() {
+  gExactOverlay = false;
+  gExactHead[0] = 0;
+  gExactBody[0] = 0;
+}
+
+static void storeExactFix(const GpsFix& f, bool persist) {
+  if (!gpsCoordValid(f.lat, f.lon)) return;
+  gExactLat = f.lat;
+  gExactLon = f.lon;
+  gExactHdop = f.hdop;
+  gExactSats = f.sats;
+  gExactMs = millis();
+  gExactValid = true;
+  gExactFresh = true;
+  if (persist && !saveCfg()) Serial.println("lte gps: exact fix not saved");
+}
+
+static void rememberExactHead(const char* text) {
+  sanitizeInto(gExactHead, sizeof(gExactHead), text ? text : "");
+  gExactOverlay = gExactHead[0] != 0;
 }
 
 static bool parseGpsFix(const char* buf) {
@@ -541,21 +582,35 @@ static bool parseGpsFix(const char* buf) {
       return false;
     }
     gGpsCurFix = f;
-    recordLastFix(f);
     char line[160];
     snprintf(line, sizeof(line), "lte gps: fix lat=%.5f lon=%.5f hdop=%.1f sats=%d",
              f.lat, f.lon, (double)f.hdop, f.sats);
     Serial.println(line);
     return true;
   }
-  recordLastFix(f);
+  // Bench accepts any parseable fix. Mesh head/body stay coarse; serial sees exact.
+  storeExactFix(f, true);
   char line[160];
   snprintf(line, sizeof(line), "lte gps: fix lat=%.5f lon=%.5f hdop=%.1f sats=%d",
            f.lat, f.lon, (double)f.hdop, f.sats);
   Serial.println(line);
+  double clat = f.lat, clon = f.lon;
+  if (!gpsCoarseSnap(f.lat, f.lon, gGpsGridM, &clat, &clon)) {
+    clat = 0;
+    clon = 0;
+  }
   lastSetHead("gps: FIX lat=%.5f lon=%.5f hdop=%.1f sats=%d",
-              f.lat, f.lon, (double)f.hdop, f.sats);
+              clat, clon, (double)f.hdop, f.sats);
+  char exact[96];
+  snprintf(exact, sizeof(exact), "gps: FIX lat=%.5f lon=%.5f hdop=%.1f sats=%d",
+           f.lat, f.lon, (double)f.hdop, f.sats);
+  rememberExactHead(exact);
   return true;
+}
+
+static bool atAsksPosition(const char* cmd) {
+  if (!cmd) return false;
+  return containsNoCase(cmd, "QGPS") || containsNoCase(cmd, "CGNSS") || containsNoCase(cmd, "GNSS");
 }
 
 static bool due(uint32_t when, uint32_t now) {
@@ -608,12 +663,14 @@ static void lastSetHead(const char* fmt, ...) {
   vsnprintf(buf, sizeof(buf), fmt, ap);
   va_end(ap);
   sanitizeInto(gLastHead, sizeof(gLastHead), buf);
+  clearExactOverlay();
 }
 
 static void lastBegin(const char* kind, const char* head) {
   copyClip(gLastKind, sizeof(gLastKind), kind ? kind : "");
   gLastBody[0] = 0;
   sanitizeInto(gLastHead, sizeof(gLastHead), head ? head : "");
+  clearExactOverlay();
 }
 
 // Opens one body entry. The separator is written by lastEntryCommit so a
@@ -645,14 +702,48 @@ static void lastBodyAdd(const char* str) {
   lastEntryCommit(sepAt, sepLen, slot[0] != 0);
 }
 
+static bool textHasExactPos(const char* s) {
+  if (!s || !s[0]) return false;
+  return containsNoCase(s, "+QGPSLOC") || containsNoCase(s, "QGPS") || containsNoCase(s, "lat=") ||
+         containsNoCase(s, "lon=") || containsNoCase(s, "GNSS");
+}
+
+// Public gps body never keeps a raw +QGPSLOC line or lat=/lon= numbers.
 static void gpsBodyWrite(const char* extra) {
-  sanitizeInto(gGpsExtra, sizeof(gGpsExtra), extra ? extra : "");
+  bool pos = textHasExactPos(extra);
+  char coarse[160];
+  if (pos) copyClip(coarse, sizeof(coarse), "+QGPSLOC: (exact position is serial/LTE only)");
+  else copyClip(coarse, sizeof(coarse), extra ? extra : "");
+  sanitizeInto(gGpsExtra, sizeof(gGpsExtra), coarse);
   gLastBody[0] = 0;
   char r[24];
   snprintf(r, sizeof(r), "retries=%d", gGpsTries);
   lastBodyAdd(r);
   if (gGpsAlready) lastBodyAdd("already active");
   if (gGpsExtra[0]) lastBodyAdd(gGpsExtra);
+
+  gExactBody[0] = 0;
+  if (!pos && !gExactOverlay) return;
+  size_t u = 0;
+  auto add = [&](const char* piece) {
+    if (!piece || !piece[0] || u + 1 >= sizeof(gExactBody)) return;
+    if (u) {
+      if (u + 4 >= sizeof(gExactBody)) return;
+      memcpy(gExactBody + u, " | ", 3);
+      u += 3;
+      gExactBody[u] = 0;
+    }
+    size_t room = sizeof(gExactBody) - u;
+    sanitizeInto(gExactBody + u, room, piece);
+    u += strlen(gExactBody + u);
+  };
+  add(r);
+  if (gGpsAlready) add("already active");
+  if (extra && extra[0]) add(extra);
+  if (pos) {
+    if (!gExactHead[0]) sanitizeInto(gExactHead, sizeof(gExactHead), gLastHead);
+    gExactOverlay = true;
+  }
 }
 
 static bool lineIs(const char* s, size_t n, const char* lit) {
@@ -863,11 +954,23 @@ static bool saveCfg() {
   if (gMode == Mode::Off) mode = "off";
   else if (gMode == Mode::Sms) mode = "sms";
   char buf[1100];
-  snprintf(buf, sizeof(buf),
-           "url=%s\nid=%s\ntoken=%s\napn=%s\ninterval=%lu\nminv=%u\nmode=%s\nsms_allow=%s\nsms_pass=%s\n"
-           "gps=%s\ngps_int=%lu\ngps_move=%lu\n",
-           gUrl, gId, gToken, gApn, (unsigned long)gInterval, (unsigned)gMinV, mode, gAllow, gPass,
-           gGpsOn ? "on" : "off", (unsigned long)gGpsIntHours, (unsigned long)gGpsMoveM);
+  int n = snprintf(buf, sizeof(buf),
+                   "url=%s\nid=%s\ntoken=%s\napn=%s\ninterval=%lu\nminv=%u\nmode=%s\nsms_allow=%s\nsms_pass=%s\n"
+                   "gps=%s\ngps_int=%lu\ngps_move=%lu\ngps_mesh=%s\ngps_grid=%lu\n",
+                   gUrl, gId, gToken, gApn, (unsigned long)gInterval, (unsigned)gMinV, mode, gAllow, gPass,
+                   gGpsOn ? "on" : "off", (unsigned long)gGpsIntHours, (unsigned long)gGpsMoveM,
+                   gGpsMesh == GpsMesh::Coarse ? "coarse" : "off", (unsigned long)gGpsGridM);
+  if (n < 0 || (size_t)n >= sizeof(buf)) {
+    f.close();
+    return false;
+  }
+  if (gExactValid) {
+    int m = snprintf(buf + n, sizeof(buf) - (size_t)n, "fix_lat=%.6f\nfix_lon=%.6f\n", gExactLat, gExactLon);
+    if (m < 0 || (size_t)m >= sizeof(buf) - (size_t)n) {
+      f.close();
+      return false;
+    }
+  }
 #if defined(LTE_OTA) && LTE_OTA
   lteOtaCfgAppend(buf, sizeof(buf));
 #endif
@@ -891,6 +994,15 @@ static void applyDefaults() {
   gGpsOn = true;
   gGpsIntHours = 12;
   gGpsMoveM = 200;
+  gGpsMesh = GpsMesh::Coarse;
+  gGpsGridM = 1000;
+  gExactValid = false;
+  gExactFresh = false;
+  gExactLat = 0;
+  gExactLon = 0;
+  gExactHdop = 0;
+  gExactSats = 0;
+  gExactMs = 0;
 #if defined(LTE_OTA) && LTE_OTA
   lteOtaApplyDefaults();
 #endif
@@ -898,6 +1010,8 @@ static void applyDefaults() {
 
 static void loadCfg() {
   applyDefaults();
+  bool sawFixLat = false;
+  bool sawFixLon = false;
   if (!gFs || !gFs->exists(kCfgPath)) return;
   File f = gFs->open(kCfgPath, FILE_O_READ);
   if (!f) return;
@@ -938,11 +1052,38 @@ static void loadCfg() {
     } else if (strcmp(line, "gps_move") == 0) {
       unsigned long m = strtoul(v, nullptr, 10);
       if (m >= 10UL && m <= 20000UL) gGpsMoveM = (uint32_t)m;
+    } else if (strcmp(line, "gps_mesh") == 0) {
+      if (strcmp(v, "off") == 0) gGpsMesh = GpsMesh::Off;
+      else if (strcmp(v, "coarse") == 0) gGpsMesh = GpsMesh::Coarse;
+    } else if (strcmp(line, "gps_grid") == 0) {
+      unsigned long m = strtoul(v, nullptr, 10);
+      if (m >= 100UL && m <= 50000UL) gGpsGridM = (uint32_t)m;
+    } else if (strcmp(line, "fix_lat") == 0) {
+      char* end = nullptr;
+      double x = strtod(v, &end);
+      if (end != v && end && *end == 0) {
+        gExactLat = x;
+        sawFixLat = true;
+      }
+    } else if (strcmp(line, "fix_lon") == 0) {
+      char* end = nullptr;
+      double x = strtod(v, &end);
+      if (end != v && end && *end == 0) {
+        gExactLon = x;
+        sawFixLon = true;
+      }
 #if defined(LTE_OTA) && LTE_OTA
     } else {
       lteOtaLoadKey(line, v);
 #endif
     }
+  }
+  if (sawFixLat && sawFixLon && gpsCoordValid(gExactLat, gExactLon)) {
+    gExactValid = true;
+    gExactFresh = false;
+  } else {
+    gExactValid = false;
+    gExactFresh = false;
   }
   if (gInterval < (uint32_t)kMinInterval) gInterval = kMinInterval;
   if (gInterval > (uint32_t)kMaxInterval) gInterval = kMaxInterval;
@@ -1162,16 +1303,18 @@ static bool buildStatusJson() {
   if (!appendEsc(gJson, sizeof(gJson), &u, msg)) return false;
   if (!jbAdd(gJson, sizeof(gJson), &u, "\"")) return false;
   {
-    char loc[96];
+    char loc[120];
     double lat = 0, lon = 0;
-    if (gLastFix.valid) {
+    if (gExactValid && gpsCoordValid(gExactLat, gExactLon)) {
       if (!jbAdd(gJson, sizeof(gJson), &u, ",\"loc_src\":\"gps\"")) return false;
-      snprintf(loc, sizeof(loc), ",\"lat\":%.6f,\"lon\":%.6f", gLastFix.lat, gLastFix.lon);
+      snprintf(loc, sizeof(loc), ",\"lat\":%.6f,\"lon\":%.6f", gExactLat, gExactLon);
       if (!jbAdd(gJson, sizeof(gJson), &u, loc)) return false;
-      snprintf(loc, sizeof(loc), ",\"loc_hdop\":%.1f,\"loc_sats\":%d,\"loc_age_s\":%lu",
-               (double)gLastFix.hdop, gLastFix.sats,
-               (unsigned long)((millis() - gLastFix.ms) / 1000UL));
-      if (!jbAdd(gJson, sizeof(gJson), &u, loc)) return false;
+      if (gExactFresh) {
+        snprintf(loc, sizeof(loc), ",\"loc_hdop\":%.1f,\"loc_sats\":%d,\"loc_age_s\":%lu",
+                 (double)gExactHdop, gExactSats,
+                 (unsigned long)((millis() - gExactMs) / 1000UL));
+        if (!jbAdd(gJson, sizeof(gJson), &u, loc)) return false;
+      }
     } else if (gGetStored && gGetStored(&lat, &lon) && gpsCoordValid(lat, lon)) {
       if (!jbAdd(gJson, sizeof(gJson), &u, ",\"loc_src\":\"manual\"")) return false;
       snprintf(loc, sizeof(loc), ",\"lat\":%.6f,\"lon\":%.6f", lat, lon);
@@ -1179,6 +1322,9 @@ static bool buildStatusJson() {
     } else {
       if (!jbAdd(gJson, sizeof(gJson), &u, ",\"loc_src\":\"none\"")) return false;
     }
+    if (!jbAdd(gJson, sizeof(gJson), &u, ",\"loc_mesh\":\"")) return false;
+    if (!jbAdd(gJson, sizeof(gJson), &u, gGpsMesh == GpsMesh::Coarse ? "coarse" : "off")) return false;
+    if (!jbAdd(gJson, sizeof(gJson), &u, "\"")) return false;
     const char* res = locResWord(gLocRes);
     if (res) {
       if (!jbAdd(gJson, sizeof(gJson), &u, ",\"loc_res\":\"")) return false;
@@ -2182,39 +2328,75 @@ static bool queueLocate(LocReq src, char* err, size_t errCap) {
   return true;
 }
 
-static void gpsAutoNote(LocRes res, const char* summary) {
+static void gpsAutoNote(LocRes res, const char* summary, const char* exactSummary) {
   gLocRes = res;
   sanitizeInto(gGpsAutoSummary, sizeof(gGpsAutoSummary), summary ? summary : "");
+  const char* ex = (exactSummary && exactSummary[0]) ? exactSummary : (summary ? summary : "");
+  sanitizeInto(gExactSummary, sizeof(gExactSummary), ex);
   lastBegin("gps", gGpsAutoSummary[0] ? gGpsAutoSummary : "gpsloc");
+  if (gExactSummary[0] && strcmp(gExactSummary, gGpsAutoSummary) != 0) {
+    sanitizeInto(gExactHead, sizeof(gExactHead), gExactSummary);
+    gExactBody[0] = 0;
+    gExactOverlay = true;
+  }
 }
 
 static void gpsApplyAcceptedFix() {
   const GpsFix& f = gGpsCurFix;
-  double storedLat = 0, storedLon = 0;
-  bool haveStored = false;
-  if (gGetStored && gGetStored(&storedLat, &storedLon)) {
-    haveStored = gpsCoordValid(storedLat, storedLon);
-  } else {
-    haveStored = gpsCoordValid(storedLat, storedLon);
-  }
+  bool haveExact = gExactValid && gpsCoordValid(gExactLat, gExactLon);
   double dist = 0;
   GpsApplyKind ak = (gGpsRunKind == GpsRunKind::Boot) ? GPS_APPLY_BOOT : GPS_APPLY_PERIODIC;
-  bool should = gpsShouldApply(ak, haveStored, storedLat, storedLon, f.lat, f.lon, gGpsMoveM, &dist);
-  bool doApply = should && gGpsOn && gApplyLoc && gpsCoordValid(f.lat, f.lon);
-  if (doApply) gApplyLoc(f.lat, f.lon);
-  char sum[96];
+  bool should = gpsShouldApply(ak, haveExact, gExactLat, gExactLon, f.lat, f.lon, gGpsMoveM, &dist);
+  if (!haveExact) dist = 0;
   unsigned moved = (dist < 0) ? 0 : (unsigned)(dist + 0.5);
-  if (doApply) {
-    snprintf(sum, sizeof(sum), "gpsloc: UPDATED lat=%.5f lon=%.5f moved=%um hdop=%.1f sats=%d",
-             f.lat, f.lon, moved, (double)f.hdop, f.sats);
-    gpsAutoNote((ak == GPS_APPLY_BOOT || !haveStored) ? LocRes::Ok : LocRes::Moved, sum);
-  } else if (!gGpsOn) {
-    snprintf(sum, sizeof(sum), "unchanged moved=%um", moved);
-    gpsAutoNote(LocRes::Off, sum);
-  } else {
-    snprintf(sum, sizeof(sum), "unchanged moved=%um", moved);
-    gpsAutoNote(LocRes::Unchanged, sum);
+  bool valid = gpsCoordValid(f.lat, f.lon);
+  if (should && valid) storeExactFix(f, true);
+
+  double clat = 0, clon = 0;
+  bool snapped = valid && gpsCoarseSnap(f.lat, f.lon, gGpsGridM, &clat, &clon);
+  bool applied = false;
+  if (should && valid && snapped && gGpsOn && gGpsMesh == GpsMesh::Coarse && gApplyLoc) {
+    double slat = 0, slon = 0;
+    bool haveNode = gGetStored && gGetStored(&slat, &slon);
+    bool same = haveNode && gpsCoarseSame(clat, slat) && gpsCoarseSame(clon, slon);
+    if (!same) applied = gApplyLoc(clat, clon);
   }
+
+  char coarse[96];
+  char exact[96];
+  LocRes res = LocRes::Unchanged;
+  if (applied) {
+    snprintf(coarse, sizeof(coarse), "gpsloc: UPDATED lat=%.5f lon=%.5f moved=%um hdop=%.1f sats=%d",
+             clat, clon, moved, (double)f.hdop, f.sats);
+    snprintf(exact, sizeof(exact), "gpsloc: UPDATED lat=%.5f lon=%.5f moved=%um hdop=%.1f sats=%d",
+             f.lat, f.lon, moved, (double)f.hdop, f.sats);
+    res = (ak == GPS_APPLY_BOOT || !haveExact) ? LocRes::Ok : LocRes::Moved;
+  } else if (!gGpsOn) {
+    snprintf(coarse, sizeof(coarse), "unchanged moved=%um", moved);
+    if (should && valid) {
+      snprintf(exact, sizeof(exact), "gpsloc: UPDATED lat=%.5f lon=%.5f moved=%um hdop=%.1f sats=%d",
+               f.lat, f.lon, moved, (double)f.hdop, f.sats);
+    } else {
+      snprintf(exact, sizeof(exact), "unchanged moved=%um", moved);
+    }
+    res = LocRes::Off;
+  } else if (gGpsMesh == GpsMesh::Off && should && valid) {
+    snprintf(coarse, sizeof(coarse), "gpsloc: stored mesh=off moved=%um hdop=%.1f sats=%d",
+             moved, (double)f.hdop, f.sats);
+    snprintf(exact, sizeof(exact), "gpsloc: UPDATED lat=%.5f lon=%.5f moved=%um hdop=%.1f sats=%d",
+             f.lat, f.lon, moved, (double)f.hdop, f.sats);
+    res = (ak == GPS_APPLY_BOOT || !haveExact) ? LocRes::Ok : LocRes::Moved;
+  } else if (should && valid) {
+    snprintf(coarse, sizeof(coarse), "unchanged moved=%um", moved);
+    snprintf(exact, sizeof(exact), "gpsloc: cell same lat=%.5f lon=%.5f moved=%um hdop=%.1f sats=%d",
+             f.lat, f.lon, moved, (double)f.hdop, f.sats);
+    res = LocRes::Unchanged;
+  } else {
+    snprintf(coarse, sizeof(coarse), "unchanged moved=%um", moved);
+    snprintf(exact, sizeof(exact), "unchanged moved=%um", moved);
+    res = LocRes::Unchanged;
+  }
+  gpsAutoNote(res, coarse, exact);
 }
 
 static void gpsScheduleAfterRun(bool failed) {
@@ -2483,15 +2665,38 @@ static void atNoteWaiting(const char* cmd) {
   rememberAt(cmd);
   copyClip(gLastKind, sizeof(gLastKind), "at");
   gLastBody[0] = 0;
+  if (atAsksPosition(cmd)) {
+    lastSetHead("at: (position is serial/LTE only) (waiting)");
+    char eh[96];
+    snprintf(eh, sizeof(eh), "at: %.40s (waiting)", gAtShown[0] ? gAtShown : "AT");
+    sanitizeInto(gExactHead, sizeof(gExactHead), eh);
+    gExactBody[0] = 0;
+    gExactOverlay = true;
+    return;
+  }
   lastSetHead("at: %.40s (waiting)", gAtShown[0] ? gAtShown : "AT");
 }
 
 static void atNoteResult(BG77Modem::Status st) {
-  gLastBody[0] = 0;
-  respSummary(gModem.response(), gLastBody, sizeof(gLastBody), true);
-  if (!gLastBody[0]) {
-    copyClip(gLastBody, sizeof(gLastBody), st == BG77Modem::Status::Timeout ? "timeout" : "OK");
+  char exact[512];
+  respSummary(gModem.response(), exact, sizeof(exact), true);
+  if (!exact[0]) {
+    copyClip(exact, sizeof(exact), st == BG77Modem::Status::Timeout ? "timeout" : "OK");
   }
+  bool pos = textHasExactPos(exact) || atAsksPosition(gAtShown);
+  if (pos) {
+    copyClip(gLastBody, sizeof(gLastBody), "+QGPSLOC: (exact position is serial/LTE only)");
+    lastSetHead("at: (position is serial/LTE only)");
+    char eh[96];
+    if (st == BG77Modem::Status::Timeout)
+      snprintf(eh, sizeof(eh), "at: %.40s (timeout)", gAtShown[0] ? gAtShown : "AT");
+    else snprintf(eh, sizeof(eh), "at: %.40s", gAtShown[0] ? gAtShown : "AT");
+    sanitizeInto(gExactHead, sizeof(gExactHead), eh);
+    sanitizeInto(gExactBody, sizeof(gExactBody), exact);
+    gExactOverlay = true;
+    return;
+  }
+  copyClip(gLastBody, sizeof(gLastBody), exact);
   if (st == BG77Modem::Status::Timeout) lastSetHead("at: %.40s (timeout)", gAtShown[0] ? gAtShown : "AT");
   else lastSetHead("at: %.40s", gAtShown[0] ? gAtShown : "AT");
 }
@@ -3120,7 +3325,7 @@ static const char kHelp1[] =
     "lte: status test[ scan] gps[ auto] at <c> at! <s> <c> off abort checkin last [n] ver help 2";
 #endif
 static const char kHelp2[] =
-    "set/get lte.url id token apn interval minv mode sms.allow sms.pass gps[.interval .move .last] | timeout <s> | idle <s>";
+    "set/get lte.url id token apn interval minv mode sms.allow sms.pass gps[.int .move .mesh .grid .last] | timeout <s> | idle <s>";
 static_assert(sizeof(kHelp1) <= 160, "kHelp1 must be <=159 chars");
 static_assert(sizeof(kHelp2) <= 160, "kHelp2 must be <=159 chars");
 
@@ -3167,7 +3372,8 @@ static void printLteHelp() {
 #endif
   Serial.println("  get/set lte.url|id|token|apn|interval|minv|mode|sms.allow|sms.pass");
   Serial.println("  get/set lte.gps on|off (default on); .interval 0..168 h (12); .move 10..20000 m (200)");
-  Serial.println("  get lte.gps.last  last auto-location summary (RAM)");
+  Serial.println("  get/set lte.gps.mesh off|coarse (default coarse); .grid 100..50000 m (1000)");
+  Serial.println("  get lte.gps.last  auto summary (exact on serial/LTE; coarse on the mesh)");
   Serial.println("  get lte.token     (none), set, or set ...last4 - never the token");
   Serial.println("  get lte.sms.pass  set or (none)");
 }
@@ -3189,10 +3395,64 @@ static bool replyStatus(char* reply) {
   return putReply(reply, line);
 }
 
-static bool replyLastPage(int page, char* reply) {
-  if (!gLastHead[0]) return putReply(reply, "(no result yet)");
-  size_t headLen = strlen(gLastHead);
-  size_t bodyLen = gLastBody[0] ? strlen(gLastBody) : 0;
+static bool exactAllowed(bool remote) {
+  if (!remote) return true;
+  return lteCheckinWorkerCli();
+}
+
+static bool startsNoCaseAt(const char* s, const char* lit) {
+  if (!s || !lit) return false;
+  for (; *lit; s++, lit++) {
+    char c = *s;
+    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    char d = *lit;
+    if (d >= 'A' && d <= 'Z') d = (char)(d - 'A' + 'a');
+    if (c != d) return false;
+  }
+  return true;
+}
+
+// Mesh result pages must not carry a GNSS fix. Storage is already coarse;
+// this is the backstop for a +QGPSLOC line or a lat=/lon= number.
+static void redactMeshPosition(char* s, size_t cap) {
+  if (!s || cap < 2) return;
+  char out[160];
+  size_t lim = cap < sizeof(out) ? cap : sizeof(out);
+  size_t w = 0;
+  const char* p = s;
+  while (*p && w + 1 < lim) {
+    if (startsNoCaseAt(p, "+qgpsloc")) {
+      const char* msg = "+QGPSLOC: (exact position is serial/LTE only)";
+      size_t ml = strlen(msg);
+      if (w + ml + 1 > lim) break;
+      memcpy(out + w, msg, ml);
+      w += ml;
+      p += 8;
+      while (*p && *p != '|' && *p != ';') p++;
+      continue;
+    }
+    if (startsNoCaseAt(p, "lat=") || startsNoCaseAt(p, "lon=")) {
+      p += 4;
+      if (*p == '+' || *p == '-') p++;
+      while ((*p >= '0' && *p <= '9') || *p == '.') p++;
+      continue;
+    }
+    out[w++] = *p++;
+  }
+  out[w] = 0;
+  memcpy(s, out, w + 1);
+}
+
+static bool replyLastPage(int page, char* reply, bool remote) {
+  const char* head = gLastHead;
+  const char* body = gLastBody;
+  if (exactAllowed(remote) && gExactOverlay) {
+    if (gExactHead[0]) head = gExactHead;
+    body = gExactBody;
+  }
+  if (!head || !head[0]) return putReply(reply, "(no result yet)");
+  size_t headLen = strlen(head);
+  size_t bodyLen = (body && body[0]) ? strlen(body) : 0;
   size_t len = headLen + (bodyLen ? 3 + bodyLen : 0);
   const int pageSz = 140;
   int m = (int)((len + (size_t)pageSz - 1) / (size_t)pageSz);
@@ -3213,12 +3473,13 @@ static bool replyLastPage(int page, char* reply) {
   for (size_t i = 0; i < n; i++) {
     size_t idx = off + i;
     char c;
-    if (idx < headLen) c = gLastHead[idx];
+    if (idx < headLen) c = head[idx];
     else if (idx < headLen + 3) c = " | "[idx - headLen];
-    else c = gLastBody[idx - headLen - 3];
+    else c = body[idx - headLen - 3];
     buf[pref + (int)i] = c;
   }
   buf[pref + (int)n] = 0;
+  if (!exactAllowed(remote)) redactMeshPosition(buf, sizeof(buf));
   return putReply(reply, buf);
 }
 
@@ -3312,9 +3573,18 @@ static void printLteStatus() {
   Serial.print((unsigned long)gGpsIntHours);
   Serial.print(" h  move ");
   Serial.print((unsigned long)gGpsMoveM);
+  Serial.print(" m  mesh ");
+  Serial.print(gGpsMesh == GpsMesh::Coarse ? "coarse" : "off");
+  Serial.print("  grid ");
+  Serial.print((unsigned long)gGpsGridM);
   Serial.println(" m");
   Serial.print("  gps last: ");
-  Serial.println(gGpsAutoSummary[0] ? gGpsAutoSummary : "(none)");
+  {
+    char shown[96];
+    copyClip(shown, sizeof(shown), gGpsAutoSummary[0] ? gGpsAutoSummary : "(none)");
+    redactMeshPosition(shown, sizeof(shown));
+    Serial.println(shown);
+  }
   Serial.print("  gps next: ");
   if (!gGpsOn) Serial.println("off");
   else if (gGpsNextMs == 0) Serial.println("none");
@@ -3361,14 +3631,14 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote) {
     if (!remote) printLteStatus();
     return replyStatus(reply);
   }
-  if (strcmp(command, "lte last") == 0) return replyLastPage(1, reply);
+  if (strcmp(command, "lte last") == 0) return replyLastPage(1, reply, remote);
   if (strncmp(command, "lte last ", 9) == 0) {
     const char* a = command + 9;
     if (*a < '1' || *a > '9') return putReply(reply, "Err - page");
     char* end = nullptr;
     long p = strtol(a, &end, 10);
     if (end == a || *end != 0 || p < 1 || p > 99) return putReply(reply, "Err - page");
-    return replyLastPage((int)p, reply);
+    return replyLastPage((int)p, reply, remote);
   }
   if (strcmp(command, "lte test") == 0 || strcmp(command, "lte test scan") == 0) {
     if (lteBusy()) return putReply(reply, "Err - lte busy");
@@ -3450,10 +3720,14 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote) {
     long s = strtol(command + 8, &end, 10);
     if (end == command + 8 || s < 1 || s > 180) return putReply(reply, "Err - lte at! <sec> <cmd>");
     while (*end == ' ') end++;
+    if (!exactAllowed(remote) && atAsksPosition(end))
+      return putReply(reply, "Err - position is serial/LTE only");
     if (lteBusy() && !atIdle()) return putReply(reply, "Err - lte busy");
     return queueAtCmd(end, (uint32_t)s * 1000UL, reply);
   }
   if (strncmp(command, "lte at ", 7) == 0) {
+    if (!exactAllowed(remote) && atAsksPosition(command + 7))
+      return putReply(reply, "Err - position is serial/LTE only");
     if (lteBusy() && !atIdle()) return putReply(reply, "Err - lte busy");
     return queueAtCmd(command + 7, gAtTimeoutMs, reply);
   }
@@ -3528,7 +3802,14 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote) {
       snprintf(b, sizeof(b), "%lu", (unsigned long)gGpsMoveM);
       return putReply(reply, b);
     }
+    if (strcmp(k, "gps.mesh") == 0) return putReply(reply, gGpsMesh == GpsMesh::Coarse ? "coarse" : "off");
+    if (strcmp(k, "gps.grid") == 0) {
+      char b[16];
+      snprintf(b, sizeof(b), "%lu", (unsigned long)gGpsGridM);
+      return putReply(reply, b);
+    }
     if (strcmp(k, "gps.last") == 0) {
+      if (exactAllowed(remote) && gExactSummary[0]) return putReply(reply, gExactSummary);
       return putReply(reply, gGpsAutoSummary[0] ? gGpsAutoSummary : "(none)");
     }
     return putReply(reply, "Err - unknown lte key");
@@ -3638,6 +3919,20 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote) {
     long m = strtol(rest + 9, nullptr, 10);
     if (m < 10 || m > 20000) return putReply(reply, "Err - 10..20000");
     gGpsMoveM = (uint32_t)m;
+    ok = true;
+  } else if (strncmp(rest, "gps.mesh ", 9) == 0) {
+    char tmp[12];
+    trimCopy(tmp, sizeof(tmp), rest + 9);
+    if (strcmp(tmp, "off") == 0) gGpsMesh = GpsMesh::Off;
+    else if (strcmp(tmp, "coarse") == 0) gGpsMesh = GpsMesh::Coarse;
+    else return putReply(reply, "Err - off|coarse");
+    ok = true;
+  } else if (strncmp(rest, "gps.grid ", 9) == 0) {
+    char* end = nullptr;
+    long m = strtol(rest + 9, &end, 10);
+    if (end == rest + 9 || (end && *end != 0) || m < 100 || m > 50000)
+      return putReply(reply, "Err - 100..50000");
+    gGpsGridM = (uint32_t)m;
     ok = true;
   } else if (strncmp(rest, "gps ", 4) == 0) {
     char tmp[8];

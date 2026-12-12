@@ -119,6 +119,7 @@ void setup() {
         return true;
       },
       [](double lat, double lon) -> bool {
+        // Coarse cell center only. The exact GNSS fix stays in the LTE store.
         NodePrefs* p = the_mesh.getNodePrefs();
         p->node_lat = lat;
         p->node_lon = lon;

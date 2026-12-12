@@ -1,5 +1,6 @@
 #include "GpsLoc.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -171,6 +172,154 @@ int main() {
   else fail("sms needs space", "matched");
   if (!gpsLocSmsMatch("secret", "secret reboot")) pass("sms other verb");
   else fail("sms other verb", "matched");
+
+  if (gpsCoarseSame(1.0, 1.0 + 1e-6) && !gpsCoarseSame(1.0, 1.0 + 1.1e-6))
+    pass("coarse same 1e-6");
+  else fail("coarse same 1e-6", "tolerance");
+  if (!gpsCoarseSame(NAN, 1.0)) pass("coarse same rejects nan");
+  else fail("coarse same rejects nan", "true");
+
+  auto axisOk = [](double lat, double lon, double clat, double clon, uint32_t grid, const char* name) {
+    double dlat = std::fabs(clat - lat) * 111320.0;
+    double dlon = clon - lon;
+    while (dlon > 180.0) dlon -= 360.0;
+    while (dlon < -180.0) dlon += 360.0;
+    double c = std::cos(clat * 3.14159265358979323846 / 180.0);
+    if (c < 0.01) c = 0.01;
+    double mlon = std::fabs(dlon) * 111320.0 * c;
+    double lim = (double)grid / 2.0 + 2.0;
+    if (dlat <= lim && mlon <= lim) return true;
+    char b[120];
+    std::snprintf(b, sizeof(b), "%s dlat=%.2f mlon=%.2f lim=%.1f", name, dlat, mlon, lim);
+    fail(name, b);
+    return false;
+  };
+
+  {
+    double a1, o1, a2, o2;
+    if (!gpsCoarseSnap(37.7749, -122.4194, 1000, &a1, &o1) ||
+        !gpsCoarseSnap(37.7749, -122.4194, 1000, &a2, &o2))
+      fail("coarse determinism", "false");
+    else if (a1 != a2 || o1 != o2) fail("coarse determinism", "mismatch");
+    else pass("coarse determinism");
+    if (std::fabs(a1 - 37.7749) > 1e-6 || std::fabs(o1 - (-122.4194)) > 1e-6)
+      pass("coarse differs from generic input");
+    else fail("coarse differs from generic input", "equal");
+    axisOk(37.7749, -122.4194, a1, o1, 1000, "generic within grid/2");
+  }
+
+  {
+    const uint32_t grid = 1000;
+    const double latStep = (double)grid / 111320.0;
+    double clat, clon;
+    gpsCoarseSnap(48.2, 11.5, grid, &clat, &clon);
+    double c = std::cos(clat * 3.14159265358979323846 / 180.0);
+    if (c < 0.01) c = 0.01;
+    double lonStep = latStep / c;
+    bool same = true;
+    const double frac[] = {0.0, 0.2, -0.2, 0.4, -0.4};
+    for (double fy : frac) {
+      for (double fx : frac) {
+        double lat = clat + fy * latStep;
+        double lon = clon + fx * lonStep;
+        double a, o;
+        if (!gpsCoarseSnap(lat, lon, grid, &a, &o) || a != clat || o != clon) same = false;
+        axisOk(lat, lon, a, o, grid, "cell point within grid/2");
+      }
+    }
+    if (same) pass("coarse one cell identical");
+    else fail("coarse one cell identical", "drift");
+
+    double nlat, nlon;
+    double nextLat = clat + latStep;
+    gpsCoarseSnap(nextLat, clon, grid, &nlat, &nlon);
+    if (near(nlat - clat, latStep, 1e-9)) pass("coarse neighbour lat one step");
+    else {
+      char b[80];
+      std::snprintf(b, sizeof(b), "dlat=%.12f step=%.12f", nlat - clat, latStep);
+      fail("coarse neighbour lat one step", b);
+    }
+    gpsCoarseSnap(clat, clon + lonStep, grid, &nlat, &nlon);
+    if (nlat == clat && near(nlon - clon, lonStep, 1e-9)) pass("coarse neighbour lon one step");
+    else {
+      char b[96];
+      std::snprintf(b, sizeof(b), "dlat=%.9f dlon=%.12f step=%.12f", nlat - clat, nlon - clon, lonStep);
+      fail("coarse neighbour lon one step", b);
+    }
+  }
+
+  {
+    double a, o;
+    if (!gpsCoarseSnap(-33.8688, -70.6693, 1000, &a, &o)) fail("coarse negative", "false");
+    else if (a >= 0 || o >= 0) fail("coarse negative", "sign");
+    else if (!axisOk(-33.8688, -70.6693, a, o, 1000, "neg within grid/2")) {
+    } else {
+      double a2, o2;
+      gpsCoarseSnap(-33.8688, -70.6693, 1000, &a2, &o2);
+      if (a == a2 && o == o2) pass("coarse negative lat/lon");
+      else fail("coarse negative lat/lon", "unstable");
+    }
+  }
+
+  {
+    double eLat, eLon, hLat, hLon;
+    gpsCoarseSnap(0.2, 10.0, 1000, &eLat, &eLon);
+    gpsCoarseSnap(70.0, 10.0, 1000, &hLat, &hLon);
+    double latStep = 1000.0 / 111320.0;
+    auto lonStepOf = [&](double snappedLat) {
+      double c = std::cos(snappedLat * 3.14159265358979323846 / 180.0);
+      if (c < 0.01) c = 0.01;
+      return latStep / c;
+    };
+    double s0 = lonStepOf(eLat);
+    double s70 = lonStepOf(hLat);
+    if (s70 > s0 * 2.0) pass("coarse high lat lon step grows");
+    else {
+      char b[80];
+      std::snprintf(b, sizeof(b), "s0=%.6f s70=%.6f", s0, s70);
+      fail("coarse high lat lon step grows", b);
+    }
+    double a80, o80, a80b, o80b;
+    gpsCoarseSnap(80.0, 15.0, 5000, &a80, &o80);
+    double step80 = lonStepOf(a80) * 5.0;  // grid 5000 is 5x the 1000 m step
+    (void)step80;
+    gpsCoarseSnap(80.0, o80 + (latStep * 5.0) / std::max(std::cos(a80 * 3.14159265358979323846 / 180.0), 0.01),
+                  5000, &a80b, &o80b);
+    if (a80b == a80 && o80b != o80) pass("coarse lat 80 lon neighbour");
+    else fail("coarse lat 80 lon neighbour", "stuck");
+    bool finite = true;
+    const double lats[] = {60.0, 70.0, 75.0, 80.0};
+    for (double lat : lats) {
+      double a, o;
+      if (!gpsCoarseSnap(lat, 25.0, 1000, &a, &o) || !std::isfinite(a) || !std::isfinite(o)) finite = false;
+      if (a < 59.0 || a > 81.0) finite = false;
+    }
+    if (finite) pass("coarse lat 60-80 finite");
+    else fail("coarse lat 60-80 finite", "range");
+  }
+
+  {
+    bool ok = true;
+    const double lats[] = {90.0, -90.0, 89.9, -89.9, 0.0};
+    const double lons[] = {0.0, 180.0, -180.0, 179.9, -179.9, 45.0};
+    for (double lat : lats) {
+      for (double lon : lons) {
+        double a, o;
+        if (!gpsCoarseSnap(lat, lon, 1000, &a, &o) || !std::isfinite(a) || !std::isfinite(o)) ok = false;
+        if (a < -90.0 || a > 90.0 || o < -180.0 || o > 180.0) ok = false;
+        double a2, o2;
+        gpsCoarseSnap(lat, lon, 50000, &a2, &o2);
+        if (!std::isfinite(a2) || !std::isfinite(o2) || a2 < -90.0 || a2 > 90.0 || o2 < -180.0 || o2 > 180.0)
+          ok = false;
+      }
+    }
+    double a, o;
+    if (!gpsCoarseSnap(1000.0, 1000.0, 1000, &a, &o)) ok = false;
+    if (a < -90.0 || a > 90.0 || o < -180.0 || o > 180.0) ok = false;
+    if (!gpsCoarseSnap(0.0, 0.0, 0, &a, &o)) ok = false;
+    if (ok) pass("coarse poles and antimeridian");
+    else fail("coarse poles and antimeridian", "blew up");
+  }
 
   if (gFail) {
     std::printf("FAIL test-gpsloc\n");

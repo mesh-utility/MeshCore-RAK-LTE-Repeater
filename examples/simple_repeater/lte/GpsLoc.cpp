@@ -84,6 +84,49 @@ static bool verbIsLoc(const char* v) {
   return strcmp(buf, "loc") == 0 || strcmp(buf, "gps") == 0 || strcmp(buf, "locate") == 0;
 }
 
+static double wrapLon(double lon) {
+  if (lon >= -180.0 && lon <= 180.0) return lon;
+  lon = fmod(lon + 180.0, 360.0);
+  if (lon < 0.0) lon += 360.0;
+  lon -= 180.0;
+  if (lon > 180.0) lon = 180.0;
+  if (lon < -180.0) lon = -180.0;
+  return lon;
+}
+
+bool gpsCoarseSnap(double lat, double lon, uint32_t gridM, double* clat, double* clon) {
+  if (!clat || !clon) return false;
+  if (!isfinite(lat) || !isfinite(lon)) return false;
+  if (gridM == 0) gridM = 1;
+  if (lat > 90.0) lat = 90.0;
+  if (lat < -90.0) lat = -90.0;
+  lon = wrapLon(lon);
+
+  double latStep = (double)gridM / 111320.0;
+  if (!(latStep > 0.0) || !isfinite(latStep)) return false;
+  double latIdx = floor(lat / latStep);
+  double coarseLat = (latIdx + 0.5) * latStep;
+  if (coarseLat > 90.0) coarseLat = 90.0;
+  if (coarseLat < -90.0) coarseLat = -90.0;
+
+  double c = cos(coarseLat * kPi / 180.0);
+  if (c < 0.01) c = 0.01;
+  double lonStep = latStep / c;
+  if (!(lonStep > 0.0) || !isfinite(lonStep)) return false;
+  double lonIdx = floor(lon / lonStep);
+  double coarseLon = (lonIdx + 0.5) * lonStep;
+  coarseLon = wrapLon(coarseLon);
+  if (!isfinite(coarseLat) || !isfinite(coarseLon)) return false;
+  *clat = coarseLat;
+  *clon = coarseLon;
+  return true;
+}
+
+bool gpsCoarseSame(double a, double b) {
+  if (!isfinite(a) || !isfinite(b)) return false;
+  return fabs(a - b) <= 1e-6;
+}
+
 bool gpsLocSmsMatch(const char* pass, const char* body) {
   if (!pass || !pass[0] || !body) return false;
   size_t pn = strlen(pass);

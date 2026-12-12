@@ -34,3 +34,12 @@ bool gpsParseQgpsloc(const char* resp, GpsFix* out);
 uint32_t gpsIntervalMs(uint32_t hours);
 // True when body is "<pass> loc|gps|locate" (pass exact, non-empty; verb case-insensitive).
 bool gpsLocSmsMatch(const char* pass, const char* body);
+
+// Deterministic snap to the center of a fixed grid cell. No randomness.
+// latStep = gridM/111320 deg. Lon step uses cos(snapped lat) only, and is at
+// least latStep/0.01 so the poles stay finite. Every point in one cell yields
+// the same output. Lat is clamped to +-90. Lon is wrapped into +-180.
+// gridM == 0 is treated as 1. Returns false on null outputs or non-finite input.
+bool gpsCoarseSnap(double lat, double lon, uint32_t gridM, double* clat, double* clon);
+// True when both values are finite and |a-b| <= 1e-6 degrees.
+bool gpsCoarseSame(double a, double b);

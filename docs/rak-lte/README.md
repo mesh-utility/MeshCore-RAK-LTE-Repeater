@@ -197,7 +197,7 @@ lte checkin
 | APN | `hologram` |
 | URL / id / token | placeholders → **not configured**, modem stays off |
 | Low-battery skip | `lte.minv` 3400 mV (check-in and every GPS run) |
-| GPS auto-location | on, interval 12 h, move 200 m. Boot 300 s, periodic 120 s |
+| GPS auto-location | on, interval 12 h, move 200 m, mesh coarse, grid 1000 m. Boot 300 s, periodic 120 s |
 | Failure backoff | 5 min, 10, 20, 40 … cap at interval; reset on success |
 | Per-attempt cap | 180 s, then `AT+QPOWD` / `POWERED DOWN`, else PWRKEY off pulse |
 | SMS / eDRX | compiled out unless `-DLTE_SMS_ENABLE=1` (not shipped) |
@@ -227,8 +227,10 @@ Works on USB serial and remote admin (`MyMesh::handleCommand`). Every reply is o
 | `get lte` / `get lte.*` / `set lte.*` | Prefs in `/lte.cfg`. Token and SMS pass never echoed |
 | `get/set lte.gps` | `on` or `off`, default on. Independent of `lte.mode` |
 | `get/set lte.gps.interval` | Hours 0..168, default 12. `0` = boot fix only |
-| `get/set lte.gps.move` | Metres 10..20000, default 200. Periodic/locate apply if moved farther, or if no stored location |
-| `get lte.gps.last` | Last auto-location summary (RAM). `set` is `Err - read only` |
+| `get/set lte.gps.move` | Metres 10..20000, default 200. Periodic/locate accept if the exact fix moved farther, or if no exact fix is stored |
+| `get/set lte.gps.mesh` | `off` or `coarse`, default `coarse`. `coarse` publishes a grid cell on the mesh. `off` never writes node lat/lon |
+| `get/set lte.gps.grid` | Cell size in metres, 100..50000, default 1000. `Err - 100..50000` |
+| `get lte.gps.last` | Last auto-location summary (RAM). Exact on USB serial and a dashboard `cli` job; coarse (no exact fix) on mesh admin. `set` is `Err - read only` |
 | `set lte.ota.url <https>` / `get lte.ota.url` | Manifest URL. Empty set clears it. `get` prints `(empty)` when unset. `Err - https only` otherwise |
 | `set lte.ota.minv <mV>` / `get lte.ota.minv` | OTA battery gate, default 3900, range 3300..4300 (`Err - 3300..4300`) |
 | `set lte.ota.pubkey <64 hex>` / `get lte.ota.pubkey` | Ed25519 public key, stored in `/lte.cfg` as `ota_pub`. `set lte.ota.pubkey -` or `none` clears it. `get` prints `(none)` or `ed25519 a1b2c3d4...` (first 8 hex digits only). Bad length: `Err - 64 hex chars` |
@@ -249,7 +251,7 @@ Admin text over the mesh, and a dashboard `cli` job, both get a single-line repl
 | --- | --- |
 | `lte` / `lte help` | `lte: status test[ scan] gps[ auto] at <c> at! <s> <c> off abort checkin last [n] ver help 2\|3` |
 | `lte help 3` | `update check\|start\|status\|abort\|clear\|local [sha] [name] \| ufs put <n> <sz>\|ls\|rm \| get/set lte.ota.url minv pubkey` |
-| `lte help 2` | `set/get lte.url id token apn interval minv mode sms.allow sms.pass gps[.interval .move .last] \| timeout <s> \| idle <s>` |
+| `lte help 2` | `set/get lte.url id token apn interval minv mode sms.allow sms.pass gps[.int .move .mesh .grid .last] \| timeout <s> \| idle <s>` |
 | `lte status` | `mode=periodic int=3600 cfg=no modem=off run=- last=none fails=0 csq=99 batt=4012mV` (`run` is `-`, `test`, `gps`, `at`, `checkin`, `ota`, `hold`, or `shutdown`) |
 | `get lte.ota.pubkey` | `(none)` or `ed25519` plus the first 8 hex digits and `...`. The full key is never in a reply |
 | `lte test` / `lte test scan` | `OK started - read result: lte last`, or `Err - lte busy` |
@@ -263,7 +265,7 @@ Admin text over the mesh, and a dashboard `cli` job, both get a single-line repl
 | `get lte.token` | `(none)` if empty or the `REPLACE` placeholder; otherwise `set`, and ` ...` plus the last 4 characters when the token is at least 12 characters. The token is never sent. |
 | `get lte.sms.pass` | `set` or `(none)` |
 
-`lte last` is RAM only (lost on reboot). The head is one line; the body is 2048 bytes, entries separated by ` | `. It records `lte test` (one entry per AT step), `lte gps` (searching / fix / no fix / QGPS failure, 5 min), the latest `lte at` reply, and a user `lte checkin` (`checkin: ok` or `checkin: FAIL …`). Periodic check-ins do not overwrite it. `lte abort` sets `<kind>: aborted`.
+`lte last` is RAM only (lost on reboot). The head is one line; the body is 2048 bytes, entries separated by ` | `. It records `lte test` (one entry per AT step), `lte gps` (searching / fix / no fix / QGPS failure, 5 min), the latest `lte at` reply, and a user `lte checkin` (`checkin: ok` or `checkin: FAIL …`). Periodic check-ins do not overwrite it. `lte abort` sets `<kind>: aborted`. The copy stored for the mesh is coarse: a GPS fix head uses the cell center, and a raw `+QGPSLOC` line is replaced with `+QGPSLOC: (exact position is serial/LTE only)`. USB serial and a dashboard `cli` job read a separate exact copy. A mesh-admin page also drops any `lat=` / `lon=` numbers that remain.
 
 Long AT replies are stored compactly: the echoed command line and a bare `OK` are dropped, and repeated whitespace is collapsed. A long `AT+QCFG="band"` hex mask is kept whole, then `lte last` pages it at 140 characters per page. Each page is still at most 159 characters (`[16/16] ` plus 140 is 148).
 
@@ -275,11 +277,35 @@ Long AT replies are stored compactly: the echoed command line and a bare `OK` ar
 
 BG77 GNSS (`AT+QGPS`) shares the modem with LTE. GPS and HTTPS never overlap: one phase machine, `AT+QGPSEND` then the same `QPOWD` / PWRKEY shutdown as check-in. `lte status` `run=` is `gps` during an auto run. A check-in that becomes due while GPS is running waits until Idle.
 
+The exact fix never goes out on the mesh. It lives in an LTE-only store (`fix_lat` / `fix_lon` in `/lte.cfg`, six decimal places, written when a new exact fix is accepted). Check-in JSON, USB serial, and a dashboard `cli` job may show it. The mesh advert, `get lat` / `get lon`, and mesh-admin replies only ever see a coarse cell or a location the owner typed with `set lat` / `set lon`.
+
+### Coarse grid
+
+`lte.gps.mesh` defaults to `coarse`. `off` never calls the location hook, so node lat/lon and the advert stay as they are (including a hand-typed pin).
+
+`coarse` snaps the exact fix to the center of a fixed grid. There is no random offset. `lat` step is `grid_m / 111320` degrees. Longitude step is that step divided by `max(cos(snapped latitude), 0.01)`, so it is the same for every point in one latitude row and it stays finite at the poles. Latitude is clamped to ±90 and longitude is wrapped into ±180. Every fix inside one cell produces the same coarse point, so averaging repeated mesh adverts does not recover the exact position.
+
+The movement check (`lte.gps.move`, boot always accepts) compares the new exact fix with the stored exact fix. On accept the exact store is updated and saved. The mesh is updated only when `lte.gps.mesh` is `coarse` and the new cell center differs from the current node location (1e-6 degrees). That save also flood-adverts once (`sendSelfAdvertisement(1500, true)`). The same cell does not save prefs and does not advert. A hand-typed `set lat` / `set lon` stays until an accepted fix whose cell center differs from that pin. A typed pin that is not already the cell center is replaced on the next accepted fix, because it is not within 1e-6 degrees of the center.
+
+A published cell still tells the mesh which area the node is in. With the default 1000 m grid that area is about 1 km across. The advert changes only when the node enters a new cell.
+
+### Who sees the exact fix
+
+| Channel | Exact fix |
+| --- | --- |
+| Check-in JSON (`lat` / `lon` when `loc_src` is `gps`) | yes |
+| USB serial, including `lte last` and `get lte.gps.last` | yes |
+| Dashboard `cli` job (`lteCheckinWorkerCli`) | yes |
+| Mesh advert, `get lat` / `get lon`, telemetry | no (coarse cell or a typed location) |
+| Mesh-admin `lte last`, `get lte.gps.last`, `lte at` | no |
+
+Mesh-admin `lte at` / `lte at!` that mention `QGPS`, `CGNSS`, or `GNSS` are rejected with `Err - position is serial/LTE only`. A mesh `lte last` page masks any `+QGPSLOC:` line to `+QGPSLOC: (exact position is serial/LTE only)` and drops `lat=` / `lon=` numbers. `lte status`, `lte ver`, and help replies do not contain coordinates.
+
 ### Auto-location
 
-Default **on**, independent of `lte.mode` (Off / unconfigured still take GPS fixes). First run is after the boot check-in, or `kBootDelayMs+30s` (90 s) if check-ins are off or unconfigured. Kind **BOOT** always applies a valid fix to `node_lat`/`node_lon` (and `sensors`), saves prefs, then flood-adverts (`sendSelfAdvertisement(1500, true)`). Later runs are **PERIODIC** (120 s timeout): apply only if there is no stored location or the fix moved more than `lte.gps.move` metres (haversine, R=6371000). Interval `0` means boot fix only. Battery below `lte.minv` skips the run (`skipped low battery`, retry in 1 h). Failures (no fix, poor fix, QGPS/modem fail, abort) retry in 1 h, at most 3 consecutive retries, then the normal interval.
+Default **on**, independent of `lte.mode` (Off / unconfigured still take GPS fixes). First run is after the boot check-in, or `kBootDelayMs+30s` (90 s) if check-ins are off or unconfigured. Kind **BOOT** always accepts a valid exact fix. Later runs are **PERIODIC** (120 s timeout): accept only if there is no stored exact fix or the exact fix moved more than `lte.gps.move` metres (haversine, R=6371000). Interval `0` means boot fix only. Battery below `lte.minv` skips the run (`skipped low battery`, retry in 1 h). Failures (no fix, poor fix, QGPS/modem fail, abort) retry in 1 h, at most 3 consecutive retries, then the normal interval.
 
-Auto-location accepts a fix only with HDOP ≤ 5.0 and sats ≥ 4 (and all 11 `+QGPSLOC` fields). Bench `lte gps` still accepts any parseable fix. `lte gps auto` and a server/SMS locate use a 300 s timeout and periodic apply rules. When `lte.gps` is off, explicit locate still runs and reports, but does **not** write node lat/lon.
+Auto-location accepts a fix only with HDOP ≤ 5.0 and sats ≥ 4 (and all 11 `+QGPSLOC` fields). Bench `lte gps` still accepts any parseable fix and stores it as the exact fix, but it does not move the mesh. `lte gps auto` and a server/SMS locate use a 300 s timeout and the same accept rules. When `lte.gps` is off, explicit locate still runs and can refresh the exact store, but does **not** write node lat/lon.
 
 `lte abort` cancels an auto run (`aborted` in `get lte.gps.last`), powers the modem down, and schedules a retry.
 
@@ -289,13 +315,16 @@ Auto-location accepts a fix only with HDOP ≤ 5.0 and sats ≥ 4 (and all 11 `+
 
 | Key | Type | When |
 | --- | --- | --- |
-| `loc_src` | string | always: `gps` (valid fix since boot), `manual` (stored node lat/lon, not 0/0), or `none` |
-| `lat`, `lon` | number | WGS84, 6 decimal places; omitted when `loc_src` is `none` |
-| `loc_hdop` | number | 1 decimal; GPS only |
-| `loc_sats` | number | GPS only |
-| `loc_age_s` | number | seconds since that GPS fix; GPS only |
+| `loc_src` | string | always: `gps` (exact fix in the LTE store, including one reloaded from `/lte.cfg`), `manual` (prefs node lat/lon, not 0/0; coarse cell or typed), or `none` |
+| `lat`, `lon` | number | WGS84, 6 decimal places. Exact when `loc_src` is `gps`. Omitted when `loc_src` is `none` |
+| `loc_hdop` | number | 1 decimal. Only after a fix taken this boot |
+| `loc_sats` | number | only after a fix taken this boot |
+| `loc_age_s` | number | seconds since that fix. Omitted after reboot until a new fix |
+| `loc_mesh` | string | always: `coarse` or `off` |
 | `loc_res` | string | last auto-location: `ok` `moved` `unchanged` `nofix` `poor` `lowbatt` `modem` `off` `aborted` (omit if no run yet) |
 | `loc_req` | string | `server` or `sms` on the follow-up check-in that answers a locate request |
+
+`loc_res` `ok` / `moved` means the exact fix was accepted (boot, or it moved by more than `lte.gps.move`). When `lte.gps.mesh` is `coarse`, that is also when the cell was published. When mesh is `off`, `ok` / `moved` means only the exact store was updated. `unchanged` means the fix was not accepted, or the coarse cell did not change. `off` means `lte.gps` is off: a locate can still refresh the exact store and does not write node lat/lon. After a reboot the persisted exact fix is `loc_src` `gps` without `loc_hdop`, `loc_sats`, or `loc_age_s` until the next fix.
 
 Wake codes: `0` timer, `1` boot, `2` sms, `3` locate follow-up.
 
