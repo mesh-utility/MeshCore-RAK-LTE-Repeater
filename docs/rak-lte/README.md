@@ -196,7 +196,8 @@ lte checkin
 | Interval | 3600 s (CLI `set lte.interval`, 60–604800) |
 | APN | `hologram` |
 | URL / id / token | placeholders → **not configured**, modem stays off |
-| Low-battery skip | `lte.minv` 3400 mV |
+| Low-battery skip | `lte.minv` 3400 mV (check-in and every GPS run) |
+| GPS auto-location | on, interval 12 h, move 200 m. Boot 300 s, periodic 120 s |
 | Failure backoff | 5 min, 10, 20, 40 … cap at interval; reset on success |
 | Per-attempt cap | 180 s, then `AT+QPOWD` / `POWERED DOWN`, else PWRKEY off pulse |
 | SMS / eDRX | compiled out unless `-DLTE_SMS_ENABLE=1` (not shipped) |
@@ -213,7 +214,8 @@ Works on USB serial and remote admin (`MyMesh::handleCommand`). Every reply is o
 | `lte` / `lte help` / `lte help 2` / `lte help 3` | Short command pages (serial also prints the full list). Page 3 is OTA and UFS |
 | `lte status` | One line: `mode=… int=… cfg=… modem=… run=… last=… fails=… csq=… batt=…`. `run` is `-`, `test`, `gps`, `at`, `checkin`, `ota`, `hold`, or `shutdown` |
 | `lte test` / `lte test scan` | Non-blocking self-test; scan adds `AT+COPS=?` (~180 s). Reply `OK started - read result: lte last` |
-| `lte gps` | GNSS poll up to 5 min; IO2 high then low. Reply `OK started (up to 5 min) - read: lte last` |
+| `lte gps` | GNSS bench poll up to 5 min; IO2 high then low. Any fix. Reply `OK started (up to 5 min) - read: lte last` |
+| `lte gps auto` | One auto-location run now (300 s, HDOP≤5 and sats≥4, same apply rules as periodic). Reply `OK started (up to 5 min) - read: lte last` |
 | `lte at <cmd>` | Raw AT; 10 s timeout; idle 120 s then off. Reply `OK sent - read: lte last` |
 | `lte at! <sec> <cmd>` | Same, timeout 1–180 s |
 | `lte timeout <sec>` | Default AT timeout |
@@ -223,6 +225,10 @@ Works on USB serial and remote admin (`MyMesh::handleCommand`). Every reply is o
 | `lte last [n]` | Page n of the last test / gps / at / user check-in (RAM only, 2048-byte body) |
 | `lte ver` | `ver v1.19.0 build <id> board RAK_4631_repeater_lte ota=1` |
 | `get lte` / `get lte.*` / `set lte.*` | Prefs in `/lte.cfg`. Token and SMS pass never echoed |
+| `get/set lte.gps` | `on` or `off`, default on. Independent of `lte.mode` |
+| `get/set lte.gps.interval` | Hours 0..168, default 12. `0` = boot fix only |
+| `get/set lte.gps.move` | Metres 10..20000, default 200. Periodic/locate apply if moved farther, or if no stored location |
+| `get lte.gps.last` | Last auto-location summary (RAM). `set` is `Err - read only` |
 | `set lte.ota.url <https>` / `get lte.ota.url` | Manifest URL. Empty set clears it. `get` prints `(empty)` when unset. `Err - https only` otherwise |
 | `set lte.ota.minv <mV>` / `get lte.ota.minv` | OTA battery gate, default 3900, range 3300..4300 (`Err - 3300..4300`) |
 | `set lte.ota.pubkey <64 hex>` / `get lte.ota.pubkey` | Ed25519 public key, stored in `/lte.cfg` as `ota_pub`. `set lte.ota.pubkey -` or `none` clears it. `get` prints `(none)` or `ed25519 a1b2c3d4...` (first 8 hex digits only). Bad length: `Err - 64 hex chars` |
@@ -241,13 +247,14 @@ Admin text over the mesh, and a dashboard `cli` job, both get a single-line repl
 
 | Command | Reply |
 | --- | --- |
-| `lte` / `lte help` | `lte: status test[ scan] gps at <c> at! <s> <c> off abort checkin last [n] ver help 2\|3` |
+| `lte` / `lte help` | `lte: status test[ scan] gps[ auto] at <c> at! <s> <c> off abort checkin last [n] ver help 2\|3` |
 | `lte help 3` | `update check\|start\|status\|abort\|clear\|local [sha] [name] \| ufs put <n> <sz>\|ls\|rm \| get/set lte.ota.url minv pubkey` |
-| `lte help 2` | `set/get lte.url id token apn interval minv mode sms.allow sms.pass \| lte timeout <s> \| lte idle <s>` |
+| `lte help 2` | `set/get lte.url id token apn interval minv mode sms.allow sms.pass gps[.interval .move .last] \| timeout <s> \| idle <s>` |
 | `lte status` | `mode=periodic int=3600 cfg=no modem=off run=- last=none fails=0 csq=99 batt=4012mV` (`run` is `-`, `test`, `gps`, `at`, `checkin`, `ota`, `hold`, or `shutdown`) |
 | `get lte.ota.pubkey` | `(none)` or `ed25519` plus the first 8 hex digits and `...`. The full key is never in a reply |
 | `lte test` / `lte test scan` | `OK started - read result: lte last`, or `Err - lte busy` |
 | `lte gps` | `OK started (up to 5 min) - read: lte last` |
+| `lte gps auto` | `OK started (up to 5 min) - read: lte last`, or `Err - lte busy` / `Err - low battery` |
 | `lte at <c>` / `lte at! <s> <c>` | `OK sent - read: lte last` (also when an AT session is already open) |
 | `lte off` / `lte abort` / `lte checkin` / `lte timeout` / `lte idle` | Short `OK` or the same error as on USB |
 | unknown `lte …` | `Err - unknown, try: lte help` |
@@ -261,6 +268,46 @@ Admin text over the mesh, and a dashboard `cli` job, both get a single-line repl
 Long AT replies are stored compactly: the echoed command line and a bare `OK` are dropped, and repeated whitespace is collapsed. A long `AT+QCFG="band"` hex mask is kept whole, then `lte last` pages it at 140 characters per page. Each page is still at most 159 characters (`[16/16] ` plus 140 is 148).
 
 `lte ver` (serial and remote admin) prints one line: `ver <firmware> build <id> board RAK_4631_repeater_lte ota=1`. The firmware field is upstream `v1.19.0`. The same id is appended to the repeater `ver` reply when it fits, for example `v1.19.0 (Build: Dec  9 2026) build a2921870`. Images built without `FORK_BUILD_ID` keep the stock `ver` line. The id is `git rev-parse --short=8 HEAD`, plus `-dirty` when `git status --porcelain` reports a tracked change, or `unknown` if git fails.
+
+---
+
+## Location
+
+BG77 GNSS (`AT+QGPS`) shares the modem with LTE. GPS and HTTPS never overlap: one phase machine, `AT+QGPSEND` then the same `QPOWD` / PWRKEY shutdown as check-in. `lte status` `run=` is `gps` during an auto run. A check-in that becomes due while GPS is running waits until Idle.
+
+### Auto-location
+
+Default **on**, independent of `lte.mode` (Off / unconfigured still take GPS fixes). First run is after the boot check-in, or `kBootDelayMs+30s` (90 s) if check-ins are off or unconfigured. Kind **BOOT** always applies a valid fix to `node_lat`/`node_lon` (and `sensors`), saves prefs, then flood-adverts (`sendSelfAdvertisement(1500, true)`). Later runs are **PERIODIC** (120 s timeout): apply only if there is no stored location or the fix moved more than `lte.gps.move` metres (haversine, R=6371000). Interval `0` means boot fix only. Battery below `lte.minv` skips the run (`skipped low battery`, retry in 1 h). Failures (no fix, poor fix, QGPS/modem fail, abort) retry in 1 h, at most 3 consecutive retries, then the normal interval.
+
+Auto-location accepts a fix only with HDOP ≤ 5.0 and sats ≥ 4 (and all 11 `+QGPSLOC` fields). Bench `lte gps` still accepts any parseable fix. `lte gps auto` and a server/SMS locate use a 300 s timeout and periodic apply rules. When `lte.gps` is off, explicit locate still runs and reports, but does **not** write node lat/lon.
+
+`lte abort` cancels an auto run (`aborted` in `get lte.gps.last`), powers the modem down, and schedules a retry.
+
+### Check-in JSON
+
+`buildStatusJson` adds self-describing keys when they mean something:
+
+| Key | Type | When |
+| --- | --- | --- |
+| `loc_src` | string | always: `gps` (valid fix since boot), `manual` (stored node lat/lon, not 0/0), or `none` |
+| `lat`, `lon` | number | WGS84, 6 decimal places; omitted when `loc_src` is `none` |
+| `loc_hdop` | number | 1 decimal; GPS only |
+| `loc_sats` | number | GPS only |
+| `loc_age_s` | number | seconds since that GPS fix; GPS only |
+| `loc_res` | string | last auto-location: `ok` `moved` `unchanged` `nofix` `poor` `lowbatt` `modem` `off` `aborted` (omit if no run yet) |
+| `loc_req` | string | `server` or `sms` on the follow-up check-in that answers a locate request |
+
+Wake codes: `0` timer, `1` boot, `2` sms, `3` locate follow-up.
+
+### Server locate
+
+Worker command `locate` (aliases `gps`, `loc`) in the check-in response. Ack `locate queued`, or error `rate limit` / `low battery`. After the modem is down, Idle starts a 300 s LOCATE run. Success or failure arms a follow-up check-in (`gForceCheckin`, wake `3`, `loc_req`) unless the battery is low. A locate request less than 300 s after the previous locate run ended is `rate limit`. Not accepted as `cli lte gps auto`.
+
+### SMS locate (Hologram C2D, no reply)
+
+Command body: `<lte.sms.pass> loc` (aliases `gps`, `locate`; verb case-insensitive; passphrase exact and non-empty). No sender allowlist (`lte.sms.allow` is not used). Never sends an SMS; the result goes out in the next check-in JSON. Logs only `lte sms: loc`, never the passphrase or raw body.
+
+Release image (`LTE_SMS_ENABLE` off): after a successful check-in, if `lte.sms.pass` is set, the firmware polls `AT+CMGL="REC UNREAD"`, matches `loc`, deletes inspected messages, then shuts the modem down. A poll failure does not fail the check-in. An SMS sent while the modem is off waits at the carrier until the next check-in attach, so latency is up to `lte.interval`. Real-time SMS needs the `LTE_SMS_ENABLE` listen build, which also handles `<pass> loc` in `prepareSms` before the allowlist (no reply).
 
 ---
 

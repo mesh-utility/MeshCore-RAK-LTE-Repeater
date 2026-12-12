@@ -21,6 +21,10 @@ bool lteCheckinIsCli(const char* command);
 // True while a dashboard cli job is inside the executor (sender is NULL there).
 bool lteCheckinWorkerCli();
 void lteCheckinSetExecutor(void (*fn)(char* cmd, char* reply));
+// Node location without depending on MyMesh. getStored reads prefs lat/lon;
+// apply writes prefs+sensors, saves, and flood-adverts.
+void lteCheckinSetLocationHooks(bool (*getStored)(double* lat, double* lon),
+                               bool (*apply)(double lat, double lon));
 // Blocking modem power-off for SYSTEMOFF. Bounded. Already-off is a no-pulse.
 void lteCheckinShutdownModem();
 

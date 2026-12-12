@@ -111,6 +111,24 @@ void setup() {
     the_mesh.handleCommand(0, cmd, reply);
   });
   lteCheckinBegin(fs, FIRMWARE_VERSION);
+  lteCheckinSetLocationHooks(
+      [](double* lat, double* lon) -> bool {
+        if (!lat || !lon) return false;
+        *lat = the_mesh.getNodePrefs()->node_lat;
+        *lon = the_mesh.getNodePrefs()->node_lon;
+        return true;
+      },
+      [](double lat, double lon) -> bool {
+        NodePrefs* p = the_mesh.getNodePrefs();
+        p->node_lat = lat;
+        p->node_lon = lon;
+        sensors.node_lat = lat;
+        sensors.node_lon = lon;
+        p->getGpsPrefs()->applyGuardReference(sensors);
+        the_mesh.savePrefs();
+        the_mesh.sendSelfAdvertisement(1500, true);
+        return true;
+      });
 #endif
 
 #ifdef DISPLAY_CLASS

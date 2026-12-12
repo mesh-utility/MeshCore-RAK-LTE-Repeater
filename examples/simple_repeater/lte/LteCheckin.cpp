@@ -3,6 +3,7 @@
 #if defined(LTE_CHECKIN) && LTE_CHECKIN
 
 #include "LteCheckin.h"
+#include "GpsLoc.h"
 #if defined(LTE_OTA) && LTE_OTA
 #include "LteOta.h"
 #endif
@@ -17,6 +18,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+// Status JSON (buildStatusJson), extra location keys when meaningful:
+//   loc_src   string  "gps" | "manual" | "none"
+//   lat, lon  number  WGS84 degrees, 6 decimal places (omitted when loc_src is none)
+//   loc_hdop  number  1 decimal (gps only)
+//   loc_sats  number  (gps only)
+//   loc_age_s number  seconds since that GPS fix (gps only)
+//   loc_res   string  ok|moved|unchanged|nofix|poor|lowbatt|modem|off|aborted
+//                     (omit if no auto-location run yet)
+//   loc_req   string  "server"|"sms" on a follow-up check-in answering a locate request
+// Wake codes: 0 timer, 1 boot, 2 sms, 3 locate follow-up.
+// A check-in that becomes due while a GPS run is in progress waits until Idle.
+
 using Adafruit_LittleFS_Namespace::FILE_O_READ;
 using Adafruit_LittleFS_Namespace::FILE_O_WRITE;
 using Adafruit_LittleFS_Namespace::File;
@@ -26,12 +39,16 @@ static const char* kCfgPath = "/lte.cfg";
 static const char* kPendPath = "/lte.pending";
 
 #if defined(LTE_SMS_ENABLE) && LTE_SMS_ENABLE
+#define LTE_SMS_ANY 1
 // GUESS, not bench-confirmed. RF Bench sketch used the shorter "AT+CNMI=1,1,1".
 // Quectel's 5-parameter text-mode form below stores the SMS and emits +CMTI.
 static const char* kCnmi = "AT+CNMI=2,1,0,0,0";
 // GUESS from the RF Bench note / 3GPP eDRX table: "0101" is 81.92 s on LTE-M.
 // The network may grant a different cycle; +CEDRXP is logged and not enforced.
 static const char* kEdrx = "AT+CEDRXS=2,4,\"0101\"";
+#else
+// Inbox parse + loc poll run even when eDRX SMS is compiled out.
+#define LTE_SMS_ANY 1
 #endif
 
 static const uint32_t kBootDelayMs = 60000UL;
@@ -85,6 +102,21 @@ enum class Phase : uint8_t {
 };
 enum class Goal : uint8_t { None, Listen, Checkin };
 enum class BenchKind : uint8_t { None, Test, TestScan, Gps, At };
+enum class GpsRunKind : uint8_t { Boot, Periodic, Locate };
+enum class LocPoll : uint8_t { None, Cmgf, Cscs, Cmgl, Del };
+enum class LocReq : uint8_t { None, Server, Sms };
+enum class LocRes : uint8_t {
+  None,
+  Ok,
+  Moved,
+  Unchanged,
+  Nofix,
+  Poor,
+  Lowbatt,
+  Modem,
+  Off,
+  Aborted
+};
 enum class HSub : uint8_t {
   Prep,
   UrlWait,
@@ -176,12 +208,45 @@ static uint32_t gAtTimeoutMs = 10000;
 static uint32_t gAtIdleMs = 120000;
 static uint32_t gAtIdleDeadline = 0;
 static uint32_t gGpsDeadline = 0;
+static uint32_t gGpsTimeoutMs = 300000UL;
 static bool gGpsFix = false;
 static int gGpsTries = 0;
 static bool gGpsAlready = false;
 static uint32_t gGpsProgMs = 0;
 static char gGpsErr[72];
 static char gGpsExtra[160];
+static bool gGpsOn = true;
+static uint32_t gGpsIntHours = 12;
+static uint32_t gGpsMoveM = 200;
+static bool gGpsAuto = false;
+static GpsRunKind gGpsRunKind = GpsRunKind::Boot;
+static GpsRunKind gGpsSchedKind = GpsRunKind::Boot;
+static uint32_t gGpsNextMs = 0;
+static bool gGpsWaitBoot = true;
+static uint8_t gGpsRetryLeft = 3;
+static char gGpsAutoSummary[96];
+static LocRes gLocRes = LocRes::None;
+static LocReq gLocReq = LocReq::None;
+static LocReq gLocReqJson = LocReq::None;
+static uint32_t gLocEndedMs = 0;
+static bool gLocateWake = false;
+static LocPoll gLocPoll = LocPoll::None;
+static int gLocDelIdx = 0;
+static bool gGpsSawPoor = false;
+static float gGpsPoorHdop = 0;
+static int gGpsPoorSats = 0;
+static GpsFix gGpsCurFix;
+struct LastFix {
+  double lat;
+  double lon;
+  float hdop;
+  int sats;
+  uint32_t ms;
+  bool valid;
+};
+static LastFix gLastFix;
+static bool (*gGetStored)(double* lat, double* lon) = nullptr;
+static bool (*gApplyLoc)(double lat, double lon) = nullptr;
 static char gAtShown[44];
 static bool gWorkerCli = false;
 static bool gUserCheckin = false;
@@ -198,7 +263,8 @@ static char gCmd[160];
 static char gHttp[1400];
 static uint16_t gHttpLen = 0;
 static char gUrlBuf[180];
-static char gJson[820];
+static char gJson[900];
+static_assert(sizeof(gJson) + 400 <= sizeof(gHttp), "HTTP buffer must fit headers+JSON");
 static HSub gHsub = HSub::Prep;
 static int gHttpPhase = 0; // 0 deferred, 1 status, 2 get, 3 acks, 4 done
 static int gHttpIndex = 0;
@@ -267,8 +333,21 @@ static bool validId(const char* s);
 static bool validUrl(const char* u);
 static void copyClip(char* dst, size_t cap, const char* src);
 static void lastSetHead(const char* fmt, ...);
+static void lastBegin(const char* kind, const char* head);
 static void gpsBodyWrite(const char* extra);
 static void noteUserCheckinResult(bool ok);
+static bool startBench(BenchKind k);
+static void gpsAutoNote(LocRes res, const char* summary);
+static void gpsAutoOnDone();
+static bool startGpsAuto(GpsRunKind kind);
+static void gpsScheduleAfterRun(bool failed);
+static bool locSmsMatch(const char* body);
+static bool queueLocate(LocReq src, char* err, size_t errCap);
+static const char* locResWord(LocRes r);
+static void startLocPoll();
+static void locPollOnResult(BG77Modem::Status st);
+static void gpsApplyAcceptedFix();
+static void gpsNoteNoFix();
 
 static bool configured() {
   if (!tokenReady()) return false;
@@ -442,26 +521,40 @@ static void noteImei(const char* buf) {
   }
 }
 
+static void recordLastFix(const GpsFix& f) {
+  gLastFix.lat = f.lat;
+  gLastFix.lon = f.lon;
+  gLastFix.hdop = f.hdop;
+  gLastFix.sats = f.sats;
+  gLastFix.ms = millis();
+  gLastFix.valid = true;
+}
+
 static bool parseGpsFix(const char* buf) {
-  const char* p = strstr(buf, "+QGPSLOC:");
-  if (!p) return false;
-  p = strchr(p, ':');
-  if (!p) return false;
-  p++;
-  char utc[20], date[20];
-  utc[0] = 0;
-  date[0] = 0;
-  float lat = 0, lon = 0, hdop = 0, alt = 0, cog = 0, spkm = 0, spkn = 0;
-  int fix = 0, nsat = 0;
-  int n = sscanf(p, " %19[^,],%f,%f,%f,%f,%d,%f,%f,%f,%19[^,],%d",
-                 utc, &lat, &lon, &hdop, &alt, &fix, &cog, &spkm, &spkn, date, &nsat);
-  if (n < 6) return false;
+  GpsFix f;
+  if (!gpsParseQgpsloc(buf, &f)) return false;
+  if (gGpsAuto) {
+    if (f.nfields < 11 || !gpsFixQualityOk(f.hdop, f.sats)) {
+      gGpsSawPoor = true;
+      gGpsPoorHdop = f.hdop;
+      gGpsPoorSats = f.sats;
+      return false;
+    }
+    gGpsCurFix = f;
+    recordLastFix(f);
+    char line[160];
+    snprintf(line, sizeof(line), "lte gps: fix lat=%.5f lon=%.5f hdop=%.1f sats=%d",
+             f.lat, f.lon, (double)f.hdop, f.sats);
+    Serial.println(line);
+    return true;
+  }
+  recordLastFix(f);
   char line[160];
   snprintf(line, sizeof(line), "lte gps: fix lat=%.5f lon=%.5f hdop=%.1f sats=%d",
-           (double)lat, (double)lon, (double)hdop, nsat);
+           f.lat, f.lon, (double)f.hdop, f.sats);
   Serial.println(line);
   lastSetHead("gps: FIX lat=%.5f lon=%.5f hdop=%.1f sats=%d",
-              (double)lat, (double)lon, (double)hdop, nsat);
+              f.lat, f.lon, (double)f.hdop, f.sats);
   return true;
 }
 
@@ -655,6 +748,11 @@ static void respSummary(const char* raw, char* out, size_t cap, bool joinAll) {
 }
 
 static void lastMarkAborted() {
+  if (gGpsAuto) {
+    if (!gGpsFix) gpsAutoNote(LocRes::Aborted, "aborted");
+    gUserCheckin = false;
+    return;
+  }
   char kind[12];
   if (gBench == BenchKind::Gps) copyClip(kind, sizeof(kind), "gps");
   else if (gBench == BenchKind::Test || gBench == BenchKind::TestScan) copyClip(kind, sizeof(kind), "test");
@@ -764,10 +862,12 @@ static bool saveCfg() {
   const char* mode = "periodic";
   if (gMode == Mode::Off) mode = "off";
   else if (gMode == Mode::Sms) mode = "sms";
-  char buf[960];
+  char buf[1100];
   snprintf(buf, sizeof(buf),
-           "url=%s\nid=%s\ntoken=%s\napn=%s\ninterval=%lu\nminv=%u\nmode=%s\nsms_allow=%s\nsms_pass=%s\n",
-           gUrl, gId, gToken, gApn, (unsigned long)gInterval, (unsigned)gMinV, mode, gAllow, gPass);
+           "url=%s\nid=%s\ntoken=%s\napn=%s\ninterval=%lu\nminv=%u\nmode=%s\nsms_allow=%s\nsms_pass=%s\n"
+           "gps=%s\ngps_int=%lu\ngps_move=%lu\n",
+           gUrl, gId, gToken, gApn, (unsigned long)gInterval, (unsigned)gMinV, mode, gAllow, gPass,
+           gGpsOn ? "on" : "off", (unsigned long)gGpsIntHours, (unsigned long)gGpsMoveM);
 #if defined(LTE_OTA) && LTE_OTA
   lteOtaCfgAppend(buf, sizeof(buf));
 #endif
@@ -788,6 +888,9 @@ static void applyDefaults() {
   gMode = Mode::Periodic;
   gAllow[0] = 0;
   gPass[0] = 0;
+  gGpsOn = true;
+  gGpsIntHours = 12;
+  gGpsMoveM = 200;
 #if defined(LTE_OTA) && LTE_OTA
   lteOtaApplyDefaults();
 #endif
@@ -798,7 +901,7 @@ static void loadCfg() {
   if (!gFs || !gFs->exists(kCfgPath)) return;
   File f = gFs->open(kCfgPath, FILE_O_READ);
   if (!f) return;
-  char buf[960];
+  char buf[1100];
   size_t n = 0;
   while (f.available() && n + 1 < sizeof(buf)) buf[n++] = (char)f.read();
   f.close();
@@ -826,9 +929,20 @@ static void loadCfg() {
       } else gMode = Mode::Periodic;
     } else if (strcmp(line, "sms_allow") == 0) copyClip(gAllow, sizeof(gAllow), v);
     else if (strcmp(line, "sms_pass") == 0) copyClip(gPass, sizeof(gPass), v);
+    else if (strcmp(line, "gps") == 0) {
+      if (strcmp(v, "off") == 0) gGpsOn = false;
+      else if (strcmp(v, "on") == 0) gGpsOn = true;
+    } else if (strcmp(line, "gps_int") == 0) {
+      unsigned long h = strtoul(v, nullptr, 10);
+      if (h <= 168UL) gGpsIntHours = (uint32_t)h;
+    } else if (strcmp(line, "gps_move") == 0) {
+      unsigned long m = strtoul(v, nullptr, 10);
+      if (m >= 10UL && m <= 20000UL) gGpsMoveM = (uint32_t)m;
 #if defined(LTE_OTA) && LTE_OTA
-    else lteOtaLoadKey(line, v);
+    } else {
+      lteOtaLoadKey(line, v);
 #endif
+    }
   }
   if (gInterval < (uint32_t)kMinInterval) gInterval = kMinInterval;
   if (gInterval > (uint32_t)kMaxInterval) gInterval = kMaxInterval;
@@ -919,7 +1033,13 @@ static void failSession(const char* why) {
   Serial.print("lte fail: ");
   Serial.println(why);
   resultSet(why);
-  if (gGoal == Goal::Checkin) noteAttemptDone(false);
+  if (gGoal == Goal::Checkin) {
+    noteAttemptDone(false);
+    if (gGpsWaitBoot) {
+      gGpsWaitBoot = false;
+      gGpsNextMs = millis();
+    }
+  }
 #if defined(LTE_SMS_ENABLE) && LTE_SMS_ENABLE
   if (gMode == Mode::Sms && !gSuppressed && smsCreds()) gNextListen = millis() + kListenRetryMs;
 #endif
@@ -1040,7 +1160,40 @@ static bool buildStatusJson() {
   char msg[180];
   snprintf(msg, sizeof(msg), "meshcore %s %s", gMeshVer, gLastResult[0] ? gLastResult : "boot");
   if (!appendEsc(gJson, sizeof(gJson), &u, msg)) return false;
-  if (!jbAdd(gJson, sizeof(gJson), &u, "\"}")) return false;
+  if (!jbAdd(gJson, sizeof(gJson), &u, "\"")) return false;
+  {
+    char loc[96];
+    double lat = 0, lon = 0;
+    if (gLastFix.valid) {
+      if (!jbAdd(gJson, sizeof(gJson), &u, ",\"loc_src\":\"gps\"")) return false;
+      snprintf(loc, sizeof(loc), ",\"lat\":%.6f,\"lon\":%.6f", gLastFix.lat, gLastFix.lon);
+      if (!jbAdd(gJson, sizeof(gJson), &u, loc)) return false;
+      snprintf(loc, sizeof(loc), ",\"loc_hdop\":%.1f,\"loc_sats\":%d,\"loc_age_s\":%lu",
+               (double)gLastFix.hdop, gLastFix.sats,
+               (unsigned long)((millis() - gLastFix.ms) / 1000UL));
+      if (!jbAdd(gJson, sizeof(gJson), &u, loc)) return false;
+    } else if (gGetStored && gGetStored(&lat, &lon) && gpsCoordValid(lat, lon)) {
+      if (!jbAdd(gJson, sizeof(gJson), &u, ",\"loc_src\":\"manual\"")) return false;
+      snprintf(loc, sizeof(loc), ",\"lat\":%.6f,\"lon\":%.6f", lat, lon);
+      if (!jbAdd(gJson, sizeof(gJson), &u, loc)) return false;
+    } else {
+      if (!jbAdd(gJson, sizeof(gJson), &u, ",\"loc_src\":\"none\"")) return false;
+    }
+    const char* res = locResWord(gLocRes);
+    if (res) {
+      if (!jbAdd(gJson, sizeof(gJson), &u, ",\"loc_res\":\"")) return false;
+      if (!jbAdd(gJson, sizeof(gJson), &u, res)) return false;
+      if (!jbAdd(gJson, sizeof(gJson), &u, "\"")) return false;
+    }
+    if (gLocReqJson == LocReq::Server) {
+      if (!jbAdd(gJson, sizeof(gJson), &u, ",\"loc_req\":\"server\"")) return false;
+      gLocReqJson = LocReq::None;
+    } else if (gLocReqJson == LocReq::Sms) {
+      if (!jbAdd(gJson, sizeof(gJson), &u, ",\"loc_req\":\"sms\"")) return false;
+      gLocReqJson = LocReq::None;
+    }
+  }
+  if (!jbAdd(gJson, sizeof(gJson), &u, "}")) return false;
   return true;
 }
 
@@ -1172,6 +1325,11 @@ static void handleWorkerCmd(const char* id, const char* command) {
       snprintf(out, sizeof(out), "OK %ld", sec);
       addAck(id, "checkin_interval", out, nullptr);
     }
+  } else if (eqLower(cmd, "locate") || eqLower(cmd, "gps") || eqLower(cmd, "loc")) {
+    char err[24];
+    err[0] = 0;
+    if (!queueLocate(LocReq::Server, err, sizeof(err))) addAck(id, cmd, "", err);
+    else addAck(id, "locate", "locate queued", nullptr);
   } else if (prefixLower(cmd, "cli ", &rest) || prefixLower(cmd, "cli\t", &rest)) {
     while (*rest == ' ') rest++;
     if (*rest == 0) addAck(id, "cli", "", "empty");
@@ -1300,7 +1458,7 @@ static int nthQuote(const char* s, int which, char* dst, size_t cap) {
   return -1;
 }
 
-#if defined(LTE_SMS_ENABLE) && LTE_SMS_ENABLE
+#if LTE_SMS_ANY
 static int parseCmgl(const char* buf) {
   gInboxN = 0;
   const char* p = buf;
@@ -1348,7 +1506,9 @@ static int parseCmgl(const char* buf) {
   }
   return gInboxN;
 }
+#endif
 
+#if defined(LTE_SMS_ENABLE) && LTE_SMS_ENABLE
 static bool smsReplyAllowed(uint32_t now) {
   if (gLastSmsReply && (uint32_t)(now - gLastSmsReply) < kSmsGapMs) return false;
   int c = 0;
@@ -1366,6 +1526,13 @@ static void noteSmsReply(uint32_t now) {
 static void prepareSms(SmsIn& m) {
   m.sendReply = false;
   m.reply[0] = 0;
+  if (locSmsMatch(m.body)) {
+    Serial.println("lte sms: loc");
+    char err[24];
+    err[0] = 0;
+    queueLocate(LocReq::Sms, err, sizeof(err));
+    return;
+  }
   if (!smsCreds() || !allowListed(m.from)) {
     Serial.println("lte sms: rejected");
     return;
@@ -1459,6 +1626,10 @@ static void prepareSms(SmsIn& m) {
 
 static void finishCheckin(bool ok) {
   gBootWake = false;
+  if (gGpsWaitBoot) {
+    gGpsWaitBoot = false;
+    gGpsNextMs = millis();
+  }
   resultSet(ok ? "ok" : gLastResult);
   noteAttemptDone(ok);
   Serial.println(ok ? "lte: check-in done" : "lte: check-in finished with error");
@@ -1472,6 +1643,10 @@ static void finishCheckin(bool ok) {
     return;
   }
 #endif
+  if (ok && gPass[0] && !gReboot && !gPowerOff) {
+    startLocPoll();
+    return;
+  }
   gGoal = Goal::None;
   beginShutdown();
 }
@@ -1920,7 +2095,9 @@ static void idleTick(uint32_t now) {
       gWakeCode = 0;
       if (gBootWake) gWakeCode = 1;
       if (gSmsWake) gWakeCode = 2;
+      if (gLocateWake) gWakeCode = 3;
       gSmsWake = false;
+      gLocateWake = false;
       gBootWake = false;
       gIdleMv = gLastMv ? gLastMv : 0;
       gLoggedToken = false;
@@ -1940,10 +2117,228 @@ static void idleTick(uint32_t now) {
   if (wantSms && (gNextListen == 0 || due(gNextListen, now)) && gPhase == Phase::Idle) {
     gNextListen = 0;
     startPower(Goal::Listen);
+    return;
   }
 #else
   (void)battBad;
 #endif
+  // GPS after check-in-due so a due check-in wins. idleTick is Idle-only.
+  if (gReboot || gPowerOff) return;
+  if (lteBusy()) return;
+  if (gLocReq != LocReq::None) {
+    if (battBad) {
+      gpsAutoNote(LocRes::Lowbatt, "skipped low battery");
+      gLocReq = LocReq::None;
+      return;
+    }
+    startGpsAuto(GpsRunKind::Locate);
+    return;
+  }
+  bool waitBootCheckin = gGpsWaitBoot && configured() && gMode != Mode::Off;
+  if (waitBootCheckin) return;
+  if (!gGpsOn) return;
+  if (gGpsNextMs == 0 || !due(gGpsNextMs, now)) return;
+  if (battBad) {
+    gpsAutoNote(LocRes::Lowbatt, "skipped low battery");
+    gGpsNextMs = now + kLowRetryMs;
+    return;
+  }
+  startGpsAuto(gGpsSchedKind);
+}
+
+static const char* locResWord(LocRes r) {
+  switch (r) {
+    case LocRes::Ok: return "ok";
+    case LocRes::Moved: return "moved";
+    case LocRes::Unchanged: return "unchanged";
+    case LocRes::Nofix: return "nofix";
+    case LocRes::Poor: return "poor";
+    case LocRes::Lowbatt: return "lowbatt";
+    case LocRes::Modem: return "modem";
+    case LocRes::Off: return "off";
+    case LocRes::Aborted: return "aborted";
+    default: return nullptr;
+  }
+}
+
+static bool locSmsMatch(const char* body) { return gpsLocSmsMatch(gPass, body); }
+
+static bool locRateLimited(uint32_t now) {
+  if (gLocEndedMs == 0) return false;
+  return (int32_t)(now - gLocEndedMs) < 300000;
+}
+
+static bool queueLocate(LocReq src, char* err, size_t errCap) {
+  uint32_t now = millis();
+  if (gLastMv > 0 && gLastMv < gMinV) {
+    if (err) copyClip(err, errCap, "low battery");
+    return false;
+  }
+  if (locRateLimited(now)) {
+    if (err) copyClip(err, errCap, "rate limit");
+    return false;
+  }
+  gLocReq = src;
+  return true;
+}
+
+static void gpsAutoNote(LocRes res, const char* summary) {
+  gLocRes = res;
+  sanitizeInto(gGpsAutoSummary, sizeof(gGpsAutoSummary), summary ? summary : "");
+  lastBegin("gps", gGpsAutoSummary[0] ? gGpsAutoSummary : "gpsloc");
+}
+
+static void gpsApplyAcceptedFix() {
+  const GpsFix& f = gGpsCurFix;
+  double storedLat = 0, storedLon = 0;
+  bool haveStored = false;
+  if (gGetStored && gGetStored(&storedLat, &storedLon)) {
+    haveStored = gpsCoordValid(storedLat, storedLon);
+  } else {
+    haveStored = gpsCoordValid(storedLat, storedLon);
+  }
+  double dist = 0;
+  GpsApplyKind ak = (gGpsRunKind == GpsRunKind::Boot) ? GPS_APPLY_BOOT : GPS_APPLY_PERIODIC;
+  bool should = gpsShouldApply(ak, haveStored, storedLat, storedLon, f.lat, f.lon, gGpsMoveM, &dist);
+  bool doApply = should && gGpsOn && gApplyLoc && gpsCoordValid(f.lat, f.lon);
+  if (doApply) gApplyLoc(f.lat, f.lon);
+  char sum[96];
+  unsigned moved = (dist < 0) ? 0 : (unsigned)(dist + 0.5);
+  if (doApply) {
+    snprintf(sum, sizeof(sum), "gpsloc: UPDATED lat=%.5f lon=%.5f moved=%um hdop=%.1f sats=%d",
+             f.lat, f.lon, moved, (double)f.hdop, f.sats);
+    gpsAutoNote((ak == GPS_APPLY_BOOT || !haveStored) ? LocRes::Ok : LocRes::Moved, sum);
+  } else if (!gGpsOn) {
+    snprintf(sum, sizeof(sum), "unchanged moved=%um", moved);
+    gpsAutoNote(LocRes::Off, sum);
+  } else {
+    snprintf(sum, sizeof(sum), "unchanged moved=%um", moved);
+    gpsAutoNote(LocRes::Unchanged, sum);
+  }
+}
+
+static void gpsScheduleAfterRun(bool failed) {
+  uint32_t now = millis();
+  if (gGpsRunKind == GpsRunKind::Locate) gLocEndedMs = now;
+  if (failed) {
+    if (gGpsRetryLeft > 0) {
+      gGpsRetryLeft--;
+      gGpsNextMs = now + 3600000UL;
+      gGpsSchedKind = (gGpsRunKind == GpsRunKind::Boot) ? GpsRunKind::Boot : GpsRunKind::Periodic;
+      return;
+    }
+  } else {
+    gGpsRetryLeft = 3;
+  }
+  uint32_t iv = gpsIntervalMs(gGpsIntHours);
+  if (!gGpsOn || iv == 0) {
+    gGpsNextMs = 0;
+    return;
+  }
+  gGpsSchedKind = GpsRunKind::Periodic;
+  gGpsNextMs = now + iv;
+}
+
+static void gpsAutoOnDone() {
+  if (!gGpsAuto) return;
+  bool failed = (gLocRes == LocRes::Nofix || gLocRes == LocRes::Poor || gLocRes == LocRes::Modem ||
+                 gLocRes == LocRes::Aborted);
+  bool wasLocate = (gGpsRunKind == GpsRunKind::Locate);
+  LocReq req = gLocReq;
+  if (wasLocate) gLocReq = LocReq::None;
+  gpsScheduleAfterRun(failed);
+  gGpsAuto = false;
+  bool battBad = (gLastMv > 0 && gLastMv < gMinV);
+  if (wasLocate && req != LocReq::None && !battBad && !gReboot && !gPowerOff) {
+    gForceCheckin = true;
+    gLocateWake = true;
+    gLocReqJson = req;
+  }
+}
+
+static bool startGpsAuto(GpsRunKind kind) {
+  gGpsAuto = true;
+  gGpsRunKind = kind;
+  gGpsTimeoutMs = (kind == GpsRunKind::Periodic) ? 120000UL : 300000UL;
+  gGpsSawPoor = false;
+  gGpsPoorHdop = 0;
+  gGpsPoorSats = 0;
+  memset(&gGpsCurFix, 0, sizeof(gGpsCurFix));
+  if (!startBench(BenchKind::Gps)) {
+    gpsAutoNote(LocRes::Modem, "modem fail");
+    gpsAutoOnDone();
+    return false;
+  }
+  return true;
+}
+
+static void gpsNoteNoFix() {
+  uint32_t sec = gGpsTimeoutMs / 1000UL;
+  if (gGpsSawPoor) {
+    char sum[96];
+    snprintf(sum, sizeof(sum), "poor fix hdop=%.1f sats=%d", (double)gGpsPoorHdop, gGpsPoorSats);
+    gpsAutoNote(LocRes::Poor, sum);
+  } else {
+    char sum[48];
+    snprintf(sum, sizeof(sum), "no fix after %lus", (unsigned long)sec);
+    gpsAutoNote(LocRes::Nofix, sum);
+  }
+}
+
+static void startLocPoll() {
+  gLocPoll = LocPoll::Cmgf;
+  gLocDelIdx = 0;
+  gInboxN = 0;
+  gAwait = false;
+  gGoal = Goal::None;
+  gPhase = Phase::Sms;
+}
+
+static void locPollOnResult(BG77Modem::Status st) {
+  if (gLocPoll == LocPoll::Cmgf) {
+    if (st == BG77Modem::Status::Timeout || st == BG77Modem::Status::Error) {
+      gLocPoll = LocPoll::None;
+      beginShutdown();
+      return;
+    }
+    gLocPoll = LocPoll::Cscs;
+    return;
+  }
+  if (gLocPoll == LocPoll::Cscs) {
+    gLocPoll = LocPoll::Cmgl;
+    return;
+  }
+  if (gLocPoll == LocPoll::Cmgl) {
+    if (st == BG77Modem::Status::Timeout) {
+      gLocPoll = LocPoll::None;
+      beginShutdown();
+      return;
+    }
+    parseCmgl(gModem.response());
+    for (int i = 0; i < gInboxN; i++) {
+      if (locSmsMatch(gInbox[i].body)) {
+        Serial.println("lte sms: loc");
+        char err[24];
+        err[0] = 0;
+        queueLocate(LocReq::Sms, err, sizeof(err));
+      }
+    }
+    gLocDelIdx = 0;
+    if (gInboxN <= 0) {
+      gLocPoll = LocPoll::None;
+      beginShutdown();
+      return;
+    }
+    gLocPoll = LocPoll::Del;
+    return;
+  }
+  if (gLocPoll == LocPoll::Del) {
+    gLocDelIdx++;
+    if (gLocDelIdx >= gInboxN) {
+      gLocPoll = LocPoll::None;
+      beginShutdown();
+    }
+  }
 }
 
 static const char* kTestAt[] = {
@@ -1995,6 +2390,8 @@ static bool startBench(BenchKind k) {
   gGpsDeadline = 0;
   gGpsErr[0] = 0;
   gGpsExtra[0] = 0;
+  if (k != BenchKind::Gps) gGpsAuto = false;
+  else if (!gGpsAuto) gGpsTimeoutMs = 300000UL;
   gForcedOff = false;
   gAborting = false;
   gAwait = false;
@@ -2103,14 +2500,16 @@ static void gpsFailHead(const char* err) {
   char tmp[72];
   copyClip(tmp, sizeof(tmp), (err && err[0]) ? err : "ERROR");
   copyClip(gGpsErr, sizeof(gGpsErr), tmp);
-  lastSetHead("gps: QGPS=1 failed: %.64s", tmp);
+  if (gGpsAuto) gpsAutoNote(LocRes::Modem, "modem fail");
+  else lastSetHead("gps: QGPS=1 failed: %.64s", tmp);
 }
 
 static uint32_t gpsElapsedSec() {
   if (gGpsDeadline == 0) return 0;
-  uint32_t start = gGpsDeadline - 300000UL;
+  uint32_t cap = gGpsTimeoutMs / 1000UL;
+  uint32_t start = gGpsDeadline - gGpsTimeoutMs;
   uint32_t el = (uint32_t)((millis() - start) / 1000UL);
-  if (el > 300) el = 300;
+  if (el > cap) el = cap;
   return el;
 }
 
@@ -2136,10 +2535,10 @@ static void benchGpsAdvanceFrom(int step, BG77Modem::Status st) {
         gGpsAlready = true;
         benchPrint("lte gps: QGPS=1 already active");
       }
-      gGpsDeadline = millis() + 300000UL;
+      gGpsDeadline = millis() + gGpsTimeoutMs;
       gGpsProgMs = 0;
       gBenchStep = 5;
-      lastSetHead("gps: searching 0/300s (no fix yet)");
+      lastSetHead("gps: searching 0/%lus (no fix yet)", (unsigned long)(gGpsTimeoutMs / 1000UL));
       gpsBodyWrite(already ? "" : nullptr);
       return;
     }
@@ -2166,11 +2565,13 @@ static void benchGpsAdvanceFrom(int step, BG77Modem::Status st) {
       char sum[160];
       respSummary(raw, sum, sizeof(sum), true);
       gpsBodyWrite(sum);
+      if (gGpsAuto) gpsApplyAcceptedFix();
       gBenchStep = 6;
       return;
     }
     uint32_t el = gpsElapsedSec();
-    lastSetHead("gps: searching %lu/300s (no fix yet)", (unsigned long)el);
+    lastSetHead("gps: searching %lu/%lus (no fix yet)", (unsigned long)el,
+                (unsigned long)(gGpsTimeoutMs / 1000UL));
     if (cmeIs(raw, 505, "not active") || cmeIs(raw, 505, "session not active")) {
       benchPrint("lte gps: session not active");
       gpsBodyWrite("session not active");
@@ -2192,7 +2593,8 @@ static void benchGpsAdvanceFrom(int step, BG77Modem::Status st) {
       gpsBodyWrite(sum);
       if (gGpsProgMs == 0 || (uint32_t)(millis() - gGpsProgMs) >= 30000UL) {
         char line[64];
-        snprintf(line, sizeof(line), "lte gps: searching %lus/300s", (unsigned long)el);
+        snprintf(line, sizeof(line), "lte gps: searching %lus/%lus", (unsigned long)el,
+                 (unsigned long)(gGpsTimeoutMs / 1000UL));
         benchPrint(line);
         gGpsProgMs = millis();
       }
@@ -2206,8 +2608,9 @@ static void benchGpsAdvanceFrom(int step, BG77Modem::Status st) {
       benchPrint(line);
     }
     if (gGpsDeadline && (int32_t)(millis() - gGpsDeadline) >= 0) {
-      lastSetHead("gps: no fix after 300s");
-      benchPrint("lte gps: no fix after 300s");
+      if (gGpsAuto) gpsNoteNoFix();
+      else lastSetHead("gps: no fix after %lus", (unsigned long)(gGpsTimeoutMs / 1000UL));
+      benchPrint(gGpsAuto ? gGpsAutoSummary : "lte gps: no fix after timeout");
       gBenchStep = 6;
       return;
     }
@@ -2302,8 +2705,9 @@ static void benchPump(bool have, BG77Modem::Status st) {
       }
       if (gBenchStep == 5) {
         if (gGpsDeadline && (int32_t)(millis() - gGpsDeadline) >= 0) {
-          lastSetHead("gps: no fix after 300s");
-          benchPrint("lte gps: no fix after 300s");
+          if (gGpsAuto) gpsNoteNoFix();
+          else lastSetHead("gps: no fix after %lus", (unsigned long)(gGpsTimeoutMs / 1000UL));
+          benchPrint(gGpsAuto ? gGpsAutoSummary : "lte gps: no fix after timeout");
           gBenchStep = 6;
           return;
         }
@@ -2388,7 +2792,9 @@ static void pump(mesh::MainBoard& board) {
         gBench = BenchKind::None;
         gAtPending[0] = 0;
       }
+      if (gGpsAuto) gpsAutoOnDone();
       gAborting = false;
+      gLocPoll = LocPoll::None;
       if (gReboot) board.reboot();
       if (gPowerOff) board.powerOff();
       gPhase = Phase::Idle;
@@ -2412,8 +2818,10 @@ static void pump(mesh::MainBoard& board) {
       if (checkDue || gForceCheckin) {
         gWakeCode = gForceCheckin && gSmsWake ? 2 : 0;
         if (gBootWake) gWakeCode = 1;
+        if (gLocateWake) gWakeCode = 3;
         gBootWake = false;
         gSmsWake = false;
+        gLocateWake = false;
         gForceCheckin = false;
         gGoal = Goal::Checkin;
         gSessionT0 = now;
@@ -2430,6 +2838,7 @@ static void pump(mesh::MainBoard& board) {
 #endif
 
   if (gGoal == Goal::Checkin && gPhase != Phase::Shutting && gPhase != Phase::Bench &&
+      gLocPoll == LocPoll::None &&
       (uint32_t)(now - gSessionT0) > kSessionMs) {
     failSession("session timeout");
     return;
@@ -2454,13 +2863,15 @@ static void pump(mesh::MainBoard& board) {
           Serial.println(sum);
           lastSetHead("test: FAIL AT=no");
         } else if (gBench == BenchKind::Gps) {
-          lastSetHead("gps: FAIL modem");
+          if (gGpsAuto) gpsAutoNote(LocRes::Modem, "modem fail");
+          else lastSetHead("gps: FAIL modem");
         } else if (gBench == BenchKind::At) {
           lastSetHead("at: %.40s (fail)", gAtShown[0] ? gAtShown : "AT");
         }
         gBench = BenchKind::None;
         gPhase = Phase::Idle;
         gAwait = false;
+        if (gGpsAuto) gpsAutoOnDone();
       } else {
         failSession("power on failed");
       }
@@ -2550,6 +2961,25 @@ static void pump(mesh::MainBoard& board) {
     }
     return;
   }
+  if (gPhase == Phase::Sms && gLocPoll != LocPoll::None) {
+    if (!have) {
+      bool sent = false;
+      if (gLocPoll == LocPoll::Cmgf) sent = issue("AT+CMGF=1", 5000);
+      else if (gLocPoll == LocPoll::Cscs) sent = issue("AT+CSCS=\"GSM\"", 5000);
+      else if (gLocPoll == LocPoll::Cmgl) sent = issue("AT+CMGL=\"REC UNREAD\"", 10000);
+      else if (gLocPoll == LocPoll::Del) {
+        snprintf(gCmd, sizeof(gCmd), "AT+CMGD=%d", gInbox[gLocDelIdx].index);
+        sent = issue(gCmd, 8000);
+      }
+      if (!sent) {
+        gLocPoll = LocPoll::None;
+        beginShutdown();
+      }
+      return;
+    }
+    locPollOnResult(st);
+    return;
+  }
 #if defined(LTE_SMS_ENABLE) && LTE_SMS_ENABLE
   if (gPhase == Phase::Sms) {
     if (!have) {
@@ -2594,6 +3024,12 @@ void lteCheckinShutdownModem() {
 
 void lteCheckinSetExecutor(void (*fn)(char* cmd, char* reply)) { gExec = fn; }
 
+void lteCheckinSetLocationHooks(bool (*getStored)(double* lat, double* lon),
+                               bool (*apply)(double lat, double lon)) {
+  gGetStored = getStored;
+  gApplyLoc = apply;
+}
+
 bool lteCheckinWorkerCli() { return gWorkerCli; }
 
 bool lteCheckinIsCli(const char* command) {
@@ -2616,6 +3052,10 @@ void lteCheckinBegin(Adafruit_LittleFS* fs, const char* meshVersion) {
   uint32_t now = millis();
   gNextDue = now + kBootDelayMs;
   gNextListen = now + kBootDelayMs;
+  gGpsWaitBoot = true;
+  gGpsSchedKind = GpsRunKind::Boot;
+  gGpsRetryLeft = 3;
+  gGpsNextMs = gGpsOn ? (now + kBootDelayMs + 30000UL) : 0;
   gPhase = Phase::Idle;
   Serial.println("lte: check-in armed");
   Serial.println("lte: TLS cert check OFF (bench)");
@@ -2674,13 +3114,15 @@ static bool putReply(char* reply, const char* s) {
 
 #if defined(LTE_OTA) && LTE_OTA
 static const char kHelp1[] =
-    "lte: status test[ scan] gps at <c> at! <s> <c> off abort checkin last [n] ver help 2|3";
+    "lte: status test[ scan] gps[ auto] at <c> at! <s> <c> off abort checkin last [n] ver help 2|3";
 #else
 static const char kHelp1[] =
-    "lte: status test[ scan] gps at <c> at! <s> <c> off abort checkin last [n] ver help 2";
+    "lte: status test[ scan] gps[ auto] at <c> at! <s> <c> off abort checkin last [n] ver help 2";
 #endif
 static const char kHelp2[] =
-    "set/get lte.url id token apn interval minv mode sms.allow sms.pass | lte timeout <s> | lte idle <s>";
+    "set/get lte.url id token apn interval minv mode sms.allow sms.pass gps[.interval .move .last] | timeout <s> | idle <s>";
+static_assert(sizeof(kHelp1) <= 160, "kHelp1 must be <=159 chars");
+static_assert(sizeof(kHelp2) <= 160, "kHelp2 must be <=159 chars");
 
 static const char* modeName() {
   if (gMode == Mode::Off) return "off";
@@ -2701,7 +3143,8 @@ static void printLteHelp() {
   Serial.println("lte commands:");
   Serial.println("  lte status        one-line status; serial also prints the long dump");
   Serial.println("  lte test [scan]   modem self-test (scan = AT+COPS=? ~180s)");
-  Serial.println("  lte gps           GNSS fix (IO2 / 3V3_S, up to 5 min)");
+  Serial.println("  lte gps           GNSS bench fix (IO2 / 3V3_S, up to 5 min, any fix)");
+  Serial.println("  lte gps auto      one auto-location now (300 s, quality filter, apply rules)");
   Serial.println("  lte at <cmd>      raw AT; modem stays on until idle");
   Serial.println("  lte at! <sec> <cmd>  AT with timeout 1..180 s");
   Serial.println("  lte timeout <sec> default AT timeout (1..180, default 10)");
@@ -2723,6 +3166,8 @@ static void printLteHelp() {
   Serial.println("  lte help [2]      short command pages");
 #endif
   Serial.println("  get/set lte.url|id|token|apn|interval|minv|mode|sms.allow|sms.pass");
+  Serial.println("  get/set lte.gps on|off (default on); .interval 0..168 h (12); .move 10..20000 m (200)");
+  Serial.println("  get lte.gps.last  last auto-location summary (RAM)");
   Serial.println("  get lte.token     (none), set, or set ...last4 - never the token");
   Serial.println("  get lte.sms.pass  set or (none)");
 }
@@ -2861,6 +3306,24 @@ static void printLteStatus() {
   }
   Serial.print("  low: ");
   Serial.println((gLastMv > 0 && gLastMv < gMinV) ? "yes" : "no");
+  Serial.print("  gps: ");
+  Serial.print(gGpsOn ? "on" : "off");
+  Serial.print("  int ");
+  Serial.print((unsigned long)gGpsIntHours);
+  Serial.print(" h  move ");
+  Serial.print((unsigned long)gGpsMoveM);
+  Serial.println(" m");
+  Serial.print("  gps last: ");
+  Serial.println(gGpsAutoSummary[0] ? gGpsAutoSummary : "(none)");
+  Serial.print("  gps next: ");
+  if (!gGpsOn) Serial.println("off");
+  else if (gGpsNextMs == 0) Serial.println("none");
+  else {
+    int32_t gn = (int32_t)((gGpsNextMs - now) / 1000L);
+    if (gn < 0) gn = 0;
+    Serial.print((long)gn);
+    Serial.println(" s");
+  }
 }
 
 static bool queueAtCmd(const char* cmd, uint32_t timeoutMs, char* reply) {
@@ -2919,8 +3382,15 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote) {
     }
     return putReply(reply, "OK started - read result: lte last");
   }
+  if (strcmp(command, "lte gps auto") == 0) {
+    if (lteBusy()) return putReply(reply, "Err - lte busy");
+    if (gLastMv > 0 && gLastMv < gMinV) return putReply(reply, "Err - low battery");
+    if (!startGpsAuto(GpsRunKind::Locate)) return putReply(reply, "Err - power on");
+    return putReply(reply, "OK started (up to 5 min) - read: lte last");
+  }
   if (strcmp(command, "lte gps") == 0) {
     if (lteBusy()) return putReply(reply, "Err - lte busy");
+    gGpsAuto = false;
     if (!startBench(BenchKind::Gps)) {
       lastSetHead("gps: FAIL modem");
       return putReply(reply, "Err - power on");
@@ -3047,6 +3517,20 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote) {
     }
     if (strcmp(k, "sms.allow") == 0) return putReply(reply, gAllow[0] ? gAllow : "(empty)");
     if (strcmp(k, "sms.pass") == 0) return putReply(reply, secretLabel(gPass));
+    if (strcmp(k, "gps") == 0) return putReply(reply, gGpsOn ? "on" : "off");
+    if (strcmp(k, "gps.interval") == 0) {
+      char b[16];
+      snprintf(b, sizeof(b), "%lu", (unsigned long)gGpsIntHours);
+      return putReply(reply, b);
+    }
+    if (strcmp(k, "gps.move") == 0) {
+      char b[16];
+      snprintf(b, sizeof(b), "%lu", (unsigned long)gGpsMoveM);
+      return putReply(reply, b);
+    }
+    if (strcmp(k, "gps.last") == 0) {
+      return putReply(reply, gGpsAutoSummary[0] ? gGpsAutoSummary : "(none)");
+    }
     return putReply(reply, "Err - unknown lte key");
   }
   if (strcmp(command, "lte") == 0 || strncmp(command, "lte ", 4) == 0) {
@@ -3136,6 +3620,40 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote) {
     }
     copyClip(gAllow, sizeof(gAllow), tmp);
     gLoggedSmsOff = false;
+    ok = true;
+  } else if (strncmp(rest, "gps.last", 8) == 0) {
+    return putReply(reply, "Err - read only");
+  } else if (strncmp(rest, "gps.interval ", 13) == 0) {
+    long h = strtol(rest + 13, nullptr, 10);
+    if (h < 0 || h > 168) return putReply(reply, "Err - 0..168");
+    gGpsIntHours = (uint32_t)h;
+    if (gGpsOn && gGpsIntHours == 0) {
+      // keep any pending boot run; no periodic after that
+    } else if (gGpsOn && gGpsNextMs == 0 && gGpsIntHours > 0) {
+      gGpsSchedKind = GpsRunKind::Periodic;
+      gGpsNextMs = millis() + gpsIntervalMs(gGpsIntHours);
+    }
+    ok = true;
+  } else if (strncmp(rest, "gps.move ", 9) == 0) {
+    long m = strtol(rest + 9, nullptr, 10);
+    if (m < 10 || m > 20000) return putReply(reply, "Err - 10..20000");
+    gGpsMoveM = (uint32_t)m;
+    ok = true;
+  } else if (strncmp(rest, "gps ", 4) == 0) {
+    char tmp[8];
+    trimCopy(tmp, sizeof(tmp), rest + 4);
+    if (strcmp(tmp, "on") == 0) {
+      bool was = gGpsOn;
+      gGpsOn = true;
+      if (!was && gGpsNextMs == 0) {
+        gGpsSchedKind = GpsRunKind::Boot;
+        gGpsWaitBoot = false;
+        gGpsNextMs = millis();
+      }
+    } else if (strcmp(tmp, "off") == 0) {
+      gGpsOn = false;
+      gGpsNextMs = 0;
+    } else return putReply(reply, "Err - on|off");
     ok = true;
   } else if (strncmp(rest, "sms.pass", 8) == 0 && (rest[8] == 0 || rest[8] == ' ')) {
     const char* v = (rest[8] == ' ') ? rest + 9 : "";
