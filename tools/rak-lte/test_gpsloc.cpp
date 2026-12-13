@@ -321,6 +321,21 @@ int main() {
     else fail("coarse poles and antimeridian", "blew up");
   }
 
+  {
+    auto check = [](bool remote, bool worker, bool admin, bool want, const char* name) {
+      bool got = gpsExactAllowed(remote, worker, admin);
+      if (got == want) pass(name);
+      else fail(name, want ? "expected true" : "expected false");
+    };
+    check(false, false, false, true, "exact local");
+    check(false, true, false, true, "exact local+worker");
+    check(false, false, true, true, "exact local+admin");
+    check(true, true, false, true, "exact worker");
+    check(true, false, true, true, "exact admin");
+    check(true, true, true, true, "exact worker+admin");
+    check(true, false, false, false, "exact remote non-admin");
+  }
+
   if (gFail) {
     std::printf("FAIL test-gpsloc\n");
     return 1;

@@ -1448,9 +1448,12 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
   } else {
 #ifdef LTE_CHECKIN
     // Mesh sender, or the dashboard worker path (queueCli sets the flag around gExec).
+    // adminAuth is only a logged-in mesh admin. USB serial and the worker pass
+    // a null sender, so they stay false here and use serial / workerCli instead.
     {
       bool remote = (sender != NULL) || lteCheckinWorkerCli();
-      if (!lteCheckinHandleCli(command, reply, remote))
+      bool adminAuth = (sender != NULL && sender->isAdmin());
+      if (!lteCheckinHandleCli(command, reply, remote, adminAuth))
         _cli.handleCommand(sender_timestamp, command, reply);  // common CLI commands
     }
 #else

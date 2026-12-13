@@ -230,7 +230,7 @@ Works on USB serial and remote admin (`MyMesh::handleCommand`). Every reply is o
 | `get/set lte.gps.move` | Metres 10..20000, default 200. Periodic/locate accept if the exact fix moved farther, or if no exact fix is stored |
 | `get/set lte.gps.mesh` | `off` or `coarse`, default `coarse`. `coarse` publishes a grid cell on the mesh. `off` never writes node lat/lon |
 | `get/set lte.gps.grid` | Cell size in metres, 100..50000, default 1000. `Err - 100..50000` |
-| `get lte.gps.last` | Last auto-location summary (RAM). Exact on USB serial and a dashboard `cli` job; coarse (no exact fix) on mesh admin. `set` is `Err - read only` |
+| `get lte.gps.last` | Last auto-location summary (RAM). Exact on USB serial, LTE check-in/dashboard jobs, and an authenticated mesh admin login. Adverts stay coarse grid or off. Guests and read-only never get the exact fix. `set` is `Err - read only` |
 | `set lte.ota.url <https>` / `get lte.ota.url` | Manifest URL. Empty set clears it. `get` prints `(empty)` when unset. `Err - https only` otherwise |
 | `set lte.ota.minv <mV>` / `get lte.ota.minv` | OTA battery gate, default 3900, range 3300..4300 (`Err - 3300..4300`) |
 | `set lte.ota.pubkey <64 hex>` / `get lte.ota.pubkey` | Ed25519 public key, stored in `/lte.cfg` as `ota_pub`. `set lte.ota.pubkey -` or `none` clears it. `get` prints `(none)` or `ed25519 a1b2c3d4...` (first 8 hex digits only). Bad length: `Err - 64 hex chars` |
@@ -265,7 +265,7 @@ Admin text over the mesh, and a dashboard `cli` job, both get a single-line repl
 | `get lte.token` | `(none)` if empty or the `REPLACE` placeholder; otherwise `set`, and ` ...` plus the last 4 characters when the token is at least 12 characters. The token is never sent. |
 | `get lte.sms.pass` | `set` or `(none)` |
 
-`lte last` is RAM only (lost on reboot). The head is one line; the body is 2048 bytes, entries separated by ` | `. It records `lte test` (one entry per AT step), `lte gps` (searching / fix / no fix / QGPS failure, 5 min), the latest `lte at` reply, and a user `lte checkin` (`checkin: ok` or `checkin: FAIL …`). Periodic check-ins do not overwrite it. `lte abort` sets `<kind>: aborted`. The copy stored for the mesh is coarse: a GPS fix head uses the cell center, and a raw `+QGPSLOC` line is replaced with `+QGPSLOC: (exact position is serial/LTE only)`. USB serial and a dashboard `cli` job read a separate exact copy. A mesh-admin page also drops any `lat=` / `lon=` numbers that remain.
+`lte last` is RAM only (lost on reboot). The head is one line; the body is 2048 bytes, entries separated by ` | `. It records `lte test` (one entry per AT step), `lte gps` (searching / fix / no fix / QGPS failure, 5 min), the latest `lte at` reply, and a user `lte checkin` (`checkin: ok` or `checkin: FAIL …`). Periodic check-ins do not overwrite it. `lte abort` sets `<kind>: aborted`. The copy stored for the mesh is coarse: a GPS fix head uses the cell center, and a raw `+QGPSLOC` line is replaced with `+QGPSLOC: (exact position is serial/LTE only)`. USB serial, a dashboard `cli` job, and an authenticated mesh admin read a separate exact copy. Guests and read-only never see it. Adverts stay on the coarse grid (or off).
 
 Long AT replies are stored compactly: the echoed command line and a bare `OK` are dropped, and repeated whitespace is collapsed. A long `AT+QCFG="band"` hex mask is kept whole, then `lte last` pages it at 140 characters per page. Each page is still at most 159 characters (`[16/16] ` plus 140 is 148).
 
@@ -277,7 +277,7 @@ Long AT replies are stored compactly: the echoed command line and a bare `OK` ar
 
 BG77 GNSS (`AT+QGPS`) shares the modem with LTE. GPS and HTTPS never overlap: one phase machine, `AT+QGPSEND` then the same `QPOWD` / PWRKEY shutdown as check-in. `lte status` `run=` is `gps` during an auto run. A check-in that becomes due while GPS is running waits until Idle.
 
-The exact fix never goes out on the mesh. It lives in an LTE-only store (`fix_lat` / `fix_lon` in `/lte.cfg`, six decimal places, written when a new exact fix is accepted). Check-in JSON, USB serial, and a dashboard `cli` job may show it. The mesh advert, `get lat` / `get lon`, and mesh-admin replies only ever see a coarse cell or a location the owner typed with `set lat` / `set lon`.
+The exact fix never goes out in mesh adverts. It lives in an LTE-only store (`fix_lat` / `fix_lon` in `/lte.cfg`, six decimal places, written when a new exact fix is accepted). Check-in JSON, USB serial, a dashboard `cli` job, and an authenticated mesh admin login may show it. Mesh adverts, `get lat` / `get lon`, and guest or read-only replies only ever see a coarse cell or a location the owner typed with `set lat` / `set lon`.
 
 ### Coarse grid
 
@@ -296,10 +296,11 @@ A published cell still tells the mesh which area the node is in. With the defaul
 | Check-in JSON (`lat` / `lon` when `loc_src` is `gps`) | yes |
 | USB serial, including `lte last` and `get lte.gps.last` | yes |
 | Dashboard `cli` job (`lteCheckinWorkerCli`) | yes |
+| Authenticated mesh admin (`lte last`, `get lte.gps.last`, `lte at`) | yes |
 | Mesh advert, `get lat` / `get lon`, telemetry | no (coarse cell or a typed location) |
-| Mesh-admin `lte last`, `get lte.gps.last`, `lte at` | no |
+| Guest / read-only / unauthenticated mesh | no |
 
-Mesh-admin `lte at` / `lte at!` that mention `QGPS`, `CGNSS`, or `GNSS` are rejected with `Err - position is serial/LTE only`. A mesh `lte last` page masks any `+QGPSLOC:` line to `+QGPSLOC: (exact position is serial/LTE only)` and drops `lat=` / `lon=` numbers. `lte status`, `lte ver`, and help replies do not contain coordinates.
+Exact for USB serial, LTE check-in/dashboard jobs, and authenticated mesh admin logins. Adverts always use the coarse grid or stay off. Guests and read-only never get the exact fix. A non-admin mesh sender is refused with `Err - admin only`. `lte at` / `lte at!` that mention `QGPS`, `CGNSS`, or `GNSS` are allowed for serial, dashboard `cli`, and authenticated mesh admin, and rejected with `Err - position is serial/LTE only` on any other path. A last page without the exact overlay still masks `+QGPSLOC:` to `+QGPSLOC: (exact position is serial/LTE only)` and drops `lat=` / `lon=` numbers. `lte status`, `lte ver`, and help replies do not contain coordinates.
 
 ### Auto-location
 

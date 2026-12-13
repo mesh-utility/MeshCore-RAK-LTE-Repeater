@@ -36,11 +36,12 @@
 // Wake codes: 0 timer, 1 boot, 2 sms, 3 locate follow-up.
 // A check-in that becomes due while a GPS run is in progress waits until Idle.
 //
-// Exact vs coarse: only the LTE check-in JSON, serial, and a dashboard cli job
-// (lteCheckinWorkerCli) may carry the exact fix. The mesh advert and every
-// mesh-admin reply see a grid cell (lte.gps.mesh=coarse) or nothing (off).
-// The cell is deterministic (no noise). The advert is sent only when the cell
-// changes. A cell still reveals the area to about lte.gps.grid metres.
+// Exact vs coarse: serial, LTE check-in JSON, a dashboard cli job
+// (lteCheckinWorkerCli), and an authenticated mesh admin may carry the exact
+// fix. Mesh adverts stay a grid cell (lte.gps.mesh=coarse) or nothing (off).
+// Guests and read-only never get the exact fix. The cell is deterministic
+// (no noise). The advert is sent only when the cell changes. A cell still
+// reveals the area to about lte.gps.grid metres.
 
 using Adafruit_LittleFS_Namespace::FILE_O_READ;
 using Adafruit_LittleFS_Namespace::FILE_O_WRITE;
@@ -261,7 +262,8 @@ static float gExactHdop = 0;
 static int gExactSats = 0;
 static uint32_t gExactMs = 0;
 // Mesh-visible last/gps text stays in gLastHead/gLastBody/gGpsAutoSummary/gGpsExtra.
-// These overlays are shown only when exactAllowed() (serial or dashboard cli).
+// These overlays are shown only when exactAllowed() (serial, dashboard cli,
+// or authenticated mesh admin).
 static char gExactHead[96];
 static char gExactBody[512];
 static char gExactSummary[96];
@@ -270,6 +272,7 @@ static bool (*gGetStored)(double* lat, double* lon) = nullptr;
 static bool (*gApplyLoc)(double lat, double lon) = nullptr;
 static char gAtShown[44];
 static bool gWorkerCli = false;
+static bool gAdminAuth = false;
 static bool gUserCheckin = false;
 static char gLastKind[12];
 // Head is one line. Body is the paged detail. 2048 so `lte test` can keep the
@@ -3373,7 +3376,7 @@ static void printLteHelp() {
   Serial.println("  get/set lte.url|id|token|apn|interval|minv|mode|sms.allow|sms.pass");
   Serial.println("  get/set lte.gps on|off (default on); .interval 0..168 h (12); .move 10..20000 m (200)");
   Serial.println("  get/set lte.gps.mesh off|coarse (default coarse); .grid 100..50000 m (1000)");
-  Serial.println("  get lte.gps.last  auto summary (exact on serial/LTE; coarse on the mesh)");
+  Serial.println("  get lte.gps.last  auto summary (exact on serial/LTE/mesh admin; coarse in adverts)");
   Serial.println("  get lte.token     (none), set, or set ...last4 - never the token");
   Serial.println("  get lte.sms.pass  set or (none)");
 }
@@ -3395,9 +3398,13 @@ static bool replyStatus(char* reply) {
   return putReply(reply, line);
 }
 
+struct AdminAuthGuard {
+  explicit AdminAuthGuard(bool v) { gAdminAuth = v; }
+  ~AdminAuthGuard() { gAdminAuth = false; }
+};
+
 static bool exactAllowed(bool remote) {
-  if (!remote) return true;
-  return lteCheckinWorkerCli();
+  return gpsExactAllowed(remote, lteCheckinWorkerCli(), gAdminAuth);
 }
 
 static bool startsNoCaseAt(const char* s, const char* lit) {
@@ -3620,8 +3627,9 @@ static bool queueAtCmd(const char* cmd, uint32_t timeoutMs, char* reply) {
   return putReply(reply, "OK sent - read: lte last");
 }
 
-bool lteCheckinHandleCli(char* command, char* reply, bool remote) {
+bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth) {
   if (!command || !reply) return false;
+  AdminAuthGuard auth(adminAuth);
 #if defined(LTE_OTA) && LTE_OTA
   if (lteOtaHandleCli(command, reply, remote)) return true;
 #endif

@@ -43,3 +43,9 @@ bool gpsLocSmsMatch(const char* pass, const char* body);
 bool gpsCoarseSnap(double lat, double lon, uint32_t gridM, double* clat, double* clon);
 // True when both values are finite and |a-b| <= 1e-6 degrees.
 bool gpsCoarseSame(double a, double b);
+// Exact GNSS for CLI replies: USB serial (remote=false), a dashboard cli job
+// (workerCli), or an authenticated mesh admin (adminAuth). Mesh adverts stay
+// coarse. Do not infer admin from remote or from a null sender.
+inline bool gpsExactAllowed(bool remote, bool workerCli, bool adminAuth) {
+  return !remote || workerCli || adminAuth;
+}

@@ -14,8 +14,10 @@ void lteCheckinLoop(mesh::MainBoard& board);
 // False in periodic idle and in SMS eDRX listen, where RI or UART RX wakes the core.
 bool lteCheckinActive();
 // Returns true when the line was an LTE CLI command (handled or rejected).
-// remote: mesh admin or a dashboard "cli" job. USB serial passes false.
-bool lteCheckinHandleCli(char* command, char* reply, bool remote);
+// remote: mesh path or a dashboard "cli" job. USB serial passes false.
+// adminAuth: true only when MyMesh::handleCommand saw sender->isAdmin().
+// Never inferred from a null sender or from remote alone.
+bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth = false);
 // "lte", "lte ...", "get lte...", or "set lte...."
 bool lteCheckinIsCli(const char* command);
 // True while a dashboard cli job is inside the executor (sender is NULL there).
