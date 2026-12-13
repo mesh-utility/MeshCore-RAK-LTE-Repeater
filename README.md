@@ -1,25 +1,40 @@
 # MeshCore RAK LTE Repeater
 
-MeshCore repeater firmware for the **RAK4631 + RAK5860 (Quectel BG77) LTE** combo. It is built on upstream [MeshCore](https://github.com/meshcore-dev/MeshCore) v1.19.0 and adds an LTE side channel to a normal LoRa repeater:
+Firmware for a MeshCore LoRa repeater built on the **RAK4631** (nRF52840 + SX1262) with a **RAK5860** LTE-M/NB-IoT + GNSS module (Quectel BG77). The repeater does its normal LoRa job and, in the background, uses the cellular link to report in, take signed firmware updates and fix its own position.
 
-- periodic LTE check-ins to a server you run, with remote admin commands
-- firmware OTA over LTE, with ed25519-signed manifests
-- GPS auto-location from the BG77 GNSS. The exact fix goes over LTE and to authenticated admins only. Mesh adverts carry a coarse grid cell.
-- admin-only LTE status in the MeshCore telemetry reply
-- power saving on by default, with the modem off between sessions
+This repo is only the RAK4631 + RAK5860 repeater. It has no companion, room server, sensor or other-board firmware.
 
-This repo is RAK only. The LilyGo T-SIM build lives in a separate repo.
+## What it does
 
-## Hardware
+- **LTE check-ins.** The modem wakes on a timer (default every hour), posts a status JSON to a server you run over HTTPS, and powers off again. The server can reply with remote CLI commands.
+- **Signed OTA over LTE.** New firmware is fetched by the modem and flashed in place after an ed25519 signature check. There is no extra flash chip needed.
+- **GPS auto-location.** The BG77's GNSS gets a fix at boot and every 12 hours, and updates the position only if the node moved more than 200 m. The exact position goes over LTE and to authenticated mesh admins only. Mesh adverts carry the centre of a coarse grid cell (1 km by default), or nothing.
+- **Admin-only LTE telemetry.** A logged-in mesh admin who requests telemetry also gets LTE signal, modem state, time since the last check-in, failure count, a battery-low flag and the exact GPS fix on fixed channels 110 to 115. Guests and read-only logins get none of it, and a telemetry request never wakes the modem.
+- **Power saving** on by default, with the modem off between sessions and a battery cut-off for LTE work.
 
-- RAK4631 core (nRF52840 + SX1262)
-- RAK5860 LTE-M/NB-IoT + GNSS module (Quectel BG77) in the IO slot
-- RAK19007 base board, with LoRa, LTE and GNSS antennas and a LiPo battery
-- a SIM with an LTE-M or NB-IoT data plan
+Status: this is a bench-stage project. The TLS certificate check on the modem is currently **off** (see the docs), so only use it against a server you control, and don't treat it as a hardened field build yet.
+
+## Parts / bill of materials
+
+| Part | What it does | Where it goes | Link |
+|---|---|---|---|
+| RAK4631 WisBlock Core (nRF52840 + SX1262) | MCU and LoRa radio | Core slot | [RAK4631](https://store.rakwireless.com/products/rak4631-lpwan-node) |
+| RAK5860 LTE-M/NB-IoT + GNSS (Quectel BG77) | LTE check-ins, OTA, GPS | IO slot | [RAK5860](https://store.rakwireless.com/products/rak5860-lte-nb-iot-extension-board) |
+| RAK19007 WisBlock Base Board 2nd Gen | Base board, battery and solar charging | n/a | [RAK19007](https://store.rakwireless.com/products/rak19007-wisblock-base-board-2nd-gen) |
+| RAK15001 SPI flash (GD25Q16, 2 MB) | Extra flash storage (optional) | Sensor slot A, B, C or D | [RAK15001](https://store.rakwireless.com/products/wisblock-flash-module-rak15001) |
+| INA219 I2C current/voltage module (solder-on) | Solar panel voltage and current on the RAK19007 build (optional) | Wired to J12 (3.3 V, GND, SDA, SCL) next to the BME280; panel + through Vin+ to Vin- | [INA219 module](https://link.amazon/B07HgAxNn) |
+| RAK16000 DC current sensor (INA219, 3 A) | Solar panel voltage and current, WisBlock version (optional) | IO slot, so only on a Dual IO base board (RAK19001 or RAK19011), since the RAK5860 uses the RAK19007's only IO slot | [RAK16000](https://store.rakwireless.com/products/rak16000) |
+| BME280 environment sensor | Temperature, humidity, pressure (optional) | Generic I2C breakout wired to J12 (3.3 V, GND, SDA, SCL) | Any BME280 breakout. The WisBlock alternative is the [RAK1906 (BME680)](https://store.rakwireless.com/products/rak1906-bme680-environment-sensor), which goes in a sensor slot |
+| LTE and GNSS antennas | Needed by the RAK5860 (MHF connectors) | RAK5860 | An LTE antenna and an active GPS antenna come with the RAK5860. For outdoor use there is an [LTE antenna](https://store.rakwireless.com/products/lte-antenna) (N-type) and an active [GPS antenna](https://store.rakwireless.com/products/gps-antenna-27db) (SMA). Both need an MHF pigtail adapter cable |
+| WisBlock Dual IO Base Board | Base board with 2 IO slots, for the RAK5860 plus another IO module such as the RAK16000 (optional) | n/a | [RAK19001](https://store.rakwireless.com/products/rak19001-wisblock-dual-io-base-board) or [RAK19011 (with power slot)](https://store.rakwireless.com/products/rak19011-dual-io-base-board-with-power-slot) |
+
+You also need a LoRa antenna, a LiPo battery and a SIM with an LTE-M or NB-IoT data plan.
+
+**Slots:** the RAK19007 has one Core slot, **one IO slot** and four sensor slots (A to D). The RAK5860 takes that single IO slot, so an IO-slot module such as the RAK16000 doesn't fit next to it. No WisBlock base board has three IO slots. The most is two, on the RAK19001 and RAK19011 Dual IO base boards, which also have six sensor slots (A to F). This firmware has only been tested on the RAK19007. The pin mapping on a dual IO board (which IO slot the RAK5860 uses) has not been checked yet.
 
 ## Build
 
-PlatformIO env: `RAK_4631_repeater_lte`
+PlatformIO env: `RAK_4631_repeater_lte` (the LTE firmware). `RAK_4631_repeater` is the same repeater without LTE, and `RAK_4631_repeater_gps_power` adds GPS rail power control.
 
 ```
 pio run -e RAK_4631_repeater_lte
@@ -31,6 +46,8 @@ The output is in `.pio/build/RAK_4631_repeater_lte/`: `firmware.zip` (DFU packag
 python3 bin/uf2conv/uf2conv.py .pio/build/RAK_4631_repeater_lte/firmware.hex -c -o firmware.uf2 -f 0xADA52840
 ```
 
+The default LTE server URL, device id and key in `variants/rak4631/platformio.ini` are placeholders. Set the real ones on the device with the CLI (below), never in git.
+
 ## Flashing
 
 - **UF2:** double-tap reset to get the `RAK4631` USB drive, then copy the `.uf2` onto it.
@@ -40,144 +57,39 @@ python3 bin/uf2conv/uf2conv.py .pio/build/RAK_4631_repeater_lte/firmware.hex -c 
   adafruit-nrfutil --verbose dfu serial --package firmware.zip -p <serial-port> -b 115200 --singlebank
   ```
 
-Settings are kept across flashes. Later updates can go over LTE once a signing key and server are set up.
+The build ships with the upstream default admin password. Change it right after the first flash with \`password <new_password>\`.
 
-## Documentation
+Settings are kept across flashes. After the first flash, updates can go over LTE once you have set an OTA signing key and manifest URL.
 
-All the RAK LTE details are in [docs/rak-lte/README.md](docs/rak-lte/README.md): the CLI, the check-in format, location privacy, the telemetry channel map, OTA signing, the pin map and the build notes.
+## Commands
+
+Everything is on the USB serial console, and also over the mesh for a logged-in admin. A few to start with:
+
+| Command | What it does |
+|---|---|
+| `lte status` | One-line state: mode, interval, modem, last check-in, failures, signal, battery |
+| `lte test` | Modem self-test (SIM, signal, network) |
+| `lte checkin` | Queue a check-in now |
+| `lte gps auto` | Run one auto-location fix now |
+| `get lte.gps.last` | Last fix (exact for serial and admin, coarse otherwise) |
+| `set lte.url`, `set lte.id`, `set lte.token`, `set lte.apn` | Server and SIM settings |
+| `set lte.ota.pubkey`, `set lte.ota.url`, `lte update check` | OTA setup and check |
+| `lte last` | Output of the last test, GPS or AT command |
+
+The full command list, check-in JSON, location privacy rules, telemetry channel map, pin map and OTA signing flow are in [docs/rak-lte/README.md](docs/rak-lte/README.md).
+
+## Tests
+
+Host-side tests need only a C++ compiler and Python, no hardware:
+
+```
+bash tools/rak-lte/test-gpsloc.sh
+bash tools/rak-lte/test-ota-sign.sh
+python3 tools/rak-lte/check-ota-ram.py .pio/build/RAK_4631_repeater_lte/firmware.elf   # after a build
+```
+
+OTA signing helpers are in `tools/rak-lte/`. Signing keys must never be committed (`keys/` and `*.key` are git-ignored).
 
 ## Credits and license
 
-Based on [MeshCore](https://github.com/meshcore-dev/MeshCore) by the MeshCore developers, under the same license (see [license.txt](license.txt)). The upstream README follows.
-
----
-
-## About MeshCore
-
-MeshCore is a lightweight, portable C++ library that enables multi-hop packet routing for embedded projects using LoRa and other packet radios. It is designed for developers who want to create resilient, decentralized communication networks that work without the internet.
-
-## 🔍 What is MeshCore?
-
-MeshCore now supports a range of LoRa devices, allowing for easy flashing without the need to compile firmware manually. Users can flash a pre-built binary using tools like Adafruit ESPTool and interact with the network through a serial console.
-MeshCore provides the ability to create wireless mesh networks, similar to Meshtastic and Reticulum but with a focus on lightweight multi-hop packet routing for embedded projects. Unlike Meshtastic, which is tailored for casual LoRa communication, or Reticulum, which offers advanced networking, MeshCore balances simplicity with scalability, making it ideal for custom embedded solutions, where devices (nodes) can communicate over long distances by relaying messages through intermediate nodes. This is especially useful in off-grid, emergency, or tactical situations where traditional communication infrastructure is unavailable.
-
-## ⚡ Key Features
-
-* Multi-Hop Packet Routing
-  * Devices can forward messages across multiple nodes, extending range beyond a single radio's reach.
-  * Supports up to a configurable number of hops to balance network efficiency and prevent excessive traffic.
-  * Nodes use fixed roles where "Companion" nodes are not repeating messages at all to prevent adverse routing paths from being used.
-* Supports LoRa Radios – Works with Heltec, RAK Wireless, and other LoRa-based hardware.
-* Decentralized & Resilient – No central server or internet required; the network is self-healing.
-* Low Power Consumption – Ideal for battery-powered or solar-powered devices.
-* Simple to Deploy – Pre-built example applications make it easy to get started.
-
-## 🎯 What Can You Use MeshCore For?
-
-* Off-Grid Communication: Stay connected even in remote areas.
-* Emergency Response & Disaster Recovery: Set up instant networks where infrastructure is down.
-* Outdoor Activities: Hiking, camping, and adventure racing communication.
-* Tactical & Security Applications: Military, law enforcement, and private security use cases.
-* IoT & Sensor Networks: Collect data from remote sensors and relay it back to a central location.
-
-## 🚀 How to Get Started
-
-- Watch the [MeshCore QuickStart Playlist](https://www.youtube.com/watch?v=iaFltojJrAc&list=PLshzThxhw4O4WU_iZo3NmNZOv6KMrUuF9) by The Comms Channel
-- Watch the [MeshCore Technical Presentation](https://www.youtube.com/watch?v=OwmkVkZQTf4) by Liam Cottle.
-- Read through our [Frequently Asked Questions](./docs/faq.md) and [Documentation](https://docs.meshcore.io).
-- Flash the MeshCore firmware on a supported device.
-- Connect with a supported client.
-
-For developers:
-
-- Install [PlatformIO](https://docs.platformio.org) in [Visual Studio Code](https://code.visualstudio.com).
-- Clone and open the MeshCore repository in Visual Studio Code.
-- For the LilyGO T3 STM32, see the [board build and flashing guide](./variants/lilygo_t3_stm32/README.md).
-- See the example applications you can modify and run:
-  - [Companion Radio](./examples/companion_radio) - For use with an external chat app, over BLE, USB or Wi-Fi.
-  - [KISS Modem](./examples/kiss_modem) - Serial KISS protocol bridge for host applications. ([protocol docs](./docs/kiss_modem_protocol.md))
-  - [Simple Repeater](./examples/simple_repeater) - Extends network coverage by relaying messages.
-  - [Simple Room Server](./examples/simple_room_server) - A simple BBS server for shared Posts.
-  - [Simple Secure Chat](./examples/simple_secure_chat) - Secure terminal based text communication between devices.
-  - [Simple Sensor](./examples/simple_sensor) - Remote sensor node with telemetry and alerting.
-
-The Simple Secure Chat example can be interacted with through the Serial Monitor in Visual Studio Code, or with a Serial USB Terminal on Android.
-
-## ⚡️ MeshCore Flasher
-
-We have prebuilt firmware ready to flash on supported devices.
-
-- Launch https://meshcore.io/flasher
-- Select a supported device
-- Flash one of the firmware types:
-  - Companion, Repeater or Room Server
-- Once flashing is complete, you can connect with one of the MeshCore clients below.
-
-## 📱 MeshCore Clients
-
-**Companion Firmware**
-
-The companion firmware can be connected to via BLE, USB or Wi-Fi depending on the firmware type you flashed.
-
-- Web: https://app.meshcore.nz
-- Android: https://play.google.com/store/apps/details?id=com.liamcottle.meshcore.android
-- iOS: https://apps.apple.com/us/app/meshcore/id6742354151?platform=iphone
-- NodeJS: https://github.com/liamcottle/meshcore.js
-- Python: https://github.com/fdlamotte/meshcore-cli
-
-**Repeater and Room Server Firmware**
-
-The repeater and room server firmware can be set up via USB in the web config tool.
-
-- https://config.meshcore.io
-
-They can also be managed via LoRa in the mobile app by using the Remote Management feature.
-
-## 🛠 Hardware Compatibility
-
-MeshCore is designed for devices listed in the [MeshCore Flasher](https://meshcore.io/flasher)
-
-## 📜 License
-
-MeshCore is open-source software released under the MIT License. You are free to use, modify, and distribute it for personal and commercial projects.
-
-## Contributing
-
-Please submit PR's using 'dev' as the base branch!
-For minor changes just submit your PR and we'll try to review it, but for anything more 'impactful' please open an Issue first and start a discussion. It is better to sound out what it is you want to achieve first, and try to come to a consensus on what the best approach is, especially when it impacts the structure or architecture of this codebase.
-
-Here are some general principles you should try to adhere to:
-* Keep it simple. Please, don't think like a high-level lang programmer. Think embedded, and keep code concise, without any unnecessary layers.
-* No dynamic memory allocation, except during setup/begin functions.
-* Use the same brace and indenting style that's in the core source modules. (A .clang-format is probably going to be added soon, but please do NOT retroactively re-format existing code. This just creates unnecessary diffs that make finding problems harder)
-
-Help us prioritize! Please react with thumbs-up to issues/PRs you care about most. We look at reaction counts when planning work.
-
-### Running unit tests
-
-To run unit tests, run the following command:
-
-```bash
-pio test --environment native --verbose
-```
-
-## Road-Map / To-Do
-
-There are a number of fairly major features in the pipeline, with no particular time-frames attached yet. In very rough chronological order:
-- [X] Companion radio: UI redesign
-- [X] Repeater + Room Server: add ACL's (like Sensor Node has)
-- [X] Standardise Bridge mode for repeaters
-- [ ] Repeater/Bridge: Standardise the Transport Codes for zoning/filtering
-- [X] Core + Repeater: enhanced zero-hop neighbour discovery
-- [ ] Core: round-trip manual path support
-- [ ] Companion + Apps: support for multiple sub-meshes (and 'off-grid' client repeat mode)
-- [ ] Core + Apps: support for LZW message compression
-- [ ] Core: dynamic CR (Coding Rate) for weak vs strong hops
-- [ ] Core: new framework for hosting multiple virtual nodes on one physical device
-- [ ] V2 protocol spec: discussion and consensus around V2 packet protocol, including path hashes, new encryption specs, etc
-
-## 📞 Get Support
-
-- Report bugs and request features on the [GitHub Issues](https://github.com/meshcore-dev/meshcore/issues) page.
-- Find additional guides and components on [my site](https://buymeacoffee.com/ripplebiz).
-- Join [MeshCore Discord](https://meshcore.gg) to chat with the developers and get help from the community.
+Based on [MeshCore](https://github.com/meshcore-dev/MeshCore) by the MeshCore developers (MIT license). The MIT license applies to this repo too, see [license.txt](license.txt).

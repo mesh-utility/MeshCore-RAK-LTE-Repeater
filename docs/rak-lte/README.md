@@ -1,14 +1,14 @@
-# RAK4631 + RAK5860 LTE repeater (bench UF2)
+# RAK4631 + RAK5860 LTE repeater
 
-MeshCore repeater with a Quectel BG77 (RAK5860) check-in path, on upstream **v1.19.0** (`a2921870`, tags `repeater-v1.19.0` / `companion-v1.19.0`). **Compiling + drag-and-drop UF2 only.** Nothing here was flashed or measured on the bench yet. No dashboard worker calls were made.
+MeshCore repeater with a Quectel BG77 (RAK5860) check-in path, based on upstream MeshCore **v1.19.0**. This is a bench-stage project. Parts of it are only compiled and checked on the host or on a bench unit, not field tested.
 
-`ver` and `lte ver` report firmware `v1.19.0`. This env appends the fork build id (`git rev-parse --short=8 HEAD`, plus `-dirty` when tracked files are modified).
+`ver` and `lte ver` report firmware `v1.19.0`. This env appends the build id (`git rev-parse --short=8 HEAD`, plus `-dirty` when tracked files are modified).
 
 **TLS cert check is OFF (seclevel 0) on this bench build.** The modem will complete TLS with any peer. Fine against a known host tonight. Not a permanent field setting.
 
 Hardware: RAK4631 (nRF52840 + SX1262) on RAK19007, RAK5860 in the IO slot, 1S Li-ion. Hologram APN default is `hologram`. SIM is not required for `lte test`.
 
-UF2: `release-files/RAK4631_repeater_lte_bench-<sha>.uf2` (built from env `RAK_4631_repeater_lte`). Stock `RAK_4631_repeater` is unchanged.
+UF2: build env `RAK_4631_repeater_lte` and convert `firmware.hex` (see the root README). Stock `RAK_4631_repeater` is unchanged.
 
 ## Power
 
@@ -367,7 +367,7 @@ Release image (`LTE_SMS_ENABLE` off): after a successful check-in, if `lte.sms.p
 
 ## Pin map
 
-Arduino pin = nRF port via `mc/variants/rak4631/variant.cpp` `g_ADigitalPinMap` (0–31 = P0.00–P0.31, 32–47 = P1.00–P1.15).
+Arduino pin = nRF port via `variants/rak4631/variant.cpp` `g_ADigitalPinMap` (0–31 = P0.00–P0.31, 32–47 = P1.00–P1.15).
 
 | Signal | nRF / Arduino | Source | Status |
 | --- | --- | --- | --- |
@@ -498,7 +498,7 @@ The flasher (`OtaFlasher.cpp`) then:
 
 ```sh
 python3 tools/rak-lte/ota-local-test.py --port /dev/ttyACM0 \
-  --bin mc/.pio/build/RAK_4631_repeater_lte/firmware.bin
+  --bin .pio/build/RAK_4631_repeater_lte/firmware.bin
 ```
 
 `--no-flash` stops after the upload. The script removes `ota.bin`, uploads it with `lte ufs put` (1024-byte blocks waiting for `A`, or 256-byte writes if the modem rejects ack mode), checks the size, and warns if the Quectel XOR-16 does not match the local guess. Commands are CR only. A stray `Unknown command` from an empty line is ignored. It then sends `lte update local <sha256>`. `Err - lte busy` is retried every 2 s for about 30 s, which covers the modem hold or an AT session that is still releasing. The script follows `lte update status` until `done`, an error, or the flasher drops the USB port. After the port vanishes it polls any `/dev/ttyACM*` for up to 10 minutes (the number often changes, `ttyACM0` to `ttyACM1`), sends `lte update status` again, prints that line, and stops. `lte update local` is serial only and does not check a signature: there is no manifest on this path.
@@ -539,13 +539,13 @@ It does not add rollback protection. `lte update` offers an update when the runn
 From the repo root:
 
 ```sh
-/workspace/piovenv/bin/pio run -e RAK_4631_repeater
-/workspace/piovenv/bin/pio run -e RAK_4631_repeater_lte
+pio run -e RAK_4631_repeater
+pio run -e RAK_4631_repeater_lte
 # SMS/eDRX proof only (do not ship):
-PLATFORMIO_BUILD_FLAGS='-DLTE_SMS_ENABLE=1' /workspace/piovenv/bin/pio run -e RAK_4631_repeater_lte
+PLATFORMIO_BUILD_FLAGS='-DLTE_SMS_ENABLE=1' pio run -e RAK_4631_repeater_lte
 ```
 
-nRF52 UF2 (same as `build.sh`):
+nRF52 UF2:
 
 ```sh
 python3 bin/uf2conv/uf2conv.py .pio/build/RAK_4631_repeater_lte/firmware.hex -c -o <out>.uf2 -f 0xADA52840

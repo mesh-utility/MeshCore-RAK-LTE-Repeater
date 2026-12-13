@@ -1,14 +1,6 @@
-# OTA paths
+# OTA path: RAK15001 staging + forked Adafruit bootloader
 
-## No extra flash (implemented)
-
-The LTE repeater image (`RAK_4631_repeater_lte`, `-D LTE_OTA=1`) updates the running app from the BG77 filesystem. There is no second flash chip and no bootloader fork. Commands, the manifest, the RAM flasher, power-loss recovery, and the bench script are in [README.md](README.md) under "Firmware OTA (no extra flash)".
-
-SMS `start update` replies `use lte update start`. It does not start a download by itself. The command that does is `lte update start` (admin CLI, serial or remote).
-
-## RAK15001 staging + forked bootloader (proposal, not implemented)
-
-The rest of this file is the earlier external-flash plan. This firmware does not download into a RAK15001, and it does not depend on a forked bootloader. There is no helper MCU and no phone BLE-DFU step in the field.
+This is the only update path for the RAK4631 repeater. There is no helper MCU and no phone BLE-DFU step in the field. The prototype firmware does not implement the download yet. `start update` (HTTPS command or SMS) logs `not implemented` and, for SMS, replies with that text.
 
 The image the bootloader copies is a normal SoftDevice app: origin `0x26000`, length 815104 bytes (`boards/rak4631.json` `upload.maximum_size`, linker `boards/nrf52840_s140_v6.ld`). The stock Adafruit bootloader on this board is single-bank. It cannot keep two internal copies, so power loss during an internal erase/write is fatal unless the external flash still holds a good image and the bootloader can resume.
 
@@ -62,13 +54,12 @@ The fork is programmed on the bench over USB or SWD, the same class of operation
 
 - OTAFIX sources: <https://github.com/oltaco/Adafruit_nRF52_Bootloader_OTAFIX>
 - Why that class of update matters: <https://blog.meshcore.io/2026/04/06/otafix-bootloader>
-- MeshCore FAQ notes the same recovery model: `mc/docs/faq.md` sections 7 and 7.3
 
 Practical sequence: SWD (or the current UF2/serial bootloader) writes the forked bootloader, then the existing app is left in place or re-flashed once over USB. Confirm the board still boots the current app with an empty RAK15001 header before any field unit leaves the bench. Field units never receive a bootloader image over the modem.
 
 ## `start update` flow
 
-1. The worker command, or an allowlisted SMS `start update`, would ask the firmware to stage an image on the external flash. This firmware does not do that. SMS `start update` only replies `use lte update start`, which is the internal-flash path in the README. Nothing here touches SPI.
+1. The worker command, or an allowlisted SMS `start update`, asks the firmware to stage an image. In this build that path logs `lte: start update not implemented` and does not touch SPI.
 2. The future firmware checks the battery (same `lte.minv` gate), raises 3V3_S only while the SPI flash is in use, and downloads the image with the BG77 HTTPS stack into the inactive slot. The nRF52 still does not terminate TLS.
 3. The firmware checks CRC-32 and SHA-256, writes size, version, and `state = staged`, `copy_offset = 0`, posts a command ack, then reboots. In SMS mode it does not need to be registered during the copy; the bootloader does not use the modem.
 4. The forked bootloader copies into `0x26000` with the resume offset above. The app marks itself healthy within N boots or the previous slot is restored.
