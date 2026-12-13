@@ -232,23 +232,6 @@ uint8_t MyMesh::handleAnonClockReq(const mesh::Identity& sender, uint32_t sender
 }
 
 /* --------------------- Cayenne LPP helpers ----------------------------*/
-#ifdef LTE_CHECKIN
-// Solar charge status on fixed channels well above the environment sensors
-// (those take TELEM_CHANNEL_SELF+1 upward, at most 16 of them => ch 2..17).
-//   ch 18 digital input: 1 = red LED lit (charging)
-//   ch 19 digital input: 1 = green LED lit (full); only when a green pin is wired
-// Both 1 = "both". Same permission as the environment sensors.
-#define TELEM_CHANNEL_SOLAR_CHG  18
-#define TELEM_CHANNEL_SOLAR_FULL 19
-static void addSolarTelemetry(uint8_t perm_mask, CayenneLPP& lpp) {
-  if (!(perm_mask & TELEM_PERM_ENVIRONMENT)) return;
-  uint8_t st = 0;
-  bool chg = false, full = false, greenWired = false;
-  if (!lteSolarRead(&st, &chg, &full, &greenWired)) return;
-  lpp.addDigitalInput(TELEM_CHANNEL_SOLAR_CHG, chg ? 1 : 0);
-  if (greenWired) lpp.addDigitalInput(TELEM_CHANNEL_SOLAR_FULL, full ? 1 : 0);
-}
-#endif
 
 static float findTelemValue(const uint8_t* buf, uint8_t size, uint8_t channel, uint8_t type, float def_value) {
   uint8_t i = 0;
@@ -355,9 +338,6 @@ int MyMesh::handleRequest(ClientInfo *sender, uint32_t sender_timestamp, uint8_t
     if(!isnan(temperature)) { // Supported boards with built-in temperature sensor. ESP32-C3 may return NAN
       telemetry.addTemperature(TELEM_CHANNEL_SELF, temperature); // Built-in MCU Temperature
     }
-#ifdef LTE_CHECKIN
-    addSolarTelemetry(perm_mask, telemetry);
-#endif
 
     uint8_t tlen = telemetry.getSize();
     memcpy(&reply_data[4], telemetry.getBuffer(), tlen);
@@ -1523,9 +1503,6 @@ void MyMesh::loop() {
     if (!isnan(temperature)) {   // Supported boards with built-in temperature sensor. ESP32-C3 may return NAN
       telemetry.addTemperature(TELEM_CHANNEL_SELF, temperature);    // Built-in MCU Temperature
     }
-#ifdef LTE_CHECKIN
-    addSolarTelemetry(0xFF, telemetry);
-#endif
 
     // compare with previous telemetry, check if any deltas are greater than subscriber minimums
     for (int i = 0; i < acl.getNumClients(); i++) {

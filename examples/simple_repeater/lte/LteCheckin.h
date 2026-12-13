@@ -26,10 +26,6 @@ void lteCheckinSetExecutor(void (*fn)(char* cmd, char* reply));
 // passes a coarse cell center here, never an exact GNSS fix.
 void lteCheckinSetLocationHooks(bool (*getStored)(double* lat, double* lon),
                                bool (*apply)(double lat, double lon));
-// Solar charge status (MPPT controller LEDs). False when lte.solar is off.
-// Samples now (about 1 ms). state: 0 idle, 1 charging, 2 full, 3 both.
-// charging = red LED lit, full = green LED lit (always false when !greenWired).
-bool lteSolarRead(uint8_t* state, bool* charging, bool* full, bool* greenWired);
 // Blocking modem power-off for SYSTEMOFF. Bounded. Already-off is a no-pulse.
 void lteCheckinShutdownModem();
 

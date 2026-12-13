@@ -4,7 +4,6 @@
 
 #include "LteCheckin.h"
 #include "GpsLoc.h"
-#include "SolarState.h"
 #if defined(LTE_OTA) && LTE_OTA
 #include "LteOta.h"
 #endif
@@ -12,7 +11,6 @@
 #include <Adafruit_LittleFS.h>
 #include <MeshCore.h>
 #include <helpers/nrf52/BG77Modem.h>
-#include <nrf_gpio.h>
 
 #include <ctype.h>
 #include <stdarg.h>
@@ -35,8 +33,6 @@
 //   loc_res   string  ok|moved|unchanged|nofix|poor|lowbatt|modem|off|aborted
 //                     (omit if no auto-location run yet)
 //   loc_req   string  "server"|"sms" on a follow-up check-in answering a locate request
-//   chg       string  charging|full|idle|both from the MPPT controller LEDs, sampled
-//                     when the JSON is built. Omitted when lte.solar is off.
 // Wake codes: 0 timer, 1 boot, 2 sms, 3 locate follow-up.
 // A check-in that becomes due while a GPS run is in progress waits until Idle.
 //
@@ -102,31 +98,6 @@ static const int kMaxInbox = 4;
 #ifndef LTE_MIN_BATT_MV
 #define LTE_MIN_BATT_MV 3400
 #endif
-
-// Solar charge status from an external MPPT controller's LEDs (cathode sunk by
-// the controller when lit, open otherwise). Pins are inputs only, pulled up for
-// about 1 ms per sample, then disconnected so a lit LED never draws pull-up
-// current. -1 means not wired.
-// RAK19007 header J11 is AIN1 / IO1 / IO2 / VBAT. IO1 (P0.17) is the RAK5860
-// WIS_PWRKEY output and IO2 (P1.02) is the 3V3_S switch, so neither can be a
-// sense input. AIN1 (WB_A1, P0.31) is the only free header pin.
-#ifndef LTE_SOLAR_RED_PIN
-#define LTE_SOLAR_RED_PIN WB_A1
-#endif
-#ifndef LTE_SOLAR_GREEN_PIN
-#define LTE_SOLAR_GREEN_PIN -1
-#endif
-static constexpr bool solarPinOk(int p) {
-  return p < 0 || (p < 48 && p != (int)LTE_PWRKEY_PIN && p != (int)LTE_GNSS_PWR_PIN &&
-                   p != PIN_SERIAL1_RX && p != PIN_SERIAL1_TX && p != PIN_A0 /* VBAT ADC P0.05 */ &&
-                   p != (int)WB_I2C1_SDA && p != (int)WB_I2C1_SCL && p != (int)WB_I2C2_SDA &&
-                   p != PIN_LED1 && p != PIN_LED2 && p < 37);
-}
-static_assert(LTE_SOLAR_RED_PIN >= 0, "LTE_SOLAR_RED_PIN must be wired");
-static_assert(solarPinOk(LTE_SOLAR_RED_PIN), "LTE_SOLAR_RED_PIN collides with modem/UART/VBAT/I2C/radio/LED");
-static_assert(solarPinOk(LTE_SOLAR_GREEN_PIN), "LTE_SOLAR_GREEN_PIN collides with modem/UART/VBAT/I2C/radio/LED");
-static_assert(LTE_SOLAR_GREEN_PIN < 0 || LTE_SOLAR_GREEN_PIN != LTE_SOLAR_RED_PIN, "solar pins must differ");
-static const uint32_t kSolarTickMs = 60000UL;
 
 enum class Mode : uint8_t { Off, Periodic, Sms };
 enum class Phase : uint8_t {
@@ -308,18 +279,6 @@ static char gLastBody[2048];
 
 static bool gReboot = false;
 static bool gPowerOff = false;
-
-#ifdef LTE_SOLAR_DEFAULT_OFF
-static bool gSolarOn = false;
-#else
-static bool gSolarOn = true;
-#endif
-static SolarDebounce gSolarDeb;
-static SolarState gSolarNow = SOLAR_IDLE;
-static bool gSolarRed = false;
-static bool gSolarGreen = false;
-static bool gSolarHave = false;
-static uint32_t gSolarNextMs = 0;
 
 static char gCmd[160];
 static char gHttp[1400];
@@ -997,11 +956,10 @@ static bool saveCfg() {
   char buf[1100];
   int n = snprintf(buf, sizeof(buf),
                    "url=%s\nid=%s\ntoken=%s\napn=%s\ninterval=%lu\nminv=%u\nmode=%s\nsms_allow=%s\nsms_pass=%s\n"
-                   "gps=%s\ngps_int=%lu\ngps_move=%lu\ngps_mesh=%s\ngps_grid=%lu\nsolar=%s\n",
+                   "gps=%s\ngps_int=%lu\ngps_move=%lu\ngps_mesh=%s\ngps_grid=%lu\n",
                    gUrl, gId, gToken, gApn, (unsigned long)gInterval, (unsigned)gMinV, mode, gAllow, gPass,
                    gGpsOn ? "on" : "off", (unsigned long)gGpsIntHours, (unsigned long)gGpsMoveM,
-                   gGpsMesh == GpsMesh::Coarse ? "coarse" : "off", (unsigned long)gGpsGridM,
-                   gSolarOn ? "on" : "off");
+                   gGpsMesh == GpsMesh::Coarse ? "coarse" : "off", (unsigned long)gGpsGridM);
   if (n < 0 || (size_t)n >= sizeof(buf)) {
     f.close();
     return false;
@@ -1038,11 +996,6 @@ static void applyDefaults() {
   gGpsMoveM = 200;
   gGpsMesh = GpsMesh::Coarse;
   gGpsGridM = 1000;
-#ifdef LTE_SOLAR_DEFAULT_OFF
-  gSolarOn = false;
-#else
-  gSolarOn = true;
-#endif
   gExactValid = false;
   gExactFresh = false;
   gExactLat = 0;
@@ -1102,9 +1055,6 @@ static void loadCfg() {
     } else if (strcmp(line, "gps_mesh") == 0) {
       if (strcmp(v, "off") == 0) gGpsMesh = GpsMesh::Off;
       else if (strcmp(v, "coarse") == 0) gGpsMesh = GpsMesh::Coarse;
-    } else if (strcmp(line, "solar") == 0) {
-      if (strcmp(v, "off") == 0) gSolarOn = false;
-      else if (strcmp(v, "on") == 0) gSolarOn = true;
     } else if (strcmp(line, "gps_grid") == 0) {
       unsigned long m = strtoul(v, nullptr, 10);
       if (m >= 100UL && m <= 50000UL) gGpsGridM = (uint32_t)m;
@@ -1304,59 +1254,6 @@ static bool jbAdd(char* dst, size_t cap, size_t* used, const char* chunk) {
   return true;
 }
 
-static void solarRelease(int pin) {
-  if (pin < 0) return;
-  nrf_gpio_cfg_default(digitalPinToPinName(pin));
-}
-
-// About 1 ms with the pull-ups on, then both pins disconnected (no pull, no
-// input buffer). Feeds the debouncer; the return value is this sample.
-static SolarState solarSample() {
-  const int red = LTE_SOLAR_RED_PIN;
-  const int green = LTE_SOLAR_GREEN_PIN;
-  pinMode(red, INPUT_PULLUP);
-  if (green >= 0) pinMode(green, INPUT_PULLUP);
-  delayMicroseconds(1000);
-  bool r = digitalRead(red) == LOW;
-  bool g = (green >= 0) && digitalRead(green) == LOW;
-  solarRelease(red);
-  solarRelease(green);
-  gSolarRed = r;
-  gSolarGreen = g;
-  gSolarNow = solarDecode(r, g, green >= 0);
-  gSolarHave = true;
-  SolarState before = gSolarDeb.stable;
-  bool had = gSolarDeb.haveStable;
-  if (solarDebounceFeed(&gSolarDeb, gSolarNow)) {
-    Serial.print("solar: ");
-    if (had) {
-      Serial.print(solarStateWord(before));
-      Serial.print(" -> ");
-    }
-    Serial.println(solarStateWord(gSolarDeb.stable));
-  }
-  return gSolarNow;
-}
-
-static void solarTick(uint32_t now) {
-  if (!gSolarOn) return;
-  if (gSolarNextMs != 0 && !due(gSolarNextMs, now)) return;
-  solarSample();
-  gSolarNextMs = now + kSolarTickMs;
-  if (gSolarNextMs == 0) gSolarNextMs = 1;
-}
-
-// "solar: charging (red=on green=off)". green=n/c when the build has no green pin.
-static void solarLine(char* out, size_t cap) {
-  if (!gSolarOn) {
-    snprintf(out, cap, "solar: off (set lte.solar on)");
-    return;
-  }
-  SolarState s = solarSample();
-  snprintf(out, cap, "solar: %s (red=%s green=%s)", solarStateWord(s), solarLedWord(gSolarRed),
-           (LTE_SOLAR_GREEN_PIN >= 0) ? solarLedWord(gSolarGreen) : "n/c");
-}
-
 static bool buildStatusJson() {
   size_t u = 0;
   gJson[0] = 0;
@@ -1441,12 +1338,6 @@ static bool buildStatusJson() {
       if (!jbAdd(gJson, sizeof(gJson), &u, ",\"loc_req\":\"sms\"")) return false;
       gLocReqJson = LocReq::None;
     }
-  }
-  if (gSolarOn) {
-    SolarState sol = solarSample();
-    if (!jbAdd(gJson, sizeof(gJson), &u, ",\"chg\":\"")) return false;
-    if (!jbAdd(gJson, sizeof(gJson), &u, solarStateWord(sol))) return false;
-    if (!jbAdd(gJson, sizeof(gJson), &u, "\"")) return false;
   }
   if (!jbAdd(gJson, sizeof(gJson), &u, "}")) return false;
   return true;
@@ -3350,7 +3241,6 @@ bool lteCheckinIsCli(const char* command) {
   if (!command) return false;
   if (strcmp(command, "lte") == 0) return true;
   if (strncmp(command, "lte ", 4) == 0) return true;
-  if (strcmp(command, "solar") == 0 || strcmp(command, "get solar") == 0) return true;
   if (strncmp(command, "get lte", 7) == 0) {
     char c = command[7];
     return c == 0 || c == '.' || c == ' ';
@@ -3371,8 +3261,6 @@ void lteCheckinBegin(Adafruit_LittleFS* fs, const char* meshVersion) {
   gGpsSchedKind = GpsRunKind::Boot;
   gGpsRetryLeft = 3;
   gGpsNextMs = gGpsOn ? (now + kBootDelayMs + 30000UL) : 0;
-  solarDebounceReset(&gSolarDeb);
-  gSolarNextMs = now + 5000UL;
   gPhase = Phase::Idle;
   Serial.println("lte: check-in armed");
   Serial.println("lte: TLS cert check OFF (bench)");
@@ -3393,7 +3281,6 @@ bool lteCheckinActive() {
 }
 
 void lteCheckinLoop(mesh::MainBoard& board) {
-  solarTick(millis());
 #if defined(LTE_OTA) && LTE_OTA
   lteOtaNoteBoard(&board);
   if (lteOtaBusy()) {
@@ -3432,13 +3319,13 @@ static bool putReply(char* reply, const char* s) {
 
 #if defined(LTE_OTA) && LTE_OTA
 static const char kHelp1[] =
-    "lte: status test[ scan] gps[ auto] at <c> at! <s> <c> off abort checkin last [n] ver help 2|3 | solar";
+    "lte: status test[ scan] gps[ auto] at <c> at! <s> <c> off abort checkin last [n] ver help 2|3";
 #else
 static const char kHelp1[] =
-    "lte: status test[ scan] gps[ auto] at <c> at! <s> <c> off abort checkin last [n] ver help 2 | solar";
+    "lte: status test[ scan] gps[ auto] at <c> at! <s> <c> off abort checkin last [n] ver help 2";
 #endif
 static const char kHelp2[] =
-    "set/get lte.url id token apn interval minv mode sms.allow sms.pass gps[.int .move .mesh .grid .last] solar | timeout <s> | idle <s>";
+    "set/get lte.url id token apn interval minv mode sms.allow sms.pass gps[.int .move .mesh .grid .last] | timeout <s> | idle <s>";
 static_assert(sizeof(kHelp1) <= 160, "kHelp1 must be <=159 chars");
 static_assert(sizeof(kHelp2) <= 160, "kHelp2 must be <=159 chars");
 
@@ -3487,8 +3374,6 @@ static void printLteHelp() {
   Serial.println("  get/set lte.gps on|off (default on); .interval 0..168 h (12); .move 10..20000 m (200)");
   Serial.println("  get/set lte.gps.mesh off|coarse (default coarse); .grid 100..50000 m (1000)");
   Serial.println("  get lte.gps.last  auto summary (exact on serial/LTE; coarse on the mesh)");
-  Serial.println("  solar | get solar  MPPT LEDs: solar: charging|full|idle|both (red=on green=off)");
-  Serial.println("  get/set lte.solar on|off (default on); off leaves the sense pins alone");
   Serial.println("  get lte.token     (none), set, or set ...last4 - never the token");
   Serial.println("  get lte.sms.pass  set or (none)");
 }
@@ -3502,12 +3387,11 @@ static bool replyStatus(char* reply) {
   char batt[16];
   if (gLastMv) snprintf(batt, sizeof(batt), "%umV", (unsigned)gLastMv);
   else copyClip(batt, sizeof(batt), "none");
-  const char* sol = gSolarOn ? solarStateWord(solarSample()) : "off";
   char line[256];
   snprintf(line, sizeof(line),
-           "mode=%.16s int=%lu cfg=%.3s modem=%.16s run=%.16s last=%.40s fails=%u csq=%d batt=%.12s sol=%s",
+           "mode=%.16s int=%lu cfg=%.3s modem=%.16s run=%.16s last=%.40s fails=%u csq=%d batt=%.12s",
            modeName(), (unsigned long)gInterval, configured() ? "yes" : "no", modemName(), runName(),
-           gLastResult[0] ? gLastResult : "none", (unsigned)gFailCount, gCsq, batt, sol);
+           gLastResult[0] ? gLastResult : "none", (unsigned)gFailCount, gCsq, batt);
   return putReply(reply, line);
 }
 
@@ -3712,21 +3596,6 @@ static void printLteStatus() {
     Serial.print((long)gn);
     Serial.println(" s");
   }
-  {
-    char sl[80];
-    solarLine(sl, sizeof(sl));
-    Serial.print("  ");
-    Serial.print(sl);
-    if (gSolarOn && gSolarDeb.haveStable) {
-      Serial.print("  stable ");
-      Serial.print(solarStateWord(gSolarDeb.stable));
-    }
-    Serial.println();
-    Serial.print("  solar pins: red ");
-    Serial.print((int)LTE_SOLAR_RED_PIN);
-    Serial.print("  green ");
-    Serial.println((int)LTE_SOLAR_GREEN_PIN);
-  }
 }
 
 static bool queueAtCmd(const char* cmd, uint32_t timeoutMs, char* reply) {
@@ -3753,11 +3622,6 @@ static bool queueAtCmd(const char* cmd, uint32_t timeoutMs, char* reply) {
 
 bool lteCheckinHandleCli(char* command, char* reply, bool remote) {
   if (!command || !reply) return false;
-  if (strcmp(command, "solar") == 0 || strcmp(command, "get solar") == 0) {
-    char sl[80];
-    solarLine(sl, sizeof(sl));
-    return putReply(reply, sl);
-  }
 #if defined(LTE_OTA) && LTE_OTA
   if (lteOtaHandleCli(command, reply, remote)) return true;
 #endif
@@ -3930,7 +3794,6 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote) {
     if (strcmp(k, "sms.allow") == 0) return putReply(reply, gAllow[0] ? gAllow : "(empty)");
     if (strcmp(k, "sms.pass") == 0) return putReply(reply, secretLabel(gPass));
     if (strcmp(k, "gps") == 0) return putReply(reply, gGpsOn ? "on" : "off");
-    if (strcmp(k, "solar") == 0) return putReply(reply, gSolarOn ? "on" : "off");
     if (strcmp(k, "gps.interval") == 0) {
       char b[16];
       snprintf(b, sizeof(b), "%lu", (unsigned long)gGpsIntHours);
@@ -4073,21 +3936,6 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote) {
       return putReply(reply, "Err - 100..50000");
     gGpsGridM = (uint32_t)m;
     ok = true;
-  } else if (strncmp(rest, "solar ", 6) == 0) {
-    char tmp[8];
-    trimCopy(tmp, sizeof(tmp), rest + 6);
-    if (strcmp(tmp, "on") == 0) {
-      if (!gSolarOn) {
-        solarDebounceReset(&gSolarDeb);
-        gSolarNextMs = millis();
-      }
-      gSolarOn = true;
-    } else if (strcmp(tmp, "off") == 0) {
-      gSolarOn = false;
-      gSolarHave = false;
-      solarDebounceReset(&gSolarDeb);
-    } else return putReply(reply, "Err - on|off");
-    ok = true;
   } else if (strncmp(rest, "gps ", 4) == 0) {
     char tmp[8];
     trimCopy(tmp, sizeof(tmp), rest + 4);
@@ -4118,16 +3966,6 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote) {
   }
   if (ok && !saveCfg()) return putReply(reply, "Err - prefs");
   return putReply(reply, "OK");
-}
-
-bool lteSolarRead(uint8_t* state, bool* charging, bool* full, bool* greenWired) {
-  if (!gSolarOn) return false;
-  SolarState s = solarSample();
-  if (state) *state = (uint8_t)s;
-  if (charging) *charging = gSolarRed;
-  if (full) *full = gSolarGreen;
-  if (greenWired) *greenWired = LTE_SOLAR_GREEN_PIN >= 0;
-  return true;
 }
 
 #if defined(LTE_OTA) && LTE_OTA
