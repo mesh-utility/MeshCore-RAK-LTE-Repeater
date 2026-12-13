@@ -34,5 +34,18 @@ if ! "$TD/test_gpsloc"; then
   echo "FAIL test-gpsloc"
   exit 1
 fi
+
+g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+  -I"$ROOT/examples/simple_repeater/lte" \
+  -o "$TD/test_ltetelem" \
+  "$HERE/test_ltetelem.cpp" || {
+  echo "FAIL compile ltetelem"
+  exit 1
+}
+
+if ! "$TD/test_ltetelem"; then
+  echo "FAIL test-ltetelem"
+  exit 1
+fi
 echo "PASS test-gpsloc.sh"
 exit 0

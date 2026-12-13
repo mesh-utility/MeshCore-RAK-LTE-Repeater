@@ -292,6 +292,30 @@ bool MyMesh::telemHasChanged(ClientInfo* c) {
   return changed;
 }
 
+#ifdef LTE_CHECKIN
+// Admin GET_TELEMETRY only. isAdmin() is the ACL role, not perm_mask.
+// The block is omitted entirely when it would push the reply past the
+// direct-datagram cap or the zero-hop path-return cap, or past the LPP
+// buffer. Existing voltage/sensor bytes are not rewritten.
+static void appendAdminLteTelemetry(RepeaterTelemetry& telemetry, bool isAdmin) {
+  if (!lteTelemAllowed(isAdmin)) return;
+  LteTelemSnapshot snap;
+  if (!lteCheckinTelemSnapshot(&snap)) return;
+  // createDatagram: data_len + MAC + (block-1) <= MAX_PACKET_PAYLOAD => 167.
+  // createPathReturn, empty path: extra_len + 5 <= MAX_PACKET_PAYLOAD - 2 - block => 161.
+  // Both limits are on the full reply (4-byte tag + LPP). The LPP object itself
+  // is MAX_PACKET_PAYLOAD-4 (180), which is larger than either packet cap.
+  const size_t plainMax =
+      (size_t)MAX_PACKET_PAYLOAD - CIPHER_MAC_SIZE - (CIPHER_BLOCK_SIZE - 1);
+  const size_t pathReturnMax =
+      (size_t)MAX_PACKET_PAYLOAD - 2 - CIPHER_BLOCK_SIZE - 5;
+  size_t room = lteTelemRoom(plainMax, pathReturnMax, telemetry.capacity(), telemetry.getSize());
+  uint8_t block[kLteTelemMaxBytes];
+  size_t n = lteTelemEncode(isAdmin, &snap, block, room);
+  if (n > 0) telemetry.appendRaw(block, n);
+}
+#endif
+
 int MyMesh::handleRequest(ClientInfo *sender, uint32_t sender_timestamp, uint8_t *payload, size_t payload_len) {
   // uint32_t now = getRTCClock()->getCurrentTimeUnique();
   // memcpy(reply_data, &now, 4);   // response packets always prefixed with timestamp
@@ -338,6 +362,12 @@ int MyMesh::handleRequest(ClientInfo *sender, uint32_t sender_timestamp, uint8_t
     if(!isnan(temperature)) { // Supported boards with built-in temperature sensor. ESP32-C3 may return NAN
       telemetry.addTemperature(TELEM_CHANNEL_SELF, temperature); // Built-in MCU Temperature
     }
+
+#ifdef LTE_CHECKIN
+    // After the stock sensors, so a guest or read-only reply is the same bytes
+    // as before. perm_mask is not consulted: the requester chooses it.
+    appendAdminLteTelemetry(telemetry, sender->isAdmin());
+#endif
 
     uint8_t tlen = telemetry.getSize();
     memcpy(&reply_data[4], telemetry.getBuffer(), tlen);
@@ -1497,6 +1527,7 @@ void MyMesh::loop() {
 
   uint32_t curr = getRTCClock()->getCurrentTime();
   if (curr >= last_read_time + SENSOR_READ_INTERVAL_SECS) {
+    // Subscription push stays the stock sensor set. LTE channels are not added here.
     telemetry.reset();
     telemetry.addVoltage(TELEM_CHANNEL_SELF, (float)board.getBattMilliVolts() / 1000.0f);
     // query other sensors -- target specific

@@ -37,6 +37,7 @@
 #include <helpers/RegionMap.h>
 #include <helpers/RoutingPolicy.h>
 #include "RateLimiter.h"
+#include <string.h>
 
 #ifdef WITH_BRIDGE
 extern AbstractBridge* bridge;
@@ -77,6 +78,23 @@ struct NeighbourInfo {
 
 #define PACKET_LOG_FILE  "/packet_log"
 
+// Same object the repeater already uses for sensor telemetry. appendRaw
+// copies a pre-encoded LPP block (the LTE admin channels) without a second
+// copy of the field layout. A short block is refused and the buffer is
+// left unchanged.
+class RepeaterTelemetry : public CayenneLPP {
+public:
+  using CayenneLPP::CayenneLPP;
+  uint8_t capacity() const { return _maxsize; }
+  bool appendRaw(const uint8_t* bytes, size_t n) {
+    if (bytes == nullptr || n == 0) return false;
+    if ((size_t)_cursor + n > (size_t)_maxsize) return false;
+    memcpy(_buffer + _cursor, bytes, n);
+    _cursor = (uint8_t)(_cursor + n);
+    return true;
+  }
+};
+
 class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   FILESYSTEM* _fs;
   uint32_t last_millis;
@@ -104,7 +122,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
 #if MAX_NEIGHBOURS
   NeighbourInfo neighbours[MAX_NEIGHBOURS];
 #endif
-  CayenneLPP telemetry;
+  RepeaterTelemetry telemetry;
   unsigned long set_radio_at, revert_radio_at;
   float pending_freq;
   float pending_bw;

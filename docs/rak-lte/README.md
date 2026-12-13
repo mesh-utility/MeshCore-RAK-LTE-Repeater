@@ -277,7 +277,7 @@ Long AT replies are stored compactly: the echoed command line and a bare `OK` ar
 
 BG77 GNSS (`AT+QGPS`) shares the modem with LTE. GPS and HTTPS never overlap: one phase machine, `AT+QGPSEND` then the same `QPOWD` / PWRKEY shutdown as check-in. `lte status` `run=` is `gps` during an auto run. A check-in that becomes due while GPS is running waits until Idle.
 
-The exact fix never goes out in mesh adverts. It lives in an LTE-only store (`fix_lat` / `fix_lon` in `/lte.cfg`, six decimal places, written when a new exact fix is accepted). Check-in JSON, USB serial, a dashboard `cli` job, and an authenticated mesh admin login may show it. Mesh adverts, `get lat` / `get lon`, and guest or read-only replies only ever see a coarse cell or a location the owner typed with `set lat` / `set lon`.
+The exact fix never goes out in mesh adverts. It lives in an LTE-only store (`fix_lat` / `fix_lon` in `/lte.cfg`, six decimal places, written when a new exact fix is accepted). Check-in JSON, USB serial, a dashboard `cli` job, and an authenticated mesh admin login may show it. Mesh adverts and `get lat` / `get lon` only ever see a coarse cell or a location the owner typed with `set lat` / `set lon`. Guest, read-only, and read-write telemetry stay on that coarse node location. An admin `GET_TELEMETRY` reply can add the cached exact fix on channel 115 (below). The subscription push does not.
 
 ### Coarse grid
 
@@ -297,10 +297,34 @@ A published cell still tells the mesh which area the node is in. With the defaul
 | USB serial, including `lte last` and `get lte.gps.last` | yes |
 | Dashboard `cli` job (`lteCheckinWorkerCli`) | yes |
 | Authenticated mesh admin (`lte last`, `get lte.gps.last`, `lte at`) | yes |
-| Mesh advert, `get lat` / `get lon`, telemetry | no (coarse cell or a typed location) |
-| Guest / read-only / unauthenticated mesh | no |
+| `GET_TELEMETRY` from an ACL admin (`ClientInfo::isAdmin`) | yes, channel 115, when the cached exact fix is valid |
+| Mesh advert, `get lat` / `get lon` | no (coarse cell or a typed location) |
+| Telemetry subscription push | no |
+| `GET_TELEMETRY` guest, read-only, read-write | no LTE channels (same bytes as before this block) |
+| Guest / read-only / unauthenticated mesh CLI | no |
 
-Exact for USB serial, LTE check-in/dashboard jobs, and authenticated mesh admin logins. Adverts always use the coarse grid or stay off. Guests and read-only never get the exact fix. A non-admin mesh sender is refused with `Err - admin only`. `lte at` / `lte at!` that mention `QGPS`, `CGNSS`, or `GNSS` are allowed for serial, dashboard `cli`, and authenticated mesh admin, and rejected with `Err - position is serial/LTE only` on any other path. A last page without the exact overlay still masks `+QGPSLOC:` to `+QGPSLOC: (exact position is serial/LTE only)` and drops `lat=` / `lon=` numbers. `lte status`, `lte ver`, and help replies do not contain coordinates.
+Exact for USB serial, LTE check-in/dashboard jobs, and authenticated mesh admin logins. Adverts always use the coarse grid or stay off. Guests and read-only never get the exact fix on the CLI. A non-admin mesh sender is refused with `Err - admin only`. `lte at` / `lte at!` that mention `QGPS`, `CGNSS`, or `GNSS` are allowed for serial, dashboard `cli`, and authenticated mesh admin, and rejected with `Err - position is serial/LTE only` on any other path. A last page without the exact overlay still masks `+QGPSLOC:` to `+QGPSLOC: (exact position is serial/LTE only)` and drops `lat=` / `lon=` numbers. `lte status`, `lte ver`, and help replies do not contain coordinates.
+
+### Admin LTE telemetry
+
+`REQ_TYPE_GET_TELEMETRY_DATA` appends the block below only when `sender->isAdmin()` is true. That is the ACL admin role. The requester's permission mask (`~payload[1]`) is not used: a guest or read-only client can set that byte to anything and still receives the stock voltage, sensor, and MCU-temperature bytes with nothing after them. Read-write is not admin. The periodic subscription push (`sensors.querySensors` in `MyMesh::loop`) does not append this block.
+
+The values are the last cached session. A telemetry request does not power the modem, send AT, sample the battery ADC, or block. CSQ, failures, and the check-in age are RAM from this boot. Latitude and longitude are the exact store (`fix_lat` / `fix_lon`, including a fix reloaded from `/lte.cfg`). Altitude is RAM from the fix that wrote those coordinates this boot, and is 0 after reboot.
+
+Dynamic sensor channels start at 2 and this tree's environment manager stops at 16 sensors, so they stay at or below 17. Channel 1 is the node. These channels are fixed:
+
+| Channel | LPP type | Meaning | Units / codes |
+| --- | --- | --- | --- |
+| 110 | Analog Input (2) | RSSI from the last modem session | dBm, `-113 + 2×CSQ`, 0.01 resolution (integer dBm is exact). Omitted when CSQ is 99 or outside 0..31 |
+| 111 | Digital Input (0) | Modem state | `0` off (driver Off, no session). `1` on (powered, no session, including OTA hold). `2` running (check-in, GNSS, test, AT, OTA, SMS listen, power-on, or shutdown, including the PWRKEY pulse while the driver still says Off) |
+| 112 | Generic Sensor (100) | Seconds since the last successful check-in | unsigned seconds. Omitted until the first success this boot. Float32 encoding, exact through 2^24 s. Lost on reboot |
+| 113 | Digital Input (0) | Consecutive check-in failures | count 0..250, cleared on success. RAM, this boot |
+| 114 | Digital Input (0) | LTE battery-low flag | `1` when the cached millivolt sample is non-zero and below `lte.minv`, else `0`. No new ADC sample |
+| 115 | GPS (136) | Exact cached GNSS fix | lat/lon in degrees at 0.0001°, altitude in metres at 0.01 m. Altitude 0 when this boot has not stored one. Omitted when the exact fix is missing or invalid. Mesh adverts stay coarse |
+
+The whole block is one unit. Unknown CSQ, a missing check-in, and an invalid fix are left out first; if what remains does not fit, none of the LTE channels are added.
+
+The CayenneLPP object is `MAX_PACKET_PAYLOAD - 4` bytes (180). The reply is a 4-byte tag plus that buffer. A direct `createDatagram` accepts at most 167 bytes of plaintext (2-byte MAC plus up to 15 bytes of block padding). A zero-hop `createPathReturn` accepts at most 161 bytes (`path + extra + 5` against `MAX_PACKET_PAYLOAD - 2 - 16`). The LTE block is appended only when it fits in the tighter of those caps and in the free LPP bytes: 157 LPP bytes when the buffer is empty, less whatever voltage and sensors already used. A full block is 30 bytes (RSSI 4, modem 3, age 6, failures 3, battery 3, GPS 11). A longer flood path can still make `createPathReturn` drop the whole reply; that limit already applied to sensor telemetry.
 
 ### Auto-location
 

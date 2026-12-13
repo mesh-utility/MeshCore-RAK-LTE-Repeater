@@ -42,6 +42,11 @@
 // Guests and read-only never get the exact fix. The cell is deterministic
 // (no noise). The advert is sent only when the cell changes. A cell still
 // reveals the area to about lte.gps.grid metres.
+//
+// Admin GET_TELEMETRY (lteCheckinTelemSnapshot) may add the same cached exact
+// fix on a fixed LPP channel. That call only reads RAM. It does not power the
+// modem, send AT, or sample the ADC. Guest, read-only, read-write, and the
+// subscription push path do not get those channels.
 
 using Adafruit_LittleFS_Namespace::FILE_O_READ;
 using Adafruit_LittleFS_Namespace::FILE_O_WRITE;
@@ -205,6 +210,8 @@ static char gModemFw[40];
 static char gImei[20];
 static char gLastResult[48];
 static uint32_t gLastDoneMs = 0;
+static bool gHaveCheckin = false;
+static uint32_t gLastOkMs = 0;
 static uint8_t gFailCount = 0;
 static uint32_t gBackoffMs = 0;
 static bool gLoggedCfg = false;
@@ -256,6 +263,7 @@ static GpsFix gGpsCurFix;
 // fix_lat/fix_lon persist; hdop, sats and gExactMs are RAM (this boot only).
 static double gExactLat = 0;
 static double gExactLon = 0;
+static float gExactAlt = 0;  // RAM only; 0 after reboot (not stored in /lte.cfg)
 static bool gExactValid = false;
 static bool gExactFresh = false;
 static float gExactHdop = 0;
@@ -431,6 +439,8 @@ static void noteAttemptDone(bool ok) {
   if (ok) {
     gFailCount = 0;
     gBackoffMs = 0;
+    gHaveCheckin = true;
+    gLastOkMs = now;
     gNextDue = now + gInterval * 1000UL;
   } else {
     gBackoffMs = nextBackoffMs();
@@ -561,6 +571,7 @@ static void storeExactFix(const GpsFix& f, bool persist) {
   if (!gpsCoordValid(f.lat, f.lon)) return;
   gExactLat = f.lat;
   gExactLon = f.lon;
+  gExactAlt = f.alt;
   gExactHdop = f.hdop;
   gExactSats = f.sats;
   gExactMs = millis();
@@ -1003,6 +1014,7 @@ static void applyDefaults() {
   gExactFresh = false;
   gExactLat = 0;
   gExactLon = 0;
+  gExactAlt = 0;
   gExactHdop = 0;
   gExactSats = 0;
   gExactMs = 0;
@@ -3204,6 +3216,24 @@ static void pump(mesh::MainBoard& board) {
   if (gPhase == Phase::Bench) {
     benchPump(have, st);
   }
+}
+
+bool lteCheckinTelemSnapshot(LteTelemSnapshot* out) {
+  // RAM reads only. isOff() is a driver-state flag. busyWord() is a phase name.
+  // Neither powers the modem or sends AT.
+  if (!out) return false;
+  memset(out, 0, sizeof(*out));
+  out->csq = gCsq;
+  out->modem = lteTelemModemCode(gModem.isOff(), lteTelemSessionActive(busyWord()));
+  out->have_checkin = gHaveCheckin;
+  if (gHaveCheckin) out->checkin_age_s = (uint32_t)((millis() - gLastOkMs) / 1000UL);
+  out->fails = gFailCount;
+  out->batt_low = (gLastMv > 0 && gLastMv < gMinV);
+  out->gps_valid = gExactValid && gpsCoordValid(gExactLat, gExactLon);
+  out->gps_lat = gExactLat;
+  out->gps_lon = gExactLon;
+  out->gps_alt = gExactAlt;
+  return true;
 }
 
 void lteCheckinShutdownModem() {

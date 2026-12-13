@@ -3,6 +3,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "LteTelem.h"
+
 #if defined(LTE_CHECKIN) && LTE_CHECKIN
 
 class Adafruit_LittleFS;
@@ -30,5 +32,8 @@ void lteCheckinSetLocationHooks(bool (*getStored)(double* lat, double* lon),
                                bool (*apply)(double lat, double lon));
 // Blocking modem power-off for SYSTEMOFF. Bounded. Already-off is a no-pulse.
 void lteCheckinShutdownModem();
+// Cached LTE/GNSS readings for the admin telemetry block. RAM only.
+// Does not power the modem, send AT, sample the battery ADC, or block.
+bool lteCheckinTelemSnapshot(LteTelemSnapshot* out);
 
 #endif
