@@ -323,6 +323,7 @@ Auto-location accepts a fix only with HDOP ≤ 5.0 and sats ≥ 4 (and all 11 `+
 | `loc_mesh` | string | always: `coarse` or `off` |
 | `loc_res` | string | last auto-location: `ok` `moved` `unchanged` `nofix` `poor` `lowbatt` `modem` `off` `aborted` (omit if no run yet) |
 | `loc_req` | string | `server` or `sms` on the follow-up check-in that answers a locate request |
+| `chg` | string | solar LEDs: `charging` `full` `idle` `both` (see Solar charge status). Omitted when `lte.solar` is off |
 
 `loc_res` `ok` / `moved` means the exact fix was accepted (boot, or it moved by more than `lte.gps.move`). When `lte.gps.mesh` is `coarse`, that is also when the cell was published. When mesh is `off`, `ok` / `moved` means only the exact store was updated. `unchanged` means the fix was not accepted, or the coarse cell did not change. `off` means `lte.gps` is off: a locate can still refresh the exact store and does not write node lat/lon. After a reboot the persisted exact fix is `loc_src` `gps` without `loc_hdop`, `loc_sats`, or `loc_age_s` until the next fix.
 
@@ -338,6 +339,43 @@ Command body: `<lte.sms.pass> loc` (aliases `gps`, `locate`; verb case-insensiti
 
 Release image (`LTE_SMS_ENABLE` off): after a successful check-in, if `lte.sms.pass` is set, the firmware polls `AT+CMGL="REC UNREAD"`, matches `loc`, deletes inspected messages, then shuts the modem down. A poll failure does not fail the check-in. An SMS sent while the modem is off waits at the carrier until the next check-in attach, so latency is up to `lte.interval`. Real-time SMS needs the `LTE_SMS_ENABLE` listen build, which also handles `<pass> loc` in `prepareSms` before the allowlist (no reply).
 
+### Solar charge status
+
+An external MPPT solar charge controller has two status LEDs that the controller chip sinks (open drain): **red = charging**, **green = full**. Lit means the LED's cathode is pulled LOW.
+
+**Wiring (this build).** The RAK19007 header J11 is `AIN1 / IO1 / IO2 / VBAT`. IO1 (P0.17) is the RAK5860 `WIS_PWRKEY` output and IO2 (P1.02) is the 3V3_S switch, so **neither may be wired to an LED**. TX1/RX1 are the BG77 UART and SDA/SCL are the sensor I2C bus. That leaves **AIN1** as the only free header pin.
+
+| LED | RAK19007 pin | Arduino / nRF | Notes |
+| --- | --- | --- | --- |
+| red (charging) cathode | J11 `AIN1` | `WB_A1` = 31 / P0.31 | default `LTE_SOLAR_RED_PIN` |
+| green (full) cathode | not wired | `LTE_SOLAR_GREEN_PIN` = -1 | no second free header pin |
+| controller GND | J12 or J10 `GND` | | shared ground is required |
+
+Measure first: with the LED off the cathode must sit at 3.3 V or less against controller GND (measured under 3 V on the bench). No resistor is needed in that case.
+
+With only red wired, `idle` means "not charging" (no sun, **or** full). A green pin can be added at build time with `-D LTE_SOLAR_GREEN_PIN=<arduino pin>` if a free GPIO is reachable (for example a WisBlock slot breakout); `-D LTE_SOLAR_RED_PIN=` moves red. A `static_assert` rejects IO1, IO2, UART1, VBAT ADC (P0.05), I2C1, RI (P0.24), the SX1262 pins and the LEDs.
+
+**Sampling.** No constant drain: each sample enables `INPUT_PULLUP` on the pin(s), waits 1 ms, reads, then disconnects the pin (`nrf_gpio_cfg_default`: no pull, input buffer off), so a lit LED never sinks pull-up current between samples. A sample is taken every 60 s in the loop (two matching samples change the debounced state, which is logged on serial as `solar: idle -> charging`), and on demand for telemetry, the check-in JSON, `solar`, and `lte status`. On-demand replies show that fresh sample.
+
+States: `charging` (red on), `full` (green on), `idle` (none on), `both` (both on at once, unusual, maybe blinking).
+
+| Setting / command | Where | Reply |
+| --- | --- | --- |
+| `set lte.solar on\|off` / `get lte.solar` | serial, mesh admin, dashboard cli | default **on**; saved as `solar=` in `/lte.cfg` (older files without the key load as on). Off leaves the pins untouched |
+| `solar` or `get solar` | serial, mesh admin (read-only) | `solar: charging (red=on green=n/c)` (green shows `on`/`off` when wired); `solar: off (set lte.solar on)` when off |
+| `lte status` | serial long dump | `solar: ...` line, `stable <state>`, and the pin numbers; the one-line reply ends in `sol=<state>` |
+
+**Telemetry (CayenneLPP).** Battery voltage stays on channel 1 (`TELEM_CHANNEL_SELF`); environment sensors use channel 2 upward (the BME280 is channel 2). Solar uses fixed channels above the 16-sensor range, with the same permission as environment sensors (not sent to guests):
+
+| Channel | LPP type | Value |
+| --- | --- | --- |
+| 18 | Digital Input | 1 = red lit (charging), 0 = not |
+| 19 | Digital Input | 1 = green lit (full). Only when a green pin is wired |
+
+Both 1 means `both`. Nothing is added when `lte.solar` is off.
+
+**Check-in JSON.** `chg` (string): `charging` \| `full` \| `idle` \| `both`, sampled when the JSON is built. Omitted when `lte.solar` is off.
+
 ---
 
 ## Pin map
@@ -352,6 +390,7 @@ Arduino pin = nRF port via `mc/variants/rak4631/variant.cpp` `g_ADigitalPinMap` 
 | 3V3_S / GNSS bias | P1.02 / `WB_IO2` (34) | RAK5860 DS: “3V3_S is controlled by IO2 of WisBlock (P1.02 of NRF52840)” and must be HIGH for the active GNSS antenna. [RAK19007 DS](https://docs.rakwireless.com/product-categories/wisblock/rak19007/datasheet/): IO2=1 turns 3V3_S on. `variant.h:45`. Held LOW except during `lte gps`. | **VERIFIED** (doc + code) |
 | WIS_DISABLE | P0.21 / `WB_IO3` (21) | RAK5860 pin 31 WIS_DISABLE. Zephyr IO pin 31 = IO3 = P0.21. `variant.h:46`. Not driven (Hi-Z). Function (RF mute vs something else) is not described in the DS comment table. | Pin **VERIFIED**. Function **UNVERIFIED** |
 | WIS_RI | P0.24 / `WB_I2C2_SDA` (24) | RAK5860 pin 35 WIS_RI. Zephyr IO pin 35 = I2C2_SDA = P0.24. `variant.h:55`. Used only if SMS is compiled in. Polarity (active-low) is a guess. | Pin **VERIFIED** (connector numbers). Polarity **UNVERIFIED** |
+| Solar red LED (charging) | P0.31 / `WB_A1` (31), header J11 AIN1 | Input, pulled up 1 ms per sample, then disconnected. `LTE_SOLAR_RED_PIN`. IO1 is PWRKEY, so it cannot be used. | code |
 | Battery ADC | P0.05 / `PIN_VBAT_READ` | `variant.h` PIN_A0=5, `RAK4631Board::getBattMilliVolts()`. | **VERIFIED** (code) |
 
 SX1262 uses Arduino 37–47 (`SX126X_POWER_EN`, NSS, DIO1, BUSY, SPI). No overlap with IO1/IO2/UART1. LEDs are P1.03/P1.04. `initVariant()` only touches LEDs. `RAK4631Board::begin()` does not drive IO1/IO2 (the IO2-high constructor is `#ifdef ETHERNET_ENABLED` only). `PIN_GPS_1PPS` is 17 (same as IO1); GPS is compiled out (`-UENV_INCLUDE_GPS`).
