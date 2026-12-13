@@ -1,0 +1,1324 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Documentation for the open source MeshCore firmware">
+      
+      
+      
+        <link rel="canonical" href="https://meshcore-dev.github.io/meshcore/rak-lte/OTA-OPTIONS/">
+      
+      
+        <link rel="prev" href="../">
+      
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>OTA paths - MeshCore Docs</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+      <link rel="stylesheet" href="../../_stylesheets/extra.css">
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    <body dir="ltr">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#ota-paths" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="MeshCore Docs" class="md-header__button md-logo" aria-label="MeshCore Docs" data-md-component="logo">
+      
+  <img src="../../_assets/meshcore.svg" alt="logo">
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            MeshCore Docs
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              OTA paths
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/meshcore-dev/meshcore/" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    meshcore-dev/meshcore
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="MeshCore Docs" class="md-nav__button md-logo" aria-label="MeshCore Docs" data-md-component="logo">
+      
+  <img src="../../_assets/meshcore.svg" alt="logo">
+
+    </a>
+    MeshCore Docs
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/meshcore-dev/meshcore/" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    meshcore-dev/meshcore
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Introduction
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../cli_commands/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    CLI Commands
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../companion_cli/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Companion CLI
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../companion_protocol/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Companion Protocol
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../docs/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Local Documentation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../faq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Frequently Asked Questions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../kiss_modem_protocol/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    MeshCore KISS Modem Protocol
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../nrf52_power_management/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    nRF52 Power Management
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../number_allocations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Number Allocations
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../packet_format/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Packet Format
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../payloads/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Payload Format
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../qr_codes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    QR Codes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../radio_presets/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Radio Presets
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../stats_binary_frames/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Stats Binary Frame Structures
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../terminal_chat_cli/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Terminal Chat CLI
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_16" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_16" id="__nav_16_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Rak lte
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_16_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_16">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Rak lte
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    RAK4631 + RAK5860 LTE repeater (bench UF2)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OTA paths
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OTA paths
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#no-extra-flash-implemented" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        No extra flash (implemented)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#rak15001-staging-forked-bootloader-proposal-not-implemented" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        RAK15001 staging + forked bootloader (proposal, not implemented)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#flash-layout-in-the-rak15001-proposal-not-flashed" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Flash layout in the RAK15001 (proposal, not flashed)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-the-bootloader-does" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What the bootloader does
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#installing-the-bootloader-once" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Installing the bootloader once
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#start-update-flow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        start update flow
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#effort" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Effort
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#bricking-risks-and-mitigations" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Bricking risks and mitigations
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-this-document-does-not-recommend" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What this document does not recommend
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#no-extra-flash-implemented" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        No extra flash (implemented)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#rak15001-staging-forked-bootloader-proposal-not-implemented" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        RAK15001 staging + forked bootloader (proposal, not implemented)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#flash-layout-in-the-rak15001-proposal-not-flashed" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Flash layout in the RAK15001 (proposal, not flashed)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-the-bootloader-does" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What the bootloader does
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#installing-the-bootloader-once" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Installing the bootloader once
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#start-update-flow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        start update flow
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#effort" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Effort
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#bricking-risks-and-mitigations" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Bricking risks and mitigations
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-this-document-does-not-recommend" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What this document does not recommend
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+    <a href="https://github.com/meshcore-dev/meshcore/edit/main/docs/rak-lte/OTA-OPTIONS.md" title="Edit this page" class="md-content__button md-icon" rel="edit">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M10 20H6V4h7v5h5v3.1l2-2V8l-6-6H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h4zm10.2-7c.1 0 .3.1.4.2l1.3 1.3c.2.2.2.6 0 .8l-1 1-2.1-2.1 1-1c.1-.1.2-.2.4-.2m0 3.9L14.1 23H12v-2.1l6.1-6.1z"/></svg>
+    </a>
+  
+  
+
+
+<h1 id="ota-paths">OTA paths</h1>
+<h2 id="no-extra-flash-implemented">No extra flash (implemented)</h2>
+<p>The LTE repeater image (<code>RAK_4631_repeater_lte</code>, <code>-D LTE_OTA=1</code>) updates the running app from the BG77 filesystem. There is no second flash chip and no bootloader fork. Commands, the manifest, the RAM flasher, power-loss recovery, and the bench script are in <a href="../">README.md</a> under "Firmware OTA (no extra flash)".</p>
+<p>SMS <code>start update</code> replies <code>use lte update start</code>. It does not start a download by itself. The command that does is <code>lte update start</code> (admin CLI, serial or remote).</p>
+<h2 id="rak15001-staging-forked-bootloader-proposal-not-implemented">RAK15001 staging + forked bootloader (proposal, not implemented)</h2>
+<p>The rest of this file is the earlier external-flash plan. This firmware does not download into a RAK15001, and it does not depend on a forked bootloader. There is no helper MCU and no phone BLE-DFU step in the field.</p>
+<p>The image the bootloader copies is a normal SoftDevice app: origin <code>0x26000</code>, length 815104 bytes (<code>boards/rak4631.json</code> <code>upload.maximum_size</code>, linker <code>boards/nrf52840_s140_v6.ld</code>). The stock Adafruit bootloader on this board is single-bank. It cannot keep two internal copies, so power loss during an internal erase/write is fatal unless the external flash still holds a good image and the bootloader can resume.</p>
+<h2 id="flash-layout-in-the-rak15001-proposal-not-flashed">Flash layout in the RAK15001 (proposal, not flashed)</h2>
+<p>The RAK15001 is a 2 MB SPI NOR (<code>0x200000</code>). Only VDD, GND, and the slot SPI pins are wired (datasheet). CS/SCK/MOSI/MISO are the same on every sensor slot. WP and HOLD depend on the slot. This map is a proposal for the bootloader fork:</p>
+<table>
+<thead>
+<tr>
+<th>Region</th>
+<th>Offset</th>
+<th>Size</th>
+<th>Contents</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Control</td>
+<td><code>0x000000</code></td>
+<td>4 KB (one sector)</td>
+<td>Header below. Rewritten in place, or with a second 4 KB copy at <code>0x001000</code> if the part cannot update a sector safely. If a mirror sector is used, slot A starts at <code>0x002000</code> and slot B moves down by 4 KB.</td>
+</tr>
+<tr>
+<td>Slot A</td>
+<td><code>0x001000</code></td>
+<td><code>0x0E0000</code> (896 KB)</td>
+<td>One app image, max 815104 bytes. The rest of the slot is unused.</td>
+</tr>
+<tr>
+<td>Slot B</td>
+<td><code>0x0E1000</code></td>
+<td><code>0x0E0000</code> (896 KB)</td>
+<td>The other image.</td>
+</tr>
+<tr>
+<td>Unused</td>
+<td><code>0x1C1000</code></td>
+<td>to end of 2 MB</td>
+<td>Left empty.</td>
+</tr>
+</tbody>
+</table>
+<p>Header (little-endian), one sector, magic <code>0x52414B31</code> (<code>RAK1</code>):</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Size</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>magic</td>
+<td>u32</td>
+<td><code>0x52414B31</code> or the sector is ignored.</td>
+</tr>
+<tr>
+<td>seq</td>
+<td>u32</td>
+<td>Increments on every committed header write. The higher seq wins if a mirror sector is used.</td>
+</tr>
+<tr>
+<td>active_slot</td>
+<td>u8</td>
+<td><code>0</code> = A, <code>1</code> = B. The image the bootloader last booted successfully.</td>
+</tr>
+<tr>
+<td>pending_slot</td>
+<td>u8</td>
+<td><code>0</code>, <code>1</code>, or <code>0xFF</code> if no update is waiting.</td>
+</tr>
+<tr>
+<td>state</td>
+<td>u8</td>
+<td><code>0</code> empty, <code>1</code> writing, <code>2</code> staged (CRC ok, waiting for copy), <code>3</code> copying, <code>4</code> trial boot, <code>5</code> healthy.</td>
+</tr>
+<tr>
+<td>reserved</td>
+<td>u8</td>
+<td><code>0</code>.</td>
+</tr>
+<tr>
+<td>image_size</td>
+<td>u32</td>
+<td>Bytes to copy. Must be <code>&gt; 0</code> and <code>&lt;= 815104</code>.</td>
+</tr>
+<tr>
+<td>image_crc32</td>
+<td>u32</td>
+<td>CRC-32 of those bytes (IEEE).</td>
+</tr>
+<tr>
+<td>image_sha256</td>
+<td>32</td>
+<td>SHA-256 of those bytes.</td>
+</tr>
+<tr>
+<td>version</td>
+<td>32</td>
+<td>NUL-padded version string, for example <code>rak4631-lte-0.2.0</code>.</td>
+</tr>
+<tr>
+<td>copy_offset</td>
+<td>u32</td>
+<td>Next byte offset into the app region. <code>0</code> means the copy has not started. Updated after each internal page so power loss resumes.</td>
+</tr>
+<tr>
+<td>boot_attempts</td>
+<td>u8</td>
+<td>Incremented when a trial image is booted.</td>
+</tr>
+<tr>
+<td>max_attempts</td>
+<td>u8</td>
+<td>Default <code>3</code>.</td>
+</tr>
+<tr>
+<td>healthy</td>
+<td>u8</td>
+<td><code>1</code> once the app marks itself good.</td>
+</tr>
+<tr>
+<td>reserved2</td>
+<td>u8</td>
+<td><code>0</code>.</td>
+</tr>
+</tbody>
+</table>
+<p>The modem writes the inactive slot only. It does not erase the slot that holds the last healthy image. CRC and SHA are checked before <code>state</code> becomes <code>staged</code>. A size above 815104 is rejected and the header is left unchanged.</p>
+<h2 id="what-the-bootloader-does">What the bootloader does</h2>
+<p>Fork of the Adafruit nRF52 bootloader (the same family as the OTAFIX bootloader, but this fork adds an external-flash copy; it is not the OTAFIX BLE patch itself):</p>
+<ol>
+<li>Read the control sector. If <code>state</code> is <code>staged</code> or <code>copying</code>, copy from <code>pending_slot</code> at <code>copy_offset</code> into internal flash at <code>0x26000 + copy_offset</code>. Program one page, store the new <code>copy_offset</code>, then the next page. A power cut resumes from <code>copy_offset</code>. The bootloader does not erase the whole app region before it has started reading the external slot.</li>
+<li>When <code>copy_offset == image_size</code>, set <code>state = trial boot</code>, <code>boot_attempts = 1</code>, <code>healthy = 0</code>, <code>active_slot</code> still pointing at the previous image, and reset into the app.</li>
+<li>On later resets, if <code>state</code> is trial and <code>healthy</code> is still 0, increment <code>boot_attempts</code>. If <code>boot_attempts &gt; max_attempts</code>, copy the previous slot back the same way (<code>copy_offset</code> restarted at 0, <code>pending_slot</code> swapped to the old active slot) and clear the failed pending bit.</li>
+<li>The app, after the radio and prefs come up and a short self-check passes, sets <code>healthy = 1</code> and <code>active_slot = pending_slot</code>, then clears <code>pending_slot</code>. That write is the only "this image is good" signal. Until then the previous image remains in the other RAK15001 slot.</li>
+</ol>
+<p>The bootloader must not be updated over LTE. A bad bootloader does not have a second stage to restore it.</p>
+<h2 id="installing-the-bootloader-once">Installing the bootloader once</h2>
+<p>The fork is programmed on the bench over USB or SWD, the same class of operation as OTAFIX:</p>
+<ul>
+<li>OTAFIX sources: <a href="https://github.com/oltaco/Adafruit_nRF52_Bootloader_OTAFIX">https://github.com/oltaco/Adafruit_nRF52_Bootloader_OTAFIX</a></li>
+<li>Why that class of update matters: <a href="https://blog.meshcore.io/2026/04/06/otafix-bootloader">https://blog.meshcore.io/2026/04/06/otafix-bootloader</a></li>
+<li>MeshCore FAQ notes the same recovery model: <code>mc/docs/faq.md</code> sections 7 and 7.3</li>
+</ul>
+<p>Practical sequence: SWD (or the current UF2/serial bootloader) writes the forked bootloader, then the existing app is left in place or re-flashed once over USB. Confirm the board still boots the current app with an empty RAK15001 header before any field unit leaves the bench. Field units never receive a bootloader image over the modem.</p>
+<h2 id="start-update-flow"><code>start update</code> flow</h2>
+<ol>
+<li>The worker command, or an allowlisted SMS <code>start update</code>, would ask the firmware to stage an image on the external flash. This firmware does not do that. SMS <code>start update</code> only replies <code>use lte update start</code>, which is the internal-flash path in the README. Nothing here touches SPI.</li>
+<li>The future firmware checks the battery (same <code>lte.minv</code> gate), raises 3V3_S only while the SPI flash is in use, and downloads the image with the BG77 HTTPS stack into the inactive slot. The nRF52 still does not terminate TLS.</li>
+<li>The firmware checks CRC-32 and SHA-256, writes size, version, and <code>state = staged</code>, <code>copy_offset = 0</code>, posts a command ack, then reboots. In SMS mode it does not need to be registered during the copy; the bootloader does not use the modem.</li>
+<li>The forked bootloader copies into <code>0x26000</code> with the resume offset above. The app marks itself healthy within N boots or the previous slot is restored.</li>
+</ol>
+<p>3V3_S is <code>WB_IO2</code>. Raising it also biases the RAK5860 GNSS active antenna. The copy should be as short as possible, and the GNSS antenna current is a reason to keep the antenna disconnected or to gate it separately if the schematic allows. Confirm that the RAK15001 on the chosen sensor slot is actually behind 3V3_S before relying on that rail. Flash standby is microamps if the part is powered only during the copy. That current was not measured here.</p>
+<h2 id="effort">Effort</h2>
+<table>
+<thead>
+<tr>
+<th>Piece</th>
+<th>Days</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Bootloader fork: SPI read of this layout, page copy, <code>copy_offset</code> resume, attempt counter, rollback copy</td>
+<td>5–8</td>
+</tr>
+<tr>
+<td>Bench bring-up of that bootloader over SWD/USB, including a forced power cut mid-copy and a forced unhealthy app</td>
+<td>2–3</td>
+</tr>
+<tr>
+<td>Modem download into the inactive slot, CRC/SHA, header commit, <code>start update</code> wired to the worker command</td>
+<td>3–5</td>
+</tr>
+<tr>
+<td>Total before a field trial</td>
+<td>about 10–16</td>
+</tr>
+</tbody>
+</table>
+<p>The first number is the bootloader. The download reuses the BG77 HTTP path already sketched in the repeater, but the body is a binary image and the length is far above the current 1.4 KB status POST, so it is not a small add-on.</p>
+<h2 id="bricking-risks-and-mitigations">Bricking risks and mitigations</h2>
+<table>
+<thead>
+<tr>
+<th>Risk</th>
+<th>What limits the damage</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A bad bootloader image</td>
+<td>Bench-only install (USB/SWD). Do not send a bootloader over LTE. Recovery is SWD.</td>
+</tr>
+<tr>
+<td>Corrupt bytes in the RAK15001</td>
+<td>CRC and SHA must match before <code>state = staged</code>. The app region is not erased if they do not.</td>
+</tr>
+<tr>
+<td>Power loss while the control sector is half-written</td>
+<td>Mirror sector plus <code>seq</code>, or a single sector write that the NOR completes. The bootloader ignores a bad magic.</td>
+</tr>
+<tr>
+<td>Power loss during the internal copy</td>
+<td>Single-bank SoftDevice apps have no internal fallback. Resume from <code>copy_offset</code>. If the resume itself fails the CRC at the end, roll back to the previous slot. Do not boot a half-written app.</td>
+</tr>
+<tr>
+<td>New app never marks itself healthy (crash loop, bad prefs)</td>
+<td>After N boots (default 3) the bootloader copies the previous slot back.</td>
+</tr>
+<tr>
+<td><code>WB_IO2</code> high during the copy turns on the GNSS antenna</td>
+<td>Keep the copy short. Confirm the rail on the schematic. The repeater build holds <code>WB_IO2</code> low outside this future path.</td>
+</tr>
+<tr>
+<td>SPI conflict with another sensor on the same bus</td>
+<td>This env already compiles GPS out. Do not share the bus with a part that is chip-selected during the copy.</td>
+</tr>
+<tr>
+<td>Image larger than 815104 bytes</td>
+<td>Reject before commit.</td>
+</tr>
+<tr>
+<td>Updating the bootloader from the field</td>
+<td>Out of scope. Not supported.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="what-this-document-does-not-recommend">What this document does not recommend</h2>
+<p>No second radio, no ESP32, and no phone app in the field path. The stock MeshCore <code>startOTAUpdate()</code> BLE DFU peripheral is unchanged and is not the update mechanism described here.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["content.action.edit", "content.code.copy", "search.highlight", "search.suggest"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

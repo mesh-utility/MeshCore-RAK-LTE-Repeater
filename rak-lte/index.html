@@ -1,0 +1,2426 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Documentation for the open source MeshCore firmware">
+      
+      
+      
+        <link rel="canonical" href="https://meshcore-dev.github.io/meshcore/rak-lte/">
+      
+      
+        <link rel="prev" href="../terminal_chat_cli/">
+      
+      
+        <link rel="next" href="OTA-OPTIONS/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>RAK4631 + RAK5860 LTE repeater (bench UF2) - MeshCore Docs</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+      <link rel="stylesheet" href="../_stylesheets/extra.css">
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    <body dir="ltr">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#rak4631-rak5860-lte-repeater-bench-uf2" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="MeshCore Docs" class="md-header__button md-logo" aria-label="MeshCore Docs" data-md-component="logo">
+      
+  <img src="../_assets/meshcore.svg" alt="logo">
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            MeshCore Docs
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              RAK4631 + RAK5860 LTE repeater (bench UF2)
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/meshcore-dev/meshcore/" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    meshcore-dev/meshcore
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="MeshCore Docs" class="md-nav__button md-logo" aria-label="MeshCore Docs" data-md-component="logo">
+      
+  <img src="../_assets/meshcore.svg" alt="logo">
+
+    </a>
+    MeshCore Docs
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/meshcore-dev/meshcore/" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    meshcore-dev/meshcore
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Introduction
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../cli_commands/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    CLI Commands
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../companion_cli/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Companion CLI
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../companion_protocol/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Companion Protocol
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../docs/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Local Documentation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../faq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Frequently Asked Questions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../kiss_modem_protocol/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    MeshCore KISS Modem Protocol
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../nrf52_power_management/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    nRF52 Power Management
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../number_allocations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Number Allocations
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../packet_format/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Packet Format
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../payloads/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Payload Format
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../qr_codes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    QR Codes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../radio_presets/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Radio Presets
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../stats_binary_frames/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Stats Binary Frame Structures
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../terminal_chat_cli/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Terminal Chat CLI
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_16" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_16" id="__nav_16_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Rak lte
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_16_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_16">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Rak lte
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    RAK4631 + RAK5860 LTE repeater (bench UF2)
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    RAK4631 + RAK5860 LTE repeater (bench UF2)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#power" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Power
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#bench-night" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Bench night
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Bench night">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-flash-double-tap-uf2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Flash (double-tap UF2)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#2-first-boot-meshcore-us-narrow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. First-boot MeshCore (US narrow)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#3-lte-with-no-sim-expected-tonight" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. LTE with no SIM (expected tonight)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#4-how-to-tell-the-repeater-works" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. How to tell the repeater works
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#remaining-risks-tonight" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Remaining risks (tonight)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#defaults-this-uf2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Defaults (this UF2)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#cli-lte" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        CLI (LTE)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#remote-mesh-admin-cli" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Remote (mesh) admin CLI
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#location" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Location
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Location">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#coarse-grid" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Coarse grid
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#who-sees-the-exact-fix" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Who sees the exact fix
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#admin-lte-telemetry" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Admin LTE telemetry
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#auto-location" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Auto-location
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#check-in-json" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Check-in JSON
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#server-locate" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Server locate
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#sms-locate-hologram-c2d-no-reply" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        SMS locate (Hologram C2D, no reply)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#pin-map" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Pin map
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#at-commands-used" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        AT commands used
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#firmware-ota-no-extra-flash" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Firmware OTA (no extra flash)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Firmware OTA (no extra flash)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#manifest" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Manifest
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#flow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Flow
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#preflight" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Preflight
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#verify-then-the-flasher" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Verify, then the flasher
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#bench-test-without-a-sim" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Bench test without a SIM
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#ranked-risks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Ranked risks
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-the-signature-does" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What the signature does
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#bench-fixes-v119-lte" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Bench fixes (v1.19 LTE)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#build-id" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Build id
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#build" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Build
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="OTA-OPTIONS/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OTA paths
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#power" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Power
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#bench-night" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Bench night
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Bench night">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-flash-double-tap-uf2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Flash (double-tap UF2)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#2-first-boot-meshcore-us-narrow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. First-boot MeshCore (US narrow)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#3-lte-with-no-sim-expected-tonight" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. LTE with no SIM (expected tonight)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#4-how-to-tell-the-repeater-works" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. How to tell the repeater works
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#remaining-risks-tonight" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Remaining risks (tonight)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#defaults-this-uf2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Defaults (this UF2)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#cli-lte" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        CLI (LTE)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#remote-mesh-admin-cli" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Remote (mesh) admin CLI
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#location" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Location
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Location">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#coarse-grid" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Coarse grid
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#who-sees-the-exact-fix" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Who sees the exact fix
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#admin-lte-telemetry" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Admin LTE telemetry
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#auto-location" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Auto-location
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#check-in-json" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Check-in JSON
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#server-locate" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Server locate
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#sms-locate-hologram-c2d-no-reply" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        SMS locate (Hologram C2D, no reply)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#pin-map" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Pin map
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#at-commands-used" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        AT commands used
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#firmware-ota-no-extra-flash" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Firmware OTA (no extra flash)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Firmware OTA (no extra flash)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#manifest" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Manifest
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#flow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Flow
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#preflight" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Preflight
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#verify-then-the-flasher" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Verify, then the flasher
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#bench-test-without-a-sim" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Bench test without a SIM
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#ranked-risks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Ranked risks
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-the-signature-does" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What the signature does
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#bench-fixes-v119-lte" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Bench fixes (v1.19 LTE)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#build-id" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Build id
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#build" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Build
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+    <a href="https://github.com/meshcore-dev/meshcore/edit/main/docs/rak-lte/README.md" title="Edit this page" class="md-content__button md-icon" rel="edit">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M10 20H6V4h7v5h5v3.1l2-2V8l-6-6H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h4zm10.2-7c.1 0 .3.1.4.2l1.3 1.3c.2.2.2.6 0 .8l-1 1-2.1-2.1 1-1c.1-.1.2-.2.4-.2m0 3.9L14.1 23H12v-2.1l6.1-6.1z"/></svg>
+    </a>
+  
+  
+
+
+<h1 id="rak4631-rak5860-lte-repeater-bench-uf2">RAK4631 + RAK5860 LTE repeater (bench UF2)</h1>
+<p>MeshCore repeater with a Quectel BG77 (RAK5860) check-in path, on upstream <strong>v1.19.0</strong> (<code>a2921870</code>, tags <code>repeater-v1.19.0</code> / <code>companion-v1.19.0</code>). <strong>Compiling + drag-and-drop UF2 only.</strong> Nothing here was flashed or measured on the bench yet. No dashboard worker calls were made.</p>
+<p><code>ver</code> and <code>lte ver</code> report firmware <code>v1.19.0</code>. This env appends the fork build id (<code>git rev-parse --short=8 HEAD</code>, plus <code>-dirty</code> when tracked files are modified).</p>
+<p><strong>TLS cert check is OFF (seclevel 0) on this bench build.</strong> The modem will complete TLS with any peer. Fine against a known host tonight. Not a permanent field setting.</p>
+<p>Hardware: RAK4631 (nRF52840 + SX1262) on RAK19007, RAK5860 in the IO slot, 1S Li-ion. Hologram APN default is <code>hologram</code>. SIM is not required for <code>lte test</code>.</p>
+<p>UF2: <code>release-files/RAK4631_repeater_lte_bench-&lt;sha&gt;.uf2</code> (built from env <code>RAK_4631_repeater_lte</code>). Stock <code>RAK_4631_repeater</code> is unchanged.</p>
+<h2 id="power">Power</h2>
+<p>The LTE env adds <code>-D NRF52_POWER_MANAGEMENT</code> (RAK4631 already has <code>PWRMGT_*</code>, the 3300 mV boot lock, LPCOMP wake, and <code>RAK4631Board::initiateShutdown</code>) and <code>-D POWERSAVING_DEFAULT_ON</code>.</p>
+<table>
+<thead>
+<tr>
+<th>Command</th>
+<th>Reply</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>get pwrmgt.support</code></td>
+<td><code>&gt; supported</code></td>
+</tr>
+<tr>
+<td><code>get pwrmgt.source</code></td>
+<td><code>&gt; external</code> when VBUS is present, otherwise <code>&gt; battery</code></td>
+</tr>
+<tr>
+<td><code>get pwrmgt.bootmv</code></td>
+<td><code>&gt; &lt;n&gt; mV</code> (the boot ADC sample; boot lock is 3300 mV)</td>
+</tr>
+</tbody>
+</table>
+<p>Powersaving defaults on in the <code>MyMesh</code> constructor, before prefs load, so a saved <code>pwr_sav_en</code> still wins. With powersaving on, <code>board.sleep()</code> runs only when the mesh has nothing outbound and <code>lteCheckinActive()</code> is false. That is false in periodic idle with the modem off. OTA counts as active only while a job is running (<code>lteOtaBusy()</code>). The modem-on hold after a serial <code>lte ufs put</code> also stays awake, because the BG77 is still up.</p>
+<p><code>initiateShutdown</code> (boot lock, low battery, or user power-off) calls <code>lteCheckinShutdownModem()</code> before the existing LoRa power-off and <code>SYSTEMOFF</code>. If the driver says the modem is on, it sends <code>AT+QPOWD=1</code> and waits up to 3 s for <code>POWERED DOWN</code>. If that does not confirm power-down, it runs the BG77Modem PWRKEY off pulse on WIS_PWRKEY (WB_IO1 / P0.17, high for 1000 ms, then low). A modem the driver already considers off is not pulsed: a high pulse would turn the BG77 back on. Then WB_IO2 / P1.02 (3V3_S) is driven low.</p>
+<hr />
+<h2 id="bench-night">Bench night</h2>
+<h3 id="1-flash-double-tap-uf2">1. Flash (double-tap UF2)</h3>
+<ol>
+<li>Battery connected (RAK5860 datasheet: USB alone is not enough for the modem). LTE and GNSS antennas on the RAK5860 U.FL connectors if you will attach or run GPS.</li>
+<li>Double-tap <strong>Reset</strong> on the RAK19007. A <code>RAK4631</code> USB drive appears.</li>
+<li>Copy the UF2 onto that drive. The board reboots itself.</li>
+<li>Serial console: <code>/dev/ttyACM0</code>, 115200 8N1, MeshCore CLI. Lines echo; replies are <code>-&gt; ...</code>.</li>
+</ol>
+<h3 id="2-first-boot-meshcore-us-narrow">2. First-boot MeshCore (US narrow)</h3>
+<p>Commands are from this fork (<code>CommonCLI.cpp</code> / <code>CommonRadioPrefs.cpp</code> / <code>MyMesh.cpp</code>). Radio change needs a reboot.</p>
+<pre><code>set name RAK-LTE-bench
+password &lt;admin-password&gt;
+set radio 910.525,62.5,7,5
+</code></pre>
+<p>Expected: <code>-&gt; OK - reboot to apply</code> after <code>set radio</code>. Then:</p>
+<pre><code>reboot
+</code></pre>
+<p>After reboot:</p>
+<pre><code>get radio
+get name
+advert
+</code></pre>
+<p><code>advert</code> replies <code>OK - Advert sent</code>. Confirm the mesh with <code>neighbors</code> (up to 8 recent <code>{pubkey-prefix}:{timestamp}:{snr*4}</code>). <code>discover.neighbors</code> sends a zero-hop discover.</p>
+<p>Optional: <code>set lat</code> / <code>set lon</code>, <code>set tx &lt;dbm&gt;</code>. Region table (<code>region …</code>) is in this fork and is not required to repeat.</p>
+<h3 id="3-lte-with-no-sim-expected-tonight">3. LTE with no SIM (expected tonight)</h3>
+<p>Boot (USB serial) includes:</p>
+<pre><code>lte: check-in armed
+lte: TLS cert check OFF (bench)
+lte: not configured (set lte.url/id/token); modem stays off
+</code></pre>
+<p>The periodic check-in <strong>does not power the modem</strong> until <code>set lte.url</code>, <code>set lte.id</code>, and <code>set lte.token</code> are all real (not the placeholders <code>https://worker.example</code> / <code>device-id</code> / <code>REPLACE_WITH_DEVICE_KEY</code>).</p>
+<pre><code>lte help
+lte status
+get lte
+get lte.token
+get lte.apn
+get lte.interval
+get lte.mode
+lte test
+</code></pre>
+<p><code>get lte.token</code> prints <code>(none)</code> if empty or still the <code>REPLACE</code> placeholder, otherwise <code>set</code>, plus <code>...</code> and the last 4 characters when the token is at least 12 characters. Never the token. <code>get lte.sms.pass</code> prints <code>set</code> or <code>(none)</code>.</p>
+<p><code>lte test</code> replies immediately:</p>
+<pre><code>  -&gt; OK started - read result: lte last
+</code></pre>
+<p>Then, line by line on this console (mesh keeps running):</p>
+<pre><code>lte test: power on
+lte: RDY
+&gt; AT
+OK
+&gt; ATI
+…
+&gt; AT+QGMR
+…
+&gt; AT+GSN
+&lt;15-digit IMEI&gt;
+&gt; AT+CPIN?
++CME ERROR: 10
+SIM missing (expected tonight)
+&gt; AT+CSQ
+…
+&gt; AT+QCSQ
+…
+&gt; AT+QCFG=&quot;iotopmode&quot;
+…
+&gt; AT+QCFG=&quot;band&quot;
+…
+&gt; AT+QCFG=&quot;nwscanseq&quot;
+…
+&gt; AT+CFUN?
+…
+lte: modem off
+lte test: PASS AT=yes IMEI=&lt;imei&gt; FW=&lt;rev&gt;
+</code></pre>
+<p>If there is no <code>RDY</code> within ~25 s the firmware still tries <code>AT</code> (<code>lte: no RDY (trying AT)</code>). If the modem never answers: <code>lte test: FAIL AT=no …</code> and <code>lte last</code> shows <code>test: FAIL AT=no</code>. If shutdown needed the PWRKEY off pulse: <code>lte: modem off (forced)</code>. On success, <code>lte last</code> is <code>test: PASS IMEI=&lt;imei&gt; FW=&lt;rev&gt;</code> plus one entry per step.</p>
+<p>Optional RF scan (needs LTE antenna; can take minutes; no-SIM may error — print whatever comes back):</p>
+<pre><code>lte test scan
+</code></pre>
+<p>GNSS (needs GNSS antenna on the RAK5860 GNSS U.FL, open sky; drives <code>WB_IO2</code> / 3V3_S high, then low again). Cold start is 5 minutes:</p>
+<pre><code>lte gps
+</code></pre>
+<p>Reply: <code>OK started (up to 5 min) - read: lte last</code>. After the modem is up the firmware waits 4 s, then sends <code>AT+CMEE=2</code>, <code>AT+QGPSCFG="outport","none"</code>, <code>AT+QGPSCFG="priority",0</code>, and <code>AT+QGPS=1</code> (up to 5 tries, 3 s apart; CME 504 / "session ongoing" / "already" counts as already on). It polls <code>AT+QGPSLOC=2</code> every 5 s. CME 516 ("not fixed") is not a failure. CME 505 restarts <code>AT+QGPS=1</code> without resetting the 5 min timer. Then <code>AT+QGPSEND</code> and IO2 low. Read the fix with <code>lte last</code>. Abort any time:</p>
+<pre><code>lte abort
+</code></pre>
+<p>Raw AT (modem stays on 120 s idle, then powers off). <code>lte off</code> powers off immediately.</p>
+<pre><code>lte at AT
+lte at ATI
+lte at! 30 AT+CSQ
+lte timeout 10
+lte idle 120
+lte off
+</code></pre>
+<p>When you have a Hologram SIM and a worker:</p>
+<pre><code>set lte.url https://&lt;worker-origin&gt;
+set lte.id &lt;device-id&gt;
+set lte.token &lt;ingest-key&gt;
+set lte.apn hologram
+set lte.interval 3600
+lte checkin
+</code></pre>
+<p><code>set lte.mode sms</code> is <strong>Err</strong> on this image (<code>Err - sms disabled (build without LTE_SMS_ENABLE)</code>). Periodic is the default.</p>
+<h3 id="4-how-to-tell-the-repeater-works">4. How to tell the repeater works</h3>
+<ul>
+<li><code>advert</code> succeeds and a phone/companion on 910.525 / 62.5 / SF7 / CR5 hears it.</li>
+<li><code>neighbors</code> lists nearby nodes after they advert.</li>
+<li>LoRa still repeats while <code>lte test</code> / <code>lte gps</code> is running.</li>
+<li>With no token configured, <code>lte status</code> shows <code>configured: no</code> and the modem stays off.</li>
+</ul>
+<h3 id="remaining-risks-tonight">Remaining risks (tonight)</h3>
+<ul>
+<li><strong>TLS cert check OFF (bench).</strong></li>
+<li>PWRKEY / UART / IO2 are documented; RI polarity and WIS_DISABLE function are not continuity-checked.</li>
+<li><code>RDY</code> may appear on USB and not UART on some BG77 firmware; the test still tries <code>AT</code>.</li>
+<li>No SIM: attach, HTTP, and <code>lte checkin</code> cannot succeed. <code>lte test</code> should still talk to the modem.</li>
+<li>USB power is not enough for the RAK5860 (datasheet). Use the battery.</li>
+<li>Single-bank app flash. OTA is in this UF2 (no extra flash chip). See <a href="#firmware-ota-no-extra-flash">Firmware OTA</a> and <a href="OTA-OPTIONS/">OTA-OPTIONS.md</a>.</li>
+</ul>
+<hr />
+<h2 id="defaults-this-uf2">Defaults (this UF2)</h2>
+<table>
+<thead>
+<tr>
+<th>Item</th>
+<th>Value</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Mode</td>
+<td><code>periodic</code> (modem off between check-ins)</td>
+</tr>
+<tr>
+<td>Interval</td>
+<td>3600 s (CLI <code>set lte.interval</code>, 60–604800)</td>
+</tr>
+<tr>
+<td>APN</td>
+<td><code>hologram</code></td>
+</tr>
+<tr>
+<td>URL / id / token</td>
+<td>placeholders → <strong>not configured</strong>, modem stays off</td>
+</tr>
+<tr>
+<td>Low-battery skip</td>
+<td><code>lte.minv</code> 3400 mV (check-in and every GPS run)</td>
+</tr>
+<tr>
+<td>GPS auto-location</td>
+<td>on, interval 12 h, move 200 m, mesh coarse, grid 1000 m. Boot 300 s, periodic 120 s</td>
+</tr>
+<tr>
+<td>Failure backoff</td>
+<td>5 min, 10, 20, 40 … cap at interval; reset on success</td>
+</tr>
+<tr>
+<td>Per-attempt cap</td>
+<td>180 s, then <code>AT+QPOWD</code> / <code>POWERED DOWN</code>, else PWRKEY off pulse</td>
+</tr>
+<tr>
+<td>SMS / eDRX</td>
+<td>compiled out unless <code>-DLTE_SMS_ENABLE=1</code> (not shipped)</td>
+</tr>
+<tr>
+<td>TLS</td>
+<td><code>AT+QSSLCFG="seclevel",1,0</code> — <strong>OFF (bench)</strong></td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="cli-lte">CLI (LTE)</h2>
+<p>Works on USB serial and remote admin (<code>MyMesh::handleCommand</code>). Every reply is one line, at most 159 characters. USB serial still prints the long <code>lte status</code> / <code>lte help</code> dumps and the live AT trace. Mesh and dashboard <code>cli</code> jobs get only the short reply; read details with <code>lte last</code>.</p>
+<table>
+<thead>
+<tr>
+<th>Command</th>
+<th>Effect</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>lte</code> / <code>lte help</code> / <code>lte help 2</code> / <code>lte help 3</code></td>
+<td>Short command pages (serial also prints the full list). Page 3 is OTA and UFS</td>
+</tr>
+<tr>
+<td><code>lte status</code></td>
+<td>One line: <code>mode=… int=… cfg=… modem=… run=… last=… fails=… csq=… batt=…</code>. <code>run</code> is <code>-</code>, <code>test</code>, <code>gps</code>, <code>at</code>, <code>checkin</code>, <code>ota</code>, <code>hold</code>, or <code>shutdown</code></td>
+</tr>
+<tr>
+<td><code>lte test</code> / <code>lte test scan</code></td>
+<td>Non-blocking self-test; scan adds <code>AT+COPS=?</code> (~180 s). Reply <code>OK started - read result: lte last</code></td>
+</tr>
+<tr>
+<td><code>lte gps</code></td>
+<td>GNSS bench poll up to 5 min; IO2 high then low. Any fix. Reply <code>OK started (up to 5 min) - read: lte last</code></td>
+</tr>
+<tr>
+<td><code>lte gps auto</code></td>
+<td>One auto-location run now (300 s, HDOP≤5 and sats≥4, same apply rules as periodic). Reply <code>OK started (up to 5 min) - read: lte last</code></td>
+</tr>
+<tr>
+<td><code>lte at &lt;cmd&gt;</code></td>
+<td>Raw AT; 10 s timeout; idle 120 s then off. Reply <code>OK sent - read: lte last</code></td>
+</tr>
+<tr>
+<td><code>lte at! &lt;sec&gt; &lt;cmd&gt;</code></td>
+<td>Same, timeout 1–180 s</td>
+</tr>
+<tr>
+<td><code>lte timeout &lt;sec&gt;</code></td>
+<td>Default AT timeout</td>
+</tr>
+<tr>
+<td><code>lte idle &lt;sec&gt;</code></td>
+<td>AT-session idle 10–600 s</td>
+</tr>
+<tr>
+<td><code>lte off</code> / <code>lte abort</code></td>
+<td>Power off now / stop test or check-in and power off (<code>gps: aborted</code> in <code>lte last</code>)</td>
+</tr>
+<tr>
+<td><code>lte checkin</code></td>
+<td>Queue HTTPS check-in (refused if not configured or busy)</td>
+</tr>
+<tr>
+<td><code>lte last [n]</code></td>
+<td>Page n of the last test / gps / at / user check-in (RAM only, 2048-byte body)</td>
+</tr>
+<tr>
+<td><code>lte ver</code></td>
+<td><code>ver v1.19.0 build &lt;id&gt; board RAK_4631_repeater_lte ota=1</code></td>
+</tr>
+<tr>
+<td><code>get lte</code> / <code>get lte.*</code> / <code>set lte.*</code></td>
+<td>Prefs in <code>/lte.cfg</code>. Token and SMS pass never echoed</td>
+</tr>
+<tr>
+<td><code>get/set lte.gps</code></td>
+<td><code>on</code> or <code>off</code>, default on. Independent of <code>lte.mode</code></td>
+</tr>
+<tr>
+<td><code>get/set lte.gps.interval</code></td>
+<td>Hours 0..168, default 12. <code>0</code> = boot fix only</td>
+</tr>
+<tr>
+<td><code>get/set lte.gps.move</code></td>
+<td>Metres 10..20000, default 200. Periodic/locate accept if the exact fix moved farther, or if no exact fix is stored</td>
+</tr>
+<tr>
+<td><code>get/set lte.gps.mesh</code></td>
+<td><code>off</code> or <code>coarse</code>, default <code>coarse</code>. <code>coarse</code> publishes a grid cell on the mesh. <code>off</code> never writes node lat/lon</td>
+</tr>
+<tr>
+<td><code>get/set lte.gps.grid</code></td>
+<td>Cell size in metres, 100..50000, default 1000. <code>Err - 100..50000</code></td>
+</tr>
+<tr>
+<td><code>get lte.gps.last</code></td>
+<td>Last auto-location summary (RAM). Exact on USB serial, LTE check-in/dashboard jobs, and an authenticated mesh admin login. Adverts stay coarse grid or off. Guests and read-only never get the exact fix. <code>set</code> is <code>Err - read only</code></td>
+</tr>
+<tr>
+<td><code>set lte.ota.url &lt;https&gt;</code> / <code>get lte.ota.url</code></td>
+<td>Manifest URL. Empty set clears it. <code>get</code> prints <code>(empty)</code> when unset. <code>Err - https only</code> otherwise</td>
+</tr>
+<tr>
+<td><code>set lte.ota.minv &lt;mV&gt;</code> / <code>get lte.ota.minv</code></td>
+<td>OTA battery gate, default 3900, range 3300..4300 (<code>Err - 3300..4300</code>)</td>
+</tr>
+<tr>
+<td><code>set lte.ota.pubkey &lt;64 hex&gt;</code> / <code>get lte.ota.pubkey</code></td>
+<td>Ed25519 public key, stored in <code>/lte.cfg</code> as <code>ota_pub</code>. <code>set lte.ota.pubkey -</code> or <code>none</code> clears it. <code>get</code> prints <code>(none)</code> or <code>ed25519 a1b2c3d4...</code> (first 8 hex digits only). Bad length: <code>Err - 64 hex chars</code></td>
+</tr>
+<tr>
+<td><code>lte update check</code></td>
+<td><code>OK checking - read: lte update status</code>, or <code>Err - set lte.ota.pubkey</code>, <code>Err - lte busy</code>, <code>Err - set lte.ota.url first</code>, <code>Err - uicr bootloader</code>, <code>Err - acl locks app flash</code>, <code>Err - bootloader locks settings; flash once by UF2 to enable OTA</code></td>
+</tr>
+<tr>
+<td><code>lte update start</code></td>
+<td><code>OK started - read: lte update status</code>. Also <code>Err - set lte.ota.pubkey</code> and <code>Err - batt 3712mV &lt; 3900</code> when the last sample is already low</td>
+</tr>
+<tr>
+<td><code>lte update local [sha256] [ufs-name]</code></td>
+<td>Serial-only bench flash of an existing UFS file. Skips the signature (no manifest). Remote admin gets <code>Err - serial only</code>. Same battery and preflight replies. <code>Err - sha256</code> if the hex is not 64 digits</td>
+</tr>
+<tr>
+<td><code>lte update status</code></td>
+<td>One line ending in <code>pub=set</code> or <code>pub=none</code>: <code>idle \| none \| last flash: none \| pub=none</code> or <code>done \| update: available … \| ver size \| last flash: ok … \| pub=set</code></td>
+</tr>
+<tr>
+<td><code>lte update abort</code></td>
+<td><code>OK - aborting</code> before the flasher. <code>Err - nothing running</code> when idle</td>
+</tr>
+<tr>
+<td><code>lte update clear</code></td>
+<td>Deletes <code>UFS:ota.bin</code> and <code>UFS:ota.sha</code>. <code>OK - read: lte update status</code></td>
+</tr>
+<tr>
+<td><code>lte ufs put &lt;name&gt; &lt;size&gt;</code></td>
+<td>Serial only (<code>Err - serial only</code> on the mesh). Prints <code>ufs: CONNECT</code> or <code>ufs: CONNECT noack</code>, then <code>ufs: done &lt;size&gt; &lt;xor16hex&gt;</code></td>
+</tr>
+<tr>
+<td><code>lte ufs ls</code> / <code>lte ufs rm &lt;name&gt;</code></td>
+<td>Serial only. <code>ls</code> reply <code>OK - read: lte last</code>. <code>rm</code> reply <code>OK - read: lte update status</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="remote-mesh-admin-cli">Remote (mesh) admin CLI</h2>
+<p>Admin text over the mesh, and a dashboard <code>cli</code> job, both get a single-line reply. A non-admin mesh sender gets <code>Err - admin only</code> for <code>lte</code>, <code>get lte</code>, and <code>set lte.</code> commands.</p>
+<table>
+<thead>
+<tr>
+<th>Command</th>
+<th>Reply</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>lte</code> / <code>lte help</code></td>
+<td><code>lte: status test[ scan] gps[ auto] at &lt;c&gt; at! &lt;s&gt; &lt;c&gt; off abort checkin last [n] ver help 2\|3</code></td>
+</tr>
+<tr>
+<td><code>lte help 3</code></td>
+<td><code>update check\|start\|status\|abort\|clear\|local [sha] [name] \| ufs put &lt;n&gt; &lt;sz&gt;\|ls\|rm \| get/set lte.ota.url minv pubkey</code></td>
+</tr>
+<tr>
+<td><code>lte help 2</code></td>
+<td><code>set/get lte.url id token apn interval minv mode sms.allow sms.pass gps[.int .move .mesh .grid .last] \| timeout &lt;s&gt; \| idle &lt;s&gt;</code></td>
+</tr>
+<tr>
+<td><code>lte status</code></td>
+<td><code>mode=periodic int=3600 cfg=no modem=off run=- last=none fails=0 csq=99 batt=4012mV</code> (<code>run</code> is <code>-</code>, <code>test</code>, <code>gps</code>, <code>at</code>, <code>checkin</code>, <code>ota</code>, <code>hold</code>, or <code>shutdown</code>)</td>
+</tr>
+<tr>
+<td><code>get lte.ota.pubkey</code></td>
+<td><code>(none)</code> or <code>ed25519</code> plus the first 8 hex digits and <code>...</code>. The full key is never in a reply</td>
+</tr>
+<tr>
+<td><code>lte test</code> / <code>lte test scan</code></td>
+<td><code>OK started - read result: lte last</code>, or <code>Err - lte busy</code></td>
+</tr>
+<tr>
+<td><code>lte gps</code></td>
+<td><code>OK started (up to 5 min) - read: lte last</code></td>
+</tr>
+<tr>
+<td><code>lte gps auto</code></td>
+<td><code>OK started (up to 5 min) - read: lte last</code>, or <code>Err - lte busy</code> / <code>Err - low battery</code></td>
+</tr>
+<tr>
+<td><code>lte at &lt;c&gt;</code> / <code>lte at! &lt;s&gt; &lt;c&gt;</code></td>
+<td><code>OK sent - read: lte last</code> (also when an AT session is already open)</td>
+</tr>
+<tr>
+<td><code>lte off</code> / <code>lte abort</code> / <code>lte checkin</code> / <code>lte timeout</code> / <code>lte idle</code></td>
+<td>Short <code>OK</code> or the same error as on USB</td>
+</tr>
+<tr>
+<td>unknown <code>lte …</code></td>
+<td><code>Err - unknown, try: lte help</code></td>
+</tr>
+<tr>
+<td><code>lte last</code> / <code>lte last &lt;n&gt;</code></td>
+<td><code>[n/m]</code> plus 140 characters of <code>head \| body</code> (reply at most 159). Nothing yet: <code>(no result yet)</code>. Bad page: <code>Err - page 1..m</code></td>
+</tr>
+<tr>
+<td><code>lte ver</code></td>
+<td><code>ver v1.19.0 build &lt;sha&gt; board RAK_4631_repeater_lte ota=1</code> (<code>-dirty</code> when the tree is dirty). <code>ota=1</code> on this image</td>
+</tr>
+<tr>
+<td><code>get lte.token</code></td>
+<td><code>(none)</code> if empty or the <code>REPLACE</code> placeholder; otherwise <code>set</code>, and <code>...</code> plus the last 4 characters when the token is at least 12 characters. The token is never sent.</td>
+</tr>
+<tr>
+<td><code>get lte.sms.pass</code></td>
+<td><code>set</code> or <code>(none)</code></td>
+</tr>
+</tbody>
+</table>
+<p><code>lte last</code> is RAM only (lost on reboot). The head is one line; the body is 2048 bytes, entries separated by <code>|</code>. It records <code>lte test</code> (one entry per AT step), <code>lte gps</code> (searching / fix / no fix / QGPS failure, 5 min), the latest <code>lte at</code> reply, and a user <code>lte checkin</code> (<code>checkin: ok</code> or <code>checkin: FAIL …</code>). Periodic check-ins do not overwrite it. <code>lte abort</code> sets <code>&lt;kind&gt;: aborted</code>. The copy stored for the mesh is coarse: a GPS fix head uses the cell center, and a raw <code>+QGPSLOC</code> line is replaced with <code>+QGPSLOC: (exact position is serial/LTE only)</code>. USB serial, a dashboard <code>cli</code> job, and an authenticated mesh admin read a separate exact copy. Guests and read-only never see it. Adverts stay on the coarse grid (or off).</p>
+<p>Long AT replies are stored compactly: the echoed command line and a bare <code>OK</code> are dropped, and repeated whitespace is collapsed. A long <code>AT+QCFG="band"</code> hex mask is kept whole, then <code>lte last</code> pages it at 140 characters per page. Each page is still at most 159 characters (<code>[16/16]</code> plus 140 is 148).</p>
+<p><code>lte ver</code> (serial and remote admin) prints one line: <code>ver &lt;firmware&gt; build &lt;id&gt; board RAK_4631_repeater_lte ota=1</code>. The firmware field is upstream <code>v1.19.0</code>. The same id is appended to the repeater <code>ver</code> reply when it fits, for example <code>v1.19.0 (Build: Dec  9 2026) build a2921870</code>. Images built without <code>FORK_BUILD_ID</code> keep the stock <code>ver</code> line. The id is <code>git rev-parse --short=8 HEAD</code>, plus <code>-dirty</code> when <code>git status --porcelain</code> reports a tracked change, or <code>unknown</code> if git fails.</p>
+<hr />
+<h2 id="location">Location</h2>
+<p>BG77 GNSS (<code>AT+QGPS</code>) shares the modem with LTE. GPS and HTTPS never overlap: one phase machine, <code>AT+QGPSEND</code> then the same <code>QPOWD</code> / PWRKEY shutdown as check-in. <code>lte status</code> <code>run=</code> is <code>gps</code> during an auto run. A check-in that becomes due while GPS is running waits until Idle.</p>
+<p>The exact fix never goes out in mesh adverts. It lives in an LTE-only store (<code>fix_lat</code> / <code>fix_lon</code> in <code>/lte.cfg</code>, six decimal places, written when a new exact fix is accepted). Check-in JSON, USB serial, a dashboard <code>cli</code> job, and an authenticated mesh admin login may show it. Mesh adverts and <code>get lat</code> / <code>get lon</code> only ever see a coarse cell or a location the owner typed with <code>set lat</code> / <code>set lon</code>. Guest, read-only, and read-write telemetry stay on that coarse node location. An admin <code>GET_TELEMETRY</code> reply can add the cached exact fix on channel 115 (below). The subscription push does not.</p>
+<h3 id="coarse-grid">Coarse grid</h3>
+<p><code>lte.gps.mesh</code> defaults to <code>coarse</code>. <code>off</code> never calls the location hook, so node lat/lon and the advert stay as they are (including a hand-typed pin).</p>
+<p><code>coarse</code> snaps the exact fix to the center of a fixed grid. There is no random offset. <code>lat</code> step is <code>grid_m / 111320</code> degrees. Longitude step is that step divided by <code>max(cos(snapped latitude), 0.01)</code>, so it is the same for every point in one latitude row and it stays finite at the poles. Latitude is clamped to ±90 and longitude is wrapped into ±180. Every fix inside one cell produces the same coarse point, so averaging repeated mesh adverts does not recover the exact position.</p>
+<p>The movement check (<code>lte.gps.move</code>, boot always accepts) compares the new exact fix with the stored exact fix. On accept the exact store is updated and saved. The mesh is updated only when <code>lte.gps.mesh</code> is <code>coarse</code> and the new cell center differs from the current node location (1e-6 degrees). That save also flood-adverts once (<code>sendSelfAdvertisement(1500, true)</code>). The same cell does not save prefs and does not advert. A hand-typed <code>set lat</code> / <code>set lon</code> stays until an accepted fix whose cell center differs from that pin. A typed pin that is not already the cell center is replaced on the next accepted fix, because it is not within 1e-6 degrees of the center.</p>
+<p>A published cell still tells the mesh which area the node is in. With the default 1000 m grid that area is about 1 km across. The advert changes only when the node enters a new cell.</p>
+<h3 id="who-sees-the-exact-fix">Who sees the exact fix</h3>
+<table>
+<thead>
+<tr>
+<th>Channel</th>
+<th>Exact fix</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Check-in JSON (<code>lat</code> / <code>lon</code> when <code>loc_src</code> is <code>gps</code>)</td>
+<td>yes</td>
+</tr>
+<tr>
+<td>USB serial, including <code>lte last</code> and <code>get lte.gps.last</code></td>
+<td>yes</td>
+</tr>
+<tr>
+<td>Dashboard <code>cli</code> job (<code>lteCheckinWorkerCli</code>)</td>
+<td>yes</td>
+</tr>
+<tr>
+<td>Authenticated mesh admin (<code>lte last</code>, <code>get lte.gps.last</code>, <code>lte at</code>)</td>
+<td>yes</td>
+</tr>
+<tr>
+<td><code>GET_TELEMETRY</code> from an ACL admin (<code>ClientInfo::isAdmin</code>)</td>
+<td>yes, channel 115, when the cached exact fix is valid</td>
+</tr>
+<tr>
+<td>Mesh advert, <code>get lat</code> / <code>get lon</code></td>
+<td>no (coarse cell or a typed location)</td>
+</tr>
+<tr>
+<td>Telemetry subscription push</td>
+<td>no</td>
+</tr>
+<tr>
+<td><code>GET_TELEMETRY</code> guest, read-only, read-write</td>
+<td>no LTE channels (same bytes as before this block)</td>
+</tr>
+<tr>
+<td>Guest / read-only / unauthenticated mesh CLI</td>
+<td>no</td>
+</tr>
+</tbody>
+</table>
+<p>Exact for USB serial, LTE check-in/dashboard jobs, and authenticated mesh admin logins. Adverts always use the coarse grid or stay off. Guests and read-only never get the exact fix on the CLI. A non-admin mesh sender is refused with <code>Err - admin only</code>. <code>lte at</code> / <code>lte at!</code> that mention <code>QGPS</code>, <code>CGNSS</code>, or <code>GNSS</code> are allowed for serial, dashboard <code>cli</code>, and authenticated mesh admin, and rejected with <code>Err - position is serial/LTE only</code> on any other path. A last page without the exact overlay still masks <code>+QGPSLOC:</code> to <code>+QGPSLOC: (exact position is serial/LTE only)</code> and drops <code>lat=</code> / <code>lon=</code> numbers. <code>lte status</code>, <code>lte ver</code>, and help replies do not contain coordinates.</p>
+<h3 id="admin-lte-telemetry">Admin LTE telemetry</h3>
+<p><code>REQ_TYPE_GET_TELEMETRY_DATA</code> appends the block below only when <code>sender-&gt;isAdmin()</code> is true. That is the ACL admin role. The requester's permission mask (<code>~payload[1]</code>) is not used: a guest or read-only client can set that byte to anything and still receives the stock voltage, sensor, and MCU-temperature bytes with nothing after them. Read-write is not admin. The periodic subscription push (<code>sensors.querySensors</code> in <code>MyMesh::loop</code>) does not append this block.</p>
+<p>The values are the last cached session. A telemetry request does not power the modem, send AT, sample the battery ADC, or block. CSQ, failures, and the check-in age are RAM from this boot. Latitude and longitude are the exact store (<code>fix_lat</code> / <code>fix_lon</code>, including a fix reloaded from <code>/lte.cfg</code>). Altitude is RAM from the fix that wrote those coordinates this boot, and is 0 after reboot.</p>
+<p>Dynamic sensor channels start at 2 and this tree's environment manager stops at 16 sensors, so they stay at or below 17. Channel 1 is the node. These channels are fixed:</p>
+<table>
+<thead>
+<tr>
+<th>Channel</th>
+<th>LPP type</th>
+<th>Meaning</th>
+<th>Units / codes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>110</td>
+<td>Analog Input (2)</td>
+<td>RSSI from the last modem session</td>
+<td>dBm, <code>-113 + 2×CSQ</code>, 0.01 resolution (integer dBm is exact). Omitted when CSQ is 99 or outside 0..31</td>
+</tr>
+<tr>
+<td>111</td>
+<td>Digital Input (0)</td>
+<td>Modem state</td>
+<td><code>0</code> off (driver Off, no session). <code>1</code> on (powered, no session, including OTA hold). <code>2</code> running (check-in, GNSS, test, AT, OTA, SMS listen, power-on, or shutdown, including the PWRKEY pulse while the driver still says Off)</td>
+</tr>
+<tr>
+<td>112</td>
+<td>Generic Sensor (100)</td>
+<td>Seconds since the last successful check-in</td>
+<td>unsigned seconds. Omitted until the first success this boot. Float32 encoding, exact through 2^24 s. Lost on reboot</td>
+</tr>
+<tr>
+<td>113</td>
+<td>Digital Input (0)</td>
+<td>Consecutive check-in failures</td>
+<td>count 0..250, cleared on success. RAM, this boot</td>
+</tr>
+<tr>
+<td>114</td>
+<td>Digital Input (0)</td>
+<td>LTE battery-low flag</td>
+<td><code>1</code> when the cached millivolt sample is non-zero and below <code>lte.minv</code>, else <code>0</code>. No new ADC sample</td>
+</tr>
+<tr>
+<td>115</td>
+<td>GPS (136)</td>
+<td>Exact cached GNSS fix</td>
+<td>lat/lon in degrees at 0.0001°, altitude in metres at 0.01 m. Altitude 0 when this boot has not stored one. Omitted when the exact fix is missing or invalid. Mesh adverts stay coarse</td>
+</tr>
+</tbody>
+</table>
+<p>The whole block is one unit. Unknown CSQ, a missing check-in, and an invalid fix are left out first; if what remains does not fit, none of the LTE channels are added.</p>
+<p>The CayenneLPP object is <code>MAX_PACKET_PAYLOAD - 4</code> bytes (180). The reply is a 4-byte tag plus that buffer. A direct <code>createDatagram</code> accepts at most 167 bytes of plaintext (2-byte MAC plus up to 15 bytes of block padding). A zero-hop <code>createPathReturn</code> accepts at most 161 bytes (<code>path + extra + 5</code> against <code>MAX_PACKET_PAYLOAD - 2 - 16</code>). The LTE block is appended only when it fits in the tighter of those caps and in the free LPP bytes: 157 LPP bytes when the buffer is empty, less whatever voltage and sensors already used. A full block is 30 bytes (RSSI 4, modem 3, age 6, failures 3, battery 3, GPS 11). A longer flood path can still make <code>createPathReturn</code> drop the whole reply; that limit already applied to sensor telemetry.</p>
+<h3 id="auto-location">Auto-location</h3>
+<p>Default <strong>on</strong>, independent of <code>lte.mode</code> (Off / unconfigured still take GPS fixes). First run is after the boot check-in, or <code>kBootDelayMs+30s</code> (90 s) if check-ins are off or unconfigured. Kind <strong>BOOT</strong> always accepts a valid exact fix. Later runs are <strong>PERIODIC</strong> (120 s timeout): accept only if there is no stored exact fix or the exact fix moved more than <code>lte.gps.move</code> metres (haversine, R=6371000). Interval <code>0</code> means boot fix only. Battery below <code>lte.minv</code> skips the run (<code>skipped low battery</code>, retry in 1 h). Failures (no fix, poor fix, QGPS/modem fail, abort) retry in 1 h, at most 3 consecutive retries, then the normal interval.</p>
+<p>Auto-location accepts a fix only with HDOP ≤ 5.0 and sats ≥ 4 (and all 11 <code>+QGPSLOC</code> fields). Bench <code>lte gps</code> still accepts any parseable fix and stores it as the exact fix, but it does not move the mesh. <code>lte gps auto</code> and a server/SMS locate use a 300 s timeout and the same accept rules. When <code>lte.gps</code> is off, explicit locate still runs and can refresh the exact store, but does <strong>not</strong> write node lat/lon.</p>
+<p><code>lte abort</code> cancels an auto run (<code>aborted</code> in <code>get lte.gps.last</code>), powers the modem down, and schedules a retry.</p>
+<h3 id="check-in-json">Check-in JSON</h3>
+<p><code>buildStatusJson</code> adds self-describing keys when they mean something:</p>
+<table>
+<thead>
+<tr>
+<th>Key</th>
+<th>Type</th>
+<th>When</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>loc_src</code></td>
+<td>string</td>
+<td>always: <code>gps</code> (exact fix in the LTE store, including one reloaded from <code>/lte.cfg</code>), <code>manual</code> (prefs node lat/lon, not 0/0; coarse cell or typed), or <code>none</code></td>
+</tr>
+<tr>
+<td><code>lat</code>, <code>lon</code></td>
+<td>number</td>
+<td>WGS84, 6 decimal places. Exact when <code>loc_src</code> is <code>gps</code>. Omitted when <code>loc_src</code> is <code>none</code></td>
+</tr>
+<tr>
+<td><code>loc_hdop</code></td>
+<td>number</td>
+<td>1 decimal. Only after a fix taken this boot</td>
+</tr>
+<tr>
+<td><code>loc_sats</code></td>
+<td>number</td>
+<td>only after a fix taken this boot</td>
+</tr>
+<tr>
+<td><code>loc_age_s</code></td>
+<td>number</td>
+<td>seconds since that fix. Omitted after reboot until a new fix</td>
+</tr>
+<tr>
+<td><code>loc_mesh</code></td>
+<td>string</td>
+<td>always: <code>coarse</code> or <code>off</code></td>
+</tr>
+<tr>
+<td><code>loc_res</code></td>
+<td>string</td>
+<td>last auto-location: <code>ok</code> <code>moved</code> <code>unchanged</code> <code>nofix</code> <code>poor</code> <code>lowbatt</code> <code>modem</code> <code>off</code> <code>aborted</code> (omit if no run yet)</td>
+</tr>
+<tr>
+<td><code>loc_req</code></td>
+<td>string</td>
+<td><code>server</code> or <code>sms</code> on the follow-up check-in that answers a locate request</td>
+</tr>
+</tbody>
+</table>
+<p><code>loc_res</code> <code>ok</code> / <code>moved</code> means the exact fix was accepted (boot, or it moved by more than <code>lte.gps.move</code>). When <code>lte.gps.mesh</code> is <code>coarse</code>, that is also when the cell was published. When mesh is <code>off</code>, <code>ok</code> / <code>moved</code> means only the exact store was updated. <code>unchanged</code> means the fix was not accepted, or the coarse cell did not change. <code>off</code> means <code>lte.gps</code> is off: a locate can still refresh the exact store and does not write node lat/lon. After a reboot the persisted exact fix is <code>loc_src</code> <code>gps</code> without <code>loc_hdop</code>, <code>loc_sats</code>, or <code>loc_age_s</code> until the next fix.</p>
+<p>Wake codes: <code>0</code> timer, <code>1</code> boot, <code>2</code> sms, <code>3</code> locate follow-up.</p>
+<h3 id="server-locate">Server locate</h3>
+<p>Worker command <code>locate</code> (aliases <code>gps</code>, <code>loc</code>) in the check-in response. Ack <code>locate queued</code>, or error <code>rate limit</code> / <code>low battery</code>. After the modem is down, Idle starts a 300 s LOCATE run. Success or failure arms a follow-up check-in (<code>gForceCheckin</code>, wake <code>3</code>, <code>loc_req</code>) unless the battery is low. A locate request less than 300 s after the previous locate run ended is <code>rate limit</code>. Not accepted as <code>cli lte gps auto</code>.</p>
+<h3 id="sms-locate-hologram-c2d-no-reply">SMS locate (Hologram C2D, no reply)</h3>
+<p>Command body: <code>&lt;lte.sms.pass&gt; loc</code> (aliases <code>gps</code>, <code>locate</code>; verb case-insensitive; passphrase exact and non-empty). No sender allowlist (<code>lte.sms.allow</code> is not used). Never sends an SMS; the result goes out in the next check-in JSON. Logs only <code>lte sms: loc</code>, never the passphrase or raw body.</p>
+<p>Release image (<code>LTE_SMS_ENABLE</code> off): after a successful check-in, if <code>lte.sms.pass</code> is set, the firmware polls <code>AT+CMGL="REC UNREAD"</code>, matches <code>loc</code>, deletes inspected messages, then shuts the modem down. A poll failure does not fail the check-in. An SMS sent while the modem is off waits at the carrier until the next check-in attach, so latency is up to <code>lte.interval</code>. Real-time SMS needs the <code>LTE_SMS_ENABLE</code> listen build, which also handles <code>&lt;pass&gt; loc</code> in <code>prepareSms</code> before the allowlist (no reply).</p>
+<hr />
+<h2 id="pin-map">Pin map</h2>
+<p>Arduino pin = nRF port via <code>mc/variants/rak4631/variant.cpp</code> <code>g_ADigitalPinMap</code> (0–31 = P0.00–P0.31, 32–47 = P1.00–P1.15).</p>
+<table>
+<thead>
+<tr>
+<th>Signal</th>
+<th>nRF / Arduino</th>
+<th>Source</th>
+<th>Status</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>WIS_PWRKEY</td>
+<td>P0.17 / <code>WB_IO1</code> (17)</td>
+<td><a href="https://docs.rakwireless.com/product-categories/wisblock/rak5860/datasheet/">RAK5860 DS</a> pin 29 WIS_PWRKEY, Active High, on 500–1000 ms, off 650–1500 ms. <a href="https://docs.zephyrproject.org/latest/boards/rakwireless/rak4631/doc/index.html">RAK4631 Zephyr pinout</a> IO connector pin 29 = IO1 = P0.17. <code>variant.h:44</code>. Code pulse 800 ms on / 1000 ms off.</td>
+<td><strong>VERIFIED</strong> (doc + code)</td>
+</tr>
+<tr>
+<td>nRF TX → BG77 RX</td>
+<td>P0.16 / <code>PIN_SERIAL1_TX</code> (16)</td>
+<td>Zephyr: IO pin 33 TXD1 = P0.16 UART1_TX. RAK5860 pin 33 WIS_TX = BG77 MAIN_RX. <code>variant.h:127</code>. 115200.</td>
+<td><strong>VERIFIED</strong> (doc + code). Baud is Quectel/RAK example default, not a number in the RAK5860 DS table.</td>
+</tr>
+<tr>
+<td>nRF RX ← BG77 TX</td>
+<td>P0.15 / <code>PIN_SERIAL1_RX</code> (15)</td>
+<td>Zephyr: IO pin 34 RXD1 = P0.15. RAK5860 pin 34 WIS_RX = BG77 MAIN_TX. <code>variant.h:126</code>.</td>
+<td><strong>VERIFIED</strong> (doc + code)</td>
+</tr>
+<tr>
+<td>3V3_S / GNSS bias</td>
+<td>P1.02 / <code>WB_IO2</code> (34)</td>
+<td>RAK5860 DS: “3V3_S is controlled by IO2 of WisBlock (P1.02 of NRF52840)” and must be HIGH for the active GNSS antenna. <a href="https://docs.rakwireless.com/product-categories/wisblock/rak19007/datasheet/">RAK19007 DS</a>: IO2=1 turns 3V3_S on. <code>variant.h:45</code>. Held LOW except during <code>lte gps</code>.</td>
+<td><strong>VERIFIED</strong> (doc + code)</td>
+</tr>
+<tr>
+<td>WIS_DISABLE</td>
+<td>P0.21 / <code>WB_IO3</code> (21)</td>
+<td>RAK5860 pin 31 WIS_DISABLE. Zephyr IO pin 31 = IO3 = P0.21. <code>variant.h:46</code>. Not driven (Hi-Z). Function (RF mute vs something else) is not described in the DS comment table.</td>
+<td>Pin <strong>VERIFIED</strong>. Function <strong>UNVERIFIED</strong></td>
+</tr>
+<tr>
+<td>WIS_RI</td>
+<td>P0.24 / <code>WB_I2C2_SDA</code> (24)</td>
+<td>RAK5860 pin 35 WIS_RI. Zephyr IO pin 35 = I2C2_SDA = P0.24. <code>variant.h:55</code>. Used only if SMS is compiled in. Polarity (active-low) is a guess.</td>
+<td>Pin <strong>VERIFIED</strong> (connector numbers). Polarity <strong>UNVERIFIED</strong></td>
+</tr>
+<tr>
+<td>Battery ADC</td>
+<td>P0.05 / <code>PIN_VBAT_READ</code></td>
+<td><code>variant.h</code> PIN_A0=5, <code>RAK4631Board::getBattMilliVolts()</code>.</td>
+<td><strong>VERIFIED</strong> (code)</td>
+</tr>
+</tbody>
+</table>
+<p>SX1262 uses Arduino 37–47 (<code>SX126X_POWER_EN</code>, NSS, DIO1, BUSY, SPI). No overlap with IO1/IO2/UART1. LEDs are P1.03/P1.04. <code>initVariant()</code> only touches LEDs. <code>RAK4631Board::begin()</code> does not drive IO1/IO2 (the IO2-high constructor is <code>#ifdef ETHERNET_ENABLED</code> only). <code>PIN_GPS_1PPS</code> is 17 (same as IO1); GPS is compiled out (<code>-UENV_INCLUDE_GPS</code>).</p>
+<hr />
+<h2 id="at-commands-used">AT commands used</h2>
+<table>
+<thead>
+<tr>
+<th>Command</th>
+<th>Where</th>
+<th>Status</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>AT</code>, <code>ATE0</code>, <code>AT+CFUN=1</code>, <code>AT+CPIN?</code></td>
+<td>bring-up / <code>lte test</code></td>
+<td>Quectel / RAK. No-SIM: <code>+CME ERROR: 10</code> / NOT INSERTED → abort check-in immediately (no 180 s registration hunt).</td>
+</tr>
+<tr>
+<td><code>ATI</code>, <code>AT+QGMR</code>, <code>AT+GSN</code></td>
+<td><code>lte test</code></td>
+<td>Quectel identification / IMEI.</td>
+</tr>
+<tr>
+<td><code>AT+QCFG="iotopmode"</code>, <code>"band"</code>, <code>"nwscanseq"</code></td>
+<td><code>lte test</code> (query)</td>
+<td>Quectel. Check-in still <em>sets</em> Cat-M1 scan as before.</td>
+</tr>
+<tr>
+<td><code>AT+CFUN?</code>, <code>AT+CSQ</code>, <code>AT+QCSQ</code></td>
+<td>test / check-in</td>
+<td>Quectel.</td>
+</tr>
+<tr>
+<td><code>AT+COPS=?</code></td>
+<td><code>lte test scan</code> only, ~180 s</td>
+<td>Needs RF. No-SIM may error.</td>
+</tr>
+<tr>
+<td><code>AT+CMEE=2</code>, <code>AT+QGPSCFG="outport","none"</code>, <code>"priority",0</code>; <code>AT+QGPS=1</code> (up to 5 tries); <code>AT+QGPSLOC=2</code> for 5 min; <code>AT+QGPSEND</code></td>
+<td><code>lte gps</code></td>
+<td>Quectel GNSS. CME 504 / session ongoing = already on. CME 516 = not fixed yet. CME 505 restarts QGPS.</td>
+</tr>
+<tr>
+<td><code>AT+QPOWD=1</code> then <code>POWERED DOWN</code></td>
+<td>every session end</td>
+<td>RAK DS / Quectel. Fallback PWRKEY off pulse.</td>
+</tr>
+<tr>
+<td>HTTPS / SSL set</td>
+<td>check-in</td>
+<td><strong><code>seclevel</code> 0</strong> — TLS cert check OFF (bench). <code>QHTTPGET</code> argument order still a guess.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="firmware-ota-no-extra-flash">Firmware OTA (no extra flash)</h2>
+<p>The LTE image compiles this path (<code>-D LTE_OTA=1</code>, board name <code>RAK_4631_repeater_lte</code>). RAM is 256 KB and the app is about 487 KB, so the image is not staged in RAM. The BG77 keeps it in <code>UFS:ota.bin</code>. The nRF verifies it, then a RAM-resident flasher streams it page by page into internal flash.</p>
+<p>Placeholder (nothing is fetched until you set a real host):</p>
+<pre><code>set lte.ota.url https://&lt;your-host&gt;/rak-lte/manifest.txt
+</code></pre>
+<h3 id="manifest">Manifest</h3>
+<p>Key=value lines, <code>#</code> comments, LF or CRLF. Unknown keys are ignored. Required:</p>
+<pre><code>board=RAK_4631_repeater_lte
+version=&lt;string, 1..31 chars&gt;
+build=&lt;git short sha&gt;
+size=&lt;decimal bytes&gt;
+sha256=&lt;64 lowercase hex&gt;
+url=&lt;https url of the raw app .bin&gt;
+sig=&lt;128 lowercase hex&gt;
+</code></pre>
+<p><code>sig</code> is optional in the file format and required by <code>lte update check</code> and <code>lte update start</code>. <code>board</code> must match the compiled env. <code>4096 &lt; size &lt;= 0xC7000</code>. The signature is not over the raw file bytes. Firmware and <code>make-ota-manifest.py</code> both sign this canonical message, built from the parsed fields (order, comments, whitespace, and CRLF do not matter):</p>
+<pre><code>rak-lte-ota-v1
+board=&lt;board&gt;
+version=&lt;version&gt;
+build=&lt;build&gt;
+size=&lt;decimal&gt;
+sha256=&lt;64 lowercase hex&gt;
+url=&lt;url&gt;
+</code></pre>
+<p>Each line ends with <code>\n</code>. The <code>sig=</code> line is not part of the message. Any change to a signed field changes the message.</p>
+<p>Generate a key once, sign each image, publish the public key to the repeater:</p>
+<pre><code class="language-sh">python3 tools/rak-lte/ota-keygen.py --out ota-key
+# prints the public key and the two paths. The seed stays in ota-key.key (mode 0600).
+
+python3 tools/rak-lte/make-ota-manifest.py firmware.bin \
+  --version 0.2.0 --build abcdef1 \
+  --url https://&lt;your-host&gt;/rak-lte/firmware.bin \
+  --key ota-key.key \
+  -o manifest.txt
+
+python3 tools/rak-lte/make-ota-manifest.py manifest.txt --verify ota-key.pub
+</code></pre>
+<p><code>firmware.bin</code> is the PlatformIO app image (vector table at byte 0, not a full-chip dump). The script checks the stack pointer, the reset vector, and the size, and prints the lowercase SHA-256. It never prints the seed. Without <code>--key</code> the manifest is unsigned, which the device will reject once a pubkey is required.</p>
+<p>On the repeater (admin, USB or remote): <code>set lte.ota.pubkey &lt;64 hex&gt;</code>. <code>get lte.ota.pubkey</code> shows only the first 8 hex digits. <code>set lte.ota.pubkey -</code> clears it. Old <code>/lte.cfg</code> files with no <code>ota_pub</code> line still load; the key stays unset.</p>
+<h3 id="flow">Flow</h3>
+<ol>
+<li><code>lte update check</code> and <code>lte update start</code> refuse immediately with <code>Err - set lte.ota.pubkey</code> when no key is stored, before they look at the URL. With a key, check powers the modem the same way a check-in does and HTTPS GETs the manifest (at most 1 KB) into RAM. The signature over the stored manifest is checked before anything else: a missing or bad signature is <code>update: err sig</code> (status and <code>lte last</code>). The immediate command reply stays <code>OK checking - read: lte update status</code>. Only after the signature verifies does it hash the running app from <code>0x26000</code> for <code>size</code> bytes. Result, also in <code>lte last</code>: <code>update: current &lt;ver&gt; (&lt;build&gt;)</code>, <code>update: available &lt;ver&gt; &lt;build&gt; &lt;size&gt;</code>, or <code>update: err &lt;reason&gt;</code>. Whether the image is current is the SHA-256 of those flash bytes compared to the manifest <code>sha256</code>. The manifest <code>build</code> is only a label: a firmware built from the commit before it is committed embeds the parent sha, so the ids can match while the bytes differ.</li>
+<li><code>lte update start</code> runs that check again, then refuses unless the battery is at least <code>lte.ota.minv</code>, an update is available, and preflight passes. It deletes any old <code>UFS:ota.bin</code>, downloads the bin, checks <code>AT+QFLST</code> size, and verifies the file SHA-256. Immediately before the flasher it checks the signature again, over the stored manifest, with the public key currently in RAM, and requires that manifest hash to equal the file hash. A cleared key or a bad signature aborts with <code>update: err sig</code> and deletes the file. A SHA mismatch deletes the file and reports <code>update: err sha mismatch</code>.</li>
+<li><code>lte update status</code> is one line: phase (<code>idle</code>, <code>checking</code>, <code>downloading</code>, <code>verifying N%</code>, <code>ready</code>, <code>flashing</code>, <code>done</code>, <code>err</code>), the last result, manifest version and size when known, the previous reboot's flasher record (<code>last flash: ok 487116B</code>, <code>last flash: dryrun fail p37 -&gt; old app kept</code>, or <code>last flash: none</code>), and <code>pub=set</code> or <code>pub=none</code>.</li>
+<li><code>lte update abort</code> works until the CPU enters the flasher. <code>lte abort</code> and <code>lte off</code> do the same. After the jump the CLI is not running.</li>
+<li><code>lte update clear</code> deletes <code>UFS:ota.bin</code> and <code>UFS:ota.sha</code>.</li>
+</ol>
+<p>A successful flash does not power the modem on the next boot (that would race the 60 s check-in and cost battery). <code>UFS:ota.bin</code> is deleted at the start of the next <code>lte update check</code> or <code>lte update start</code> only. <code>lte update local</code> does not delete it, so a bench file can be flashed again. <code>lte update clear</code> always deletes both names.</p>
+<h3 id="preflight">Preflight</h3>
+<p>Refused before the download and again before the flash:</p>
+<ul>
+<li><code>NRF_UICR-&gt;NRFFW[0]</code> must be <code>0xF4000</code> (<code>Err - uicr bootloader</code>).</li>
+<li>Image size in range. First word (SP) inside RAM and 4-aligned. Second word (reset) odd and inside the image.</li>
+<li>Bootloader settings at <code>0xFF000</code>, plus the ACL write-disable bit:</li>
+<li><code>bank_0 == 0x0001</code> and <code>bank_0_crc == 0</code> (UF2): leave the settings page alone.</li>
+<li>Settings page not ACL-protected: the flasher rewrites <code>bank_0=0x0001</code>, <code>bank_0_crc</code> = Nordic CRC-16 of the new image, <code>bank_0_size</code> = new size. The rest of the 4 KB page is copied unchanged. A computed CRC of 0 is refused (<code>update: err crc16 is 0</code>) because the bootloader treats 0 as "do not check".</li>
+<li>ACL-protected and <code>bank_0 == 0xFFFF</code>: allowed. Only bootloader 0.11.0+ (Feb 2026) write-protects this page, and that bootloader also accepts a plausible vector table when <code>bank_0</code> is <code>0xFFFF</code>. The page is left alone.</li>
+<li>ACL-protected and (<code>bank_0_crc != 0</code> or <code>bank_0</code> is neither <code>0x0001</code> nor <code>0xFFFF</code>): <code>Err - bootloader locks settings; flash once by UF2 to enable OTA</code>. ACL cannot be undone until reset, so one UF2 drag-drop (which stores CRC 0) is the remedy.</li>
+<li>Any ACL region with write-disable overlapping the app (<code>0x26000..0xED000</code>) is <code>Err - acl locks app flash</code>.</li>
+</ul>
+<h3 id="verify-then-the-flasher">Verify, then the flasher</h3>
+<p>Verify runs in the normal app. It opens the UFS file read-only and reads 4096-byte <code>AT+QFREAD</code> chunks. The UART ring is 64 bytes, so each chunk is spun to completion (LoRa stalls for that chunk, not for the whole download). One pass computes SHA-256, the Nordic CRC-16, and a CRC-32 (IEEE, poly <code>0xEDB88320</code>) of each 4096-byte page. The table is at most 199 entries. A framing error retries up to 3 times.</p>
+<p>The flasher (<code>OtaFlasher.cpp</code>) then:</p>
+<ol>
+<li>Sleeps the LoRa radio, unmounts LittleFS, drains the modem UART, stops USB, disables the SoftDevice if it is on, masks every IRQ, stops UARTE0, starts the crystal, and copies every constant into a RAM struct.</li>
+<li>Jumps to code in <code>.data.ota_ram</code> (startup copies <code>.data*</code> into RAM). That code calls nothing in the app flash: no libc, no jump tables, no string literals. <code>tools/rak-lte/check-ota-ram.py</code> fails the build image if a branch or a literal pool word points at <code>0x26000..0xED000</code>, or if <code>g_ota_persist</code> is outside <code>0x20006000..0x20006020</code>.</li>
+<li>Dry-run: read and CRC-check every page, no flash writes. A failure records <code>dryrun fail pN</code> and resets. The old app is untouched.</li>
+<li>Point of no return, in order: erase app page 0 (vectors become <code>0xFFFFFFFF</code>, so the bootloader treats the app as absent); rewrite the settings page only when preflight said so; write pages 1..N-1 with a read-back and up to 3 erase/rewrite tries; erase leftover pages of a longer old image, never at or past <code>0xED000</code>; read page 0 again and write it last, highest word first, so the stack pointer at <code>0x26000</code> is the last word stored; record <code>ok &lt;size&gt;</code>; reset.</li>
+<li>Erase and program only touch page-aligned addresses in <code>0x26000..0xED000</code>, or exactly <code>0xFF000</code> when a settings rewrite was requested. Anything else records a guard error and resets.</li>
+<li>If a page read keeps failing after page 0 is erased, the flasher retries for a bounded stretch (40 rounds of 8 tries, on the order of several minutes; there is no SysTick) and then resets. The app is absent, so the bootloader stays in DFU. Recover with a double-tap reset and a UF2, or a <code>.zip</code> over USB. A half-written app cannot run: the vector table is written last, and when the settings page is writable the CRC-16 also has to match.</li>
+<li>Before every reset the RAM code sends <code>AT+QPOWD=1</code>. A system reset does not power the BG77 off, and the next boot's PWRKEY pulse would toggle it off.</li>
+</ol>
+<h3 id="bench-test-without-a-sim">Bench test without a SIM</h3>
+<p><code>lte update local</code> and <code>lte ufs</code> talk AT only. They do not register or open a socket.</p>
+<pre><code class="language-sh">python3 tools/rak-lte/ota-local-test.py --port /dev/ttyACM0 \
+  --bin mc/.pio/build/RAK_4631_repeater_lte/firmware.bin
+</code></pre>
+<p><code>--no-flash</code> stops after the upload. The script removes <code>ota.bin</code>, uploads it with <code>lte ufs put</code> (1024-byte blocks waiting for <code>A</code>, or 256-byte writes if the modem rejects ack mode), checks the size, and warns if the Quectel XOR-16 does not match the local guess. Commands are CR only. A stray <code>Unknown command</code> from an empty line is ignored. It then sends <code>lte update local &lt;sha256&gt;</code>. <code>Err - lte busy</code> is retried every 2 s for about 30 s, which covers the modem hold or an AT session that is still releasing. The script follows <code>lte update status</code> until <code>done</code>, an error, or the flasher drops the USB port. After the port vanishes it polls any <code>/dev/ttyACM*</code> for up to 10 minutes (the number often changes, <code>ttyACM0</code> to <code>ttyACM1</code>), sends <code>lte update status</code> again, prints that line, and stops. <code>lte update local</code> is serial only and does not check a signature: there is no manifest on this path.</p>
+<p><code>lte ufs put</code> is blocking and serial-only. After <code>ufs: CONNECT</code> do not type on that port until <code>ufs: done &lt;size&gt; &lt;xor16hex&gt;</code>. The checksum is hex with no <code>0x</code> prefix (<code>+QFUPL: 487780,ea26</code>). A good upload leaves the modem on for 180 s (<code>lte status</code> shows <code>run=hold</code>) so the next command does not pulse PWRKEY. An idle <code>lte at</code> session is released the same way, modem left on, when the next <code>lte update</code> or <code>lte ufs</code> command needs it. A test, a GPS poll, an AT command still in flight, or a running OTA job still returns <code>Err - lte busy</code>.</p>
+<h3 id="ranked-risks">Ranked risks</h3>
+<ol>
+<li>Power loss after page 0 is erased and before the new vectors are written leaves no bootable app. USB DFU (double-tap + UF2, or a <code>.zip</code>) is the recovery. This is the design, and it is still the highest operational risk.</li>
+<li>A UF2-flashed unit keeps <code>bank_0_crc == 0</code>, so the bootloader does not CRC the new image. A torn write that still has a plausible vector table could boot. Images flashed by a <code>.zip</code> DFU get a real CRC when the settings page is writable.</li>
+<li>Bootloader 0.11+ ACL-locks the settings page. If <code>bank_0_crc</code> is already non-zero, OTA refuses until one UF2 flash. ACL cannot be cleared without a reset.</li>
+<li><code>AT+QHTTPGET=300</code> / <code>AT+QHTTPREADFILE</code> timeout 300 is a guess (80 s is tight for ~500 KB on LTE-M). An immediate <code>ERROR</code> retries with 80. A timeout still fails the update; the old app is unchanged until the flasher erases page 0.</li>
+<li>The QFUPL XOR-16 used by <code>ota-local-test.py</code> is a guess. The script warns and still trusts the size and the later SHA-256.</li>
+<li>Ack mode (<code>A</code> every 1024 bytes) is what the BG77 documents for <code>AT+QFUPL</code> with the fourth argument 1. If that form returns <code>ERROR</code>, the firmware retries the 3-argument form and prints <code>ufs: CONNECT noack</code>. A short final block is not acked.</li>
+<li>If <code>AT+QPOWD</code> fails, the reset still happens. The next boot's power-on pulse can toggle the modem off; <code>lte test</code> or another command turns it back on.</li>
+<li>Each verify chunk spins the CPU, so LoRa is late for a few hundred milliseconds per page. The multi-minute HTTPS download does not spin; the modem writes UFS itself.</li>
+<li>The 180 s modem hold after <code>lte ufs put</code> draws BG77 current until <code>lte update local</code>, <code>lte off</code>, or the hold expires.</li>
+<li>TLS certificate check stays off (<code>seclevel</code> 0), same as check-in. The modem will complete TLS with any peer. The manifest and the image are authenticated by the ed25519 signature (<code>sig=</code>) over the canonical fields, checked before the download and again immediately before the flasher. SHA-256 still decides whether the running image is already that build.</li>
+</ol>
+<h3 id="what-the-signature-does">What the signature does</h3>
+<p>Signing stops a forged or edited manifest, and a swapped image, on a link whose TLS certificate is not checked. The device will not report an update or enter the flasher for a download unless <code>sig</code> verifies with <code>lte.ota.pubkey</code> and the file hash matches the signed <code>sha256</code>.</p>
+<p>It does not add rollback protection. <code>lte update</code> offers an update when the running image hash differs from the signed hash, so an older signed build can be installed on purpose, and a replayed older signed manifest is accepted if the device is told to fetch it. There is no minimum version. A compromised seed is rotated with <code>set lte.ota.pubkey</code> (and by publishing only manifests signed by the new key). The bench path <code>lte update local</code> skips the signature; it is refused over the mesh (<code>Err - serial only</code>).</p>
+<h3 id="bench-fixes-v119-lte">Bench fixes (v1.19 LTE)</h3>
+<ol>
+<li><code>lte ufs put</code> parsed <code>+QFUPL: 487780,ea26</code> as a decimal checksum, so <code>ea26</code> became <code>ufs: err parse</code>. The XOR-16 field is hex.</li>
+<li><code>lte ufs ls</code> stored the head <code>ufs: listed</code> and an empty body, because the <code>+QFLST</code> lines were copied and then cleared when the job finished. The listing is copied after that. <code>lte at AT+QFLST="UFS:*"</code> was already fine.</li>
+<li><code>lte update local</code> returned <code>Err - lte busy</code> right after <code>lte at</code> while <code>lte status</code> showed <code>run=-</code>. Status and the busy check now share one word. <code>run=hold</code> while the modem is held on. An idle AT session, or a hold that is no longer needed, is released without powering the modem off so the next OTA command can use it.</li>
+</ol>
+<h2 id="build-id">Build id</h2>
+<p><code>variants/rak4631/build_id.py</code> runs only for <code>RAK_4631_repeater_lte</code>. It passes <code>-D FORK_BUILD_ID=\"&lt;id&gt;\"</code>, where <code>&lt;id&gt;</code> is <code>git rev-parse --short=8 HEAD</code>, with <code>-dirty</code> when tracked files are dirty, or <code>unknown</code> when git does not answer. <code>lte ver</code> prints that id. The plain <code>ver</code> command appends <code>build &lt;id&gt;</code> on this env when the reply still fits in 159 characters. Upstream <code>FIRMWARE_VERSION</code> stays <code>v1.19.0</code>.</p>
+<h2 id="build">Build</h2>
+<p>From the repo root:</p>
+<pre><code class="language-sh">/workspace/piovenv/bin/pio run -e RAK_4631_repeater
+/workspace/piovenv/bin/pio run -e RAK_4631_repeater_lte
+# SMS/eDRX proof only (do not ship):
+PLATFORMIO_BUILD_FLAGS='-DLTE_SMS_ENABLE=1' /workspace/piovenv/bin/pio run -e RAK_4631_repeater_lte
+</code></pre>
+<p>nRF52 UF2 (same as <code>build.sh</code>):</p>
+<pre><code class="language-sh">python3 bin/uf2conv/uf2conv.py .pio/build/RAK_4631_repeater_lte/firmware.hex -c -o &lt;out&gt;.uf2 -f 0xADA52840
+</code></pre>
+<p>Linker: the LTE env uses <code>boards/nrf52840_s140_v6_ota.ld</code>. Flash origin stays <code>0x26000</code> (this board JSON still names SoftDevice S140 6.1.1, which is the address the RAK4631 Adafruit bootloader expects). RAM origin is <code>0x20006020</code> so a 32-byte NOLOAD <code>PERSISTENT_RAM</code> at <code>0x20006000</code> can hold the OTA result across <code>NVIC_SystemReset</code>. Other RAK envs keep the stock linker script. The bootloader's RAM starts at <code>0x20008000</code>.</p>
+<p>OTA (no extra flash, in this firmware): the section above. The RAK15001 plan is still only a proposal: <a href="OTA-OPTIONS/">OTA-OPTIONS.md</a>.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["content.action.edit", "content.code.copy", "search.highlight", "search.suggest"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>
