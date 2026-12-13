@@ -13,6 +13,7 @@ protected:
   struct ActiveSensor {
     void    (*query)(uint8_t channel, uint8_t sub_channel, CayenneLPP& telemetry);
     uint8_t   sub_channel;
+    const char* name;
   };
 
   ActiveSensor _active_sensors[MAX_ACTIVE_SENSORS];
@@ -38,6 +39,9 @@ public:
   EnvironmentSensorManager(){};
   #endif
   bool begin() override;
+  // Diagnostics for the "i2c scan" / "i2c sensors" CLI. Both write one line into out.
+  void formatI2CScan(char* out, size_t cap);
+  void formatActiveSensors(char* out, size_t cap);
   bool querySensors(uint8_t requester_permissions, CayenneLPP& telemetry) override;
   #if ENV_INCLUDE_GPS || defined(ENV_INCLUDE_BME680_BSEC)
   void loop() override;

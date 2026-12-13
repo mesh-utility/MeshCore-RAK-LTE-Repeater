@@ -1429,6 +1429,13 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
       Serial.printf("\n");
     }
     reply[0] = 0;
+#ifdef LTE_CHECKIN
+  } else if (strcmp(command, "i2c scan") == 0) {
+    // Read-only bus probe of the telemetry I2C bus (0x08-0x77), plus Bosch chip id at 0x76/0x77.
+    sensors.formatI2CScan(reply, 150);
+  } else if (strcmp(command, "i2c sensors") == 0 || strcmp(command, "sensors") == 0) {
+    sensors.formatActiveSensors(reply, 150);
+#endif
   } else if (memcmp(command, "discover.neighbors", 18) == 0) {
     const char* sub = command + 18;
     while (*sub == ' ') sub++;

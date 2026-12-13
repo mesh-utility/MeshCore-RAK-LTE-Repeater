@@ -453,6 +453,10 @@ static void bsec_save_state() {
 static uint8_t init_bme680_bsec(TwoWire* wire, uint8_t addr) {
   bsec_iaq.begin(addr, *wire);
   if (bsec_iaq.bsecStatus != BSEC_OK) return 0;
+  // bsecStatus only covers the BSEC library. A BME280/BMP280 at the same
+  // address fails bme68x_init (chip id != 0x61) but leaves bsecStatus OK,
+  // so without this check the BSEC entry claimed a BME280 and it never reported.
+  if (bsec_iaq.bme68xStatus != BME68X_OK) return 0;
 
   bsec_iaq.setConfig(bsec_config_iaq);
   if (bsec_iaq.bsecStatus != BSEC_OK) return 0;
@@ -620,7 +624,7 @@ bool EnvironmentSensorManager::begin() {
     MESH_DEBUG_PRINTLN("Found %s at address: %02X", def.name, def.address);
     detected[def.address] = false;  // consumed; later entries must not re-claim this device
     for (uint8_t sub = 0; sub < n && _active_sensor_count < MAX_ACTIVE_SENSORS; sub++) {
-      _active_sensors[_active_sensor_count++] = { def.query, sub };
+      _active_sensors[_active_sensor_count++] = { def.query, sub, def.name };
     }
   }
 
@@ -769,3 +773,76 @@ void EnvironmentSensorManager::loop() {
   #endif  // ENV_INCLUDE_BME680_BSEC
 }
 #endif // ENV_INCLUDE_GPS || ENV_INCLUDE_BME680_BSEC
+
+// ============================================================
+// CLI diagnostics
+// ============================================================
+
+static int readI2CReg8(TwoWire* wire, uint8_t addr, uint8_t reg) {
+  wire->beginTransmission(addr);
+  wire->write(reg);
+  if (wire->endTransmission(false) != 0) return -1;
+  if (wire->requestFrom(addr, (uint8_t)1) != 1) return -1;
+  return wire->available() ? wire->read() : -1;
+}
+
+static const char* boschChipName(int id) {
+  switch (id) {
+    case 0x60: return "BME280";
+    case 0x58: return "BMP280";
+    case 0x56: case 0x57: return "BMP280s";
+    case 0x61: return "BME680";
+    case 0x55: return "BMP180";
+    default: return "?";
+  }
+}
+
+void EnvironmentSensorManager::formatI2CScan(char* out, size_t cap) {
+  if (!out || cap < 16) return;
+  TwoWire* wire = TELEM_WIRE;
+  size_t w = (size_t)snprintf(out, cap, "i2c:");
+  int found = 0;
+  for (uint8_t addr = 0x08; addr < 0x78; addr++) {
+    wire->beginTransmission(addr);
+    if (wire->endTransmission() != 0) continue;
+    found++;
+    char item[40];
+    if (addr == 0x76 || addr == 0x77) {
+      int id = readI2CReg8(wire, addr, 0xD0);
+      if (id >= 0) snprintf(item, sizeof(item), " 0x%02X(id=0x%02X %s)", addr, id, boschChipName(id));
+      else snprintf(item, sizeof(item), " 0x%02X(id=err)", addr);
+    } else {
+      snprintf(item, sizeof(item), " 0x%02X", addr);
+    }
+    size_t il = strlen(item);
+    if (w + il + 5 >= cap) {
+      if (w + 5 < cap) { memcpy(out + w, " ...", 5); }
+      return;
+    }
+    memcpy(out + w, item, il + 1);
+    w += il;
+  }
+  if (found == 0 && w + 6 < cap) memcpy(out + w, " none", 6);
+}
+
+void EnvironmentSensorManager::formatActiveSensors(char* out, size_t cap) {
+  if (!out || cap < 16) return;
+  size_t w = (size_t)snprintf(out, cap, "sensors:");
+  const char* last = nullptr;
+  int shown = 0;
+  for (int i = 0; i < _active_sensor_count; i++) {
+    const char* n = _active_sensors[i].name ? _active_sensors[i].name : "?";
+    if (last && strcmp(last, n) == 0) continue;  // multi-channel sensors list once
+    last = n;
+    size_t nl = strlen(n);
+    if (w + nl + 6 >= cap) {
+      if (w + 5 < cap) memcpy(out + w, " ...", 5);
+      return;
+    }
+    out[w++] = ' ';
+    memcpy(out + w, n, nl + 1);
+    w += nl;
+    shown++;
+  }
+  if (shown == 0 && w + 6 < cap) memcpy(out + w, " none", 6);
+}
