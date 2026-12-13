@@ -4,6 +4,8 @@ Firmware for a MeshCore LoRa repeater built on the **RAK4631** (nRF52840 + SX126
 
 This repo is only the RAK4631 + RAK5860 repeater. It has no companion, room server, sensor or other-board firmware.
 
+**Easiest first flash:** open [flasher.mesh-utility.org](https://flasher.mesh-utility.org) in desktop Chrome or Edge, plug the RAK4631 in over USB and follow the steps. The page checks the firmware's SHA-256 before it writes anything and lists the hardware you need. You only flash over USB once: after that, updates go over LTE.
+
 ## What it does
 
 - **LTE check-ins.** The modem wakes on a timer (default every hour), posts a status JSON to a server you run over HTTPS, and powers off again. The server can reply with remote CLI commands.
@@ -50,6 +52,8 @@ The default LTE server URL, device id and key in `variants/rak4631/platformio.in
 
 ## Flashing
 
+The easiest way is the web flasher at [flasher.mesh-utility.org](https://flasher.mesh-utility.org) (desktop Chrome or Edge, USB). It does the 1200-baud reset and the serial DFU for you, and can set the name, radio, admin password, APN and OTA signing key afterwards. Manual options:
+
 - **UF2:** double-tap reset to get the `RAK4631` USB drive, then copy the `.uf2` onto it.
 - **DFU over USB serial:** put the board in DFU mode (open the port at 1200 baud, or double-tap reset), then:
 
@@ -59,7 +63,7 @@ The default LTE server URL, device id and key in `variants/rak4631/platformio.in
 
 The build ships with the upstream default admin password. Change it right after the first flash with \`password <new_password>\`.
 
-Settings are kept across flashes. After the first flash, updates can go over LTE once you have set an OTA signing key and manifest URL.
+Settings are kept across flashes. The USB flash is only needed once (or for recovery). After the first flash, updates go over LTE once you have set an OTA signing key and manifest URL.
 
 ## Commands
 
