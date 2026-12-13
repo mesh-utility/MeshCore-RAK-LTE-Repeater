@@ -1,3 +1,57 @@
+# MeshCore RAK LTE Repeater
+
+MeshCore repeater firmware for the **RAK4631 + RAK5860 (Quectel BG77) LTE** combo. It is built on upstream [MeshCore](https://github.com/meshcore-dev/MeshCore) v1.19.0 and adds an LTE side channel to a normal LoRa repeater:
+
+- periodic LTE check-ins to a server you run, with remote admin commands
+- firmware OTA over LTE, with ed25519-signed manifests
+- GPS auto-location from the BG77 GNSS. The exact fix goes over LTE and to authenticated admins only. Mesh adverts carry a coarse grid cell.
+- admin-only LTE status in the MeshCore telemetry reply
+- power saving on by default, with the modem off between sessions
+
+This repo is RAK only. The LilyGo T-SIM build lives in a separate repo.
+
+## Hardware
+
+- RAK4631 core (nRF52840 + SX1262)
+- RAK5860 LTE-M/NB-IoT + GNSS module (Quectel BG77) in the IO slot
+- RAK19007 base board, with LoRa, LTE and GNSS antennas and a LiPo battery
+- a SIM with an LTE-M or NB-IoT data plan
+
+## Build
+
+PlatformIO env: `RAK_4631_repeater_lte`
+
+```
+pio run -e RAK_4631_repeater_lte
+```
+
+The output is in `.pio/build/RAK_4631_repeater_lte/`: `firmware.zip` (DFU package), `firmware.hex` and `firmware.elf`. To make a UF2:
+
+```
+python3 bin/uf2conv/uf2conv.py .pio/build/RAK_4631_repeater_lte/firmware.hex -c -o firmware.uf2 -f 0xADA52840
+```
+
+## Flashing
+
+- **UF2:** double-tap reset to get the `RAK4631` USB drive, then copy the `.uf2` onto it.
+- **DFU over USB serial:** put the board in DFU mode (open the port at 1200 baud, or double-tap reset), then:
+
+  ```
+  adafruit-nrfutil --verbose dfu serial --package firmware.zip -p <serial-port> -b 115200 --singlebank
+  ```
+
+Settings are kept across flashes. Later updates can go over LTE once a signing key and server are set up.
+
+## Documentation
+
+All the RAK LTE details are in [docs/rak-lte/README.md](docs/rak-lte/README.md): the CLI, the check-in format, location privacy, the telemetry channel map, OTA signing, the pin map and the build notes.
+
+## Credits and license
+
+Based on [MeshCore](https://github.com/meshcore-dev/MeshCore) by the MeshCore developers, under the same license (see [license.txt](license.txt)). The upstream README follows.
+
+---
+
 ## About MeshCore
 
 MeshCore is a lightweight, portable C++ library that enables multi-hop packet routing for embedded projects using LoRa and other packet radios. It is designed for developers who want to create resilient, decentralized communication networks that work without the internet.
