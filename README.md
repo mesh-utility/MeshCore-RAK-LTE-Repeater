@@ -65,6 +65,32 @@ The build ships with the upstream default admin password. Change it right after 
 
 Settings are kept across flashes. The USB flash is only needed once (or for recovery). After the first flash, LTE updates use the built-in public key and the beta manifest URL. `set lte.ota.url` and `set lte.ota.pubkey` are overrides. `set lte.ota.url -` and `set lte.ota.pubkey default` return to those built-ins. `set lte.ota.pubkey none` is refused: verification stays on.
 
+## Manual setup (no web flasher)
+
+Use this on a phone, in Firefox or Safari, or on any computer where the [web flasher](https://flasher.mesh-utility.org) cannot open the USB port.
+
+1. **Put the firmware on the board.** Plug the repeater into a computer by USB and press its reset button twice quickly. A USB drive named `RAK4631` appears. Download the [`.uf2` file](https://flasher.mesh-utility.org/firmware/rak4631-rak5860-lte/v1.0.0-beta.1-89ebde36/MeshCore-RAK-LTE-Repeater-RAK4631-v1.0.0-beta.1-89ebde36.uf2) and drag it onto that drive (or the latest from the [releases page](https://github.com/just-stuff-tm/MeshCore-RAK-LTE-Repeater/releases) once published). The board restarts by itself when the copy finishes.
+2. **Get an enrollment key.** Sign up or sign in at the [LTE Portal](https://lte-portal.mesh-utility.org), click **Add a repeater**, then **Create key**, and copy the key. Treat it like a password.
+3. **Type the setup commands.** Use any serial terminal at 115200 baud, the MeshCore web console, or the MeshCore app's remote admin (log in as admin). Send these one line at a time, using your own key and password:
+
+   ```
+   password <new admin password>
+   set lte.enroll <your key>
+   set lte.apn hologram
+   set lte.mode periodic
+   set lte.interval 3600
+   set lte.cmdpoll 60
+   set lte.loc hidden
+   reboot
+   ```
+
+   - `lte.interval` is how often the repeater checks in, in seconds (60 to 604800).
+   - `lte.cmdpoll` is optional. It sets how often the repeater asks for instant commands: 15 to 3600 seconds, or 0 for off. The default is 60.
+   - `lte.loc` is optional: `hidden` (the default, keeps the location off the portal), `coarse` or `precise`.
+   - The key is write-only. `get lte.enroll` only prints `set` or `(none)`.
+   - `lte.url` and `lte.tls` can only be changed over USB serial, and you do not need either of them for this.
+4. **Check the portal.** After the reboot the repeater checks in, uses the key once to sign itself up, and then appears under **Repeaters** in the portal.
+
 ## Commands
 
 Everything is on the USB serial console, and also over the mesh for a logged-in admin. A few to start with:
