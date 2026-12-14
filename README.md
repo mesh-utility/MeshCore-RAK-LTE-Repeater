@@ -28,9 +28,11 @@ Status: beta (`1.0.0-beta.1`). TLS certificate check is **on** by default. Signe
 | RAK16000 DC current sensor (INA219, 3 A) | Solar panel voltage and current, WisBlock version (optional) | IO slot, so only on a Dual IO base board (RAK19001 or RAK19011), since the RAK5860 uses the RAK19007's only IO slot | [RAK16000](https://store.rakwireless.com/products/rak16000) |
 | BME280 environment sensor | Temperature, humidity, pressure (optional) | Generic I2C breakout wired to J12 (3.3 V, GND, SDA, SCL) | Any BME280 breakout. The WisBlock alternative is the [RAK1906 (BME680)](https://store.rakwireless.com/products/rak1906-bme680-environment-sensor), which goes in a sensor slot |
 | LTE and GNSS antennas | Needed by the RAK5860 (MHF connectors) | RAK5860 | An LTE antenna and an active GPS antenna come with the RAK5860. For outdoor use there is an [LTE antenna](https://store.rakwireless.com/products/lte-antenna) (N-type) and an active [GPS antenna](https://store.rakwireless.com/products/gps-antenna-27db) (SMA). Both need an MHF pigtail adapter cable |
+| LoRa antenna, outdoor (ALFA AOA-915-5ACM, 915 MHz, N-male) | LoRa antenna for an outdoor repeater (US 902-928 MHz) | On the N-female end of the pigtail below | [ALFA AOA-915-5ACM](https://link.amazon/B0iLtoBQE) |
+| U.FL (IPEX) to N-female pigtail, 6 in | Connects the RAK4631's LoRa antenna connector to the N-type antenna | RAK4631 LoRa antenna connector | [N-type pigtail](https://link.amazon/B03OdlNzM) |
 | WisBlock Dual IO Base Board | Base board with 2 IO slots, for the RAK5860 plus another IO module such as the RAK16000 (optional) | n/a | [RAK19001](https://store.rakwireless.com/products/rak19001-wisblock-dual-io-base-board) or [RAK19011 (with power slot)](https://store.rakwireless.com/products/rak19011-dual-io-base-board-with-power-slot) |
 
-You also need a LoRa antenna, a LiPo battery and a SIM with an LTE-M or NB-IoT data plan.
+You also need a LiPo battery and a SIM with an LTE-M or NB-IoT data plan. Never power the board without a LoRa antenna connected.
 
 **Slots:** the RAK19007 has one Core slot, **one IO slot** and four sensor slots (A to D). The RAK5860 takes that single IO slot, so an IO-slot module such as the RAK16000 doesn't fit next to it. No WisBlock base board has three IO slots. The most is two, on the RAK19001 and RAK19011 Dual IO base boards, which also have six sensor slots (A to F). This firmware has only been tested on the RAK19007. The pin mapping on a dual IO board (which IO slot the RAK5860 uses) has not been checked yet.
 
