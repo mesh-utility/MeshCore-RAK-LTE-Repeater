@@ -3,13 +3,14 @@
 // /lte.cfg is text: one key=value per line, LF. There is no packed binary
 // record, so ignoring the old text-message keys does not shift a layout.
 //
-// Legacy keys sms_allow, sms_pass, sms_key, and sms_ctr are ignored on
-// load and are not written back. mode=sms loads as periodic. A save writes
-// mode as off or periodic only.
+// Legacy keys sms_allow, sms_pass, sms_key, sms_ctr, and cmdpoll are
+// ignored on load and are not written back. mode=sms loads as periodic.
+// A save writes mode as off or periodic only.
 //
-// loadCfg() in LteCheckin.cpp calls lteCfgLegacySmsKey and
-// lteCfgModeFromText, then applies GPS, TLS, and OTA keys and reads
-// LittleFS. That function is not host-compiled (Arduino / LittleFS).
+// loadCfg() in LteCheckin.cpp calls lteCfgLegacySmsKey,
+// lteCfgLegacyCmdPollKey, and lteCfgModeFromText, then applies GPS, TLS,
+// and OTA keys and reads LittleFS. That function is not host-compiled
+// (Arduino / LittleFS).
 // This header is the shared policy. lteCfgScan walks a blob with the same
 // mode and legacy-key rules, plus a few neighbor fields, so a host test
 // can show an old file still parses.
@@ -60,12 +61,9 @@ inline bool lteCfgParseU32(const char* s, uint32_t* out) {
   return true;
 }
 
-// Missing key -> 60. 0 stays off. 15..3600 stays. Anything else -> 60.
-inline uint32_t lteCfgCmdPollClamp(uint32_t v, bool saw) {
-  if (!saw) return 60;
-  if (v == 0) return 0;
-  if (v >= 15u && v <= 3600u) return v;
-  return 60;
+// Retired fast-poll interval. Ignored on load like sms_* and not written back.
+inline bool lteCfgLegacyCmdPollKey(const char* key) {
+  return key && strcmp(key, "cmdpoll") == 0;
 }
 
 struct LteCfgScan {
@@ -79,8 +77,6 @@ struct LteCfgScan {
   uint16_t minv;
   bool saw_minv;
   char enroll[68];
-  uint32_t cmdpoll;
-  bool saw_cmdpoll;
   char loc[12];
   bool saw_loc;
   int legacy_sms;
@@ -102,7 +98,6 @@ inline bool lteCfgScan(const char* text, LteCfgScan* out) {
   if (!text || !out) return false;
   memset(out, 0, sizeof(*out));
   out->mode = LteCfgMode::Periodic;
-  out->cmdpoll = 60;
   lteCfgCopyN(out->loc, sizeof(out->loc), "hidden", 6);
   const char* p = text;
   while (*p) {
@@ -124,6 +119,8 @@ inline bool lteCfgScan(const char* text, LteCfgScan* out) {
       size_t vn = len - kn - 1;
       if (lteCfgLegacySmsKey(key)) {
         out->legacy_sms++;
+      } else if (lteCfgLegacyCmdPollKey(key)) {
+        // retired fast command poll. Ignore. Dropped on the next save.
       } else if (strcmp(key, "mode") == 0) {
         char tmp[16];
         lteCfgCopyN(tmp, sizeof(tmp), val, vn);
@@ -148,14 +145,6 @@ inline bool lteCfgScan(const char* text, LteCfgScan* out) {
       } else if (strcmp(key, "enroll") == 0) {
         lteCfgCopyN(out->enroll, sizeof(out->enroll), val, vn);
         lteCfgStripCr(out->enroll);
-      } else if (strcmp(key, "cmdpoll") == 0) {
-        char tmp[24];
-        lteCfgCopyN(tmp, sizeof(tmp), val, vn);
-        lteCfgStripCr(tmp);
-        uint32_t raw = 0;
-        out->saw_cmdpoll = true;
-        if (!lteCfgParseU32(tmp, &raw)) out->cmdpoll = 60;
-        else out->cmdpoll = lteCfgCmdPollClamp(raw, true);
       } else if (strcmp(key, "loc") == 0) {
         char tmp[16];
         lteCfgCopyN(tmp, sizeof(tmp), val, vn);
@@ -173,8 +162,8 @@ inline bool lteCfgScan(const char* text, LteCfgScan* out) {
   return true;
 }
 
-// Scanner fields only. enroll is omitted when empty. cmdpoll and loc are always
-// written (loc is the canonical name). Legacy sms_* keys are not written.
+// Scanner fields only. enroll is omitted when empty. loc is always written
+// (canonical name). Legacy sms_* and cmdpoll keys are not written.
 // Returns the length, or -1 if it does not fit.
 inline int lteCfgFormat(const LteCfgScan* in, char* dst, size_t cap) {
   if (!in || !dst || cap == 0) return -1;
@@ -213,8 +202,7 @@ inline int lteCfgFormat(const LteCfgScan* in, char* dst, size_t cap) {
     if (m < 0 || (size_t)n + (size_t)m >= cap) return -1;
     n += m;
   }
-  m = snprintf(dst + n, cap - (size_t)n, "cmdpoll=%lu\nloc=%s\n", (unsigned long)in->cmdpoll,
-               in->loc[0] ? in->loc : "hidden");
+  m = snprintf(dst + n, cap - (size_t)n, "loc=%s\n", in->loc[0] ? in->loc : "hidden");
   if (m < 0 || (size_t)n + (size_t)m >= cap) return -1;
   n += m;
   return n;

@@ -76,6 +76,7 @@ int main() {
   expect("tls refused", !remoteCmdAllowed("cli set lte.tls off"));
   expect("enroll refused", !remoteCmdAllowed("cli set lte.enroll abcdefghijklmnopqrst"));
   expect("id refused", !remoteCmdAllowed("cli set lte.id ab12"));
+  // lte.cmdpoll was removed; still refused remotely because it is unknown.
   expect("cmdpoll refused", !remoteCmdAllowed("cli set lte.cmdpoll 60"));
   expect("loc refused", !remoteCmdAllowed("cli set lte.loc hidden"));
   expect("mode refused", !remoteCmdAllowed("cli set lte.mode off"));

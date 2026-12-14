@@ -8,7 +8,7 @@ This repo is only the RAK4631 + RAK5860 repeater. It has no companion, room serv
 
 ## What it does
 
-- **LTE check-ins.** The modem wakes on a timer (default every hour), posts a status JSON to a server you run over HTTPS, and powers off again. The server can reply with remote CLI commands.
+- **LTE check-ins.** The modem wakes on a timer (default every hour), posts a status JSON to a server you run over HTTPS, and powers off again. The server can reply with remote CLI commands. The repeater only talks to the server at its own check-in; there is no other scheduled contact.
 - **Signed OTA over LTE.** New firmware is fetched by the modem and flashed in place after an ed25519 signature check. There is no extra flash chip needed.
 - **GPS auto-location.** The BG77's GNSS gets a fix at boot and every 12 hours, and updates the position only if the node moved more than 200 m. The exact position goes over LTE and to authenticated mesh admins only. Mesh adverts carry the centre of a coarse grid cell (1 km by default), or nothing.
 - **Admin-only LTE telemetry.** A logged-in mesh admin who requests telemetry also gets LTE signal, modem state, time since the last check-in, failure count, a battery-low flag and the exact GPS fix on fixed channels 110 to 115. Guests and read-only logins get none of it, and a telemetry request never wakes the modem.
@@ -79,13 +79,11 @@ Use this on a phone, in Firefox or Safari, or on any computer where the [web fla
    set lte.apn hologram
    set lte.mode periodic
    set lte.interval 3600
-   set lte.cmdpoll 60
    set lte.loc hidden
    reboot
    ```
 
    - `lte.interval` is how often the repeater checks in, in seconds (60 to 604800).
-   - `lte.cmdpoll` is optional. It sets how often the repeater asks for instant commands: 15 to 3600 seconds, or 0 for off. The default is 60.
    - `lte.loc` is optional: `hidden` (the default, keeps the location off the portal), `coarse` or `precise`.
    - The key is write-only. `get lte.enroll` only prints `set` or `(none)`.
    - `lte.url` and `lte.tls` can only be changed over USB serial, and you do not need either of them for this.

@@ -1,6 +1,6 @@
 #pragma once
 
-// Remote command allowlist for portal check-in and fast-poll replies.
+// Remote command allowlist for portal check-in replies.
 // No Arduino types. Call this on the raw command text before the dispatcher.
 // Match is exact: case, spaces, and a trailing character all matter.
 // A false result is acked as "Err - not allowed remotely".

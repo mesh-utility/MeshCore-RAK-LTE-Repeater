@@ -89,11 +89,10 @@ int main() {
   expect("null rejected", !lteCfgScan(nullptr, &s) && !lteCfgScan("mode=off\n", nullptr));
 
   expect("defaults when new keys missing",
-         lteCfgScan("mode=off\n", &s) && !s.saw_cmdpoll && s.cmdpoll == 60u && !s.saw_loc &&
-             strcmp(s.loc, "hidden") == 0 && s.enroll[0] == 0);
-  expect("cmdpoll clamp", lteCfgCmdPollClamp(0, false) == 60u && lteCfgCmdPollClamp(0, true) == 0u &&
-                              lteCfgCmdPollClamp(15, true) == 15u && lteCfgCmdPollClamp(3600, true) == 3600u &&
-                              lteCfgCmdPollClamp(14, true) == 60u && lteCfgCmdPollClamp(3601, true) == 60u);
+         lteCfgScan("mode=off\n", &s) && !s.saw_loc && strcmp(s.loc, "hidden") == 0 && s.enroll[0] == 0);
+  expect("cmdpoll is a legacy ignored key",
+         lteCfgLegacyCmdPollKey("cmdpoll") && !lteCfgLegacyCmdPollKey("interval") &&
+             !lteCfgLegacyCmdPollKey(nullptr));
   const char* neu =
       "url=https://lte-portal.mesh-utility.org\n"
       "id=ab12-cd\n"
@@ -108,7 +107,6 @@ int main() {
       "foo=bar\n";
   expect("scan new", lteCfgScan(neu, &s));
   expect("new enroll kept", strcmp(s.enroll, "abcdefghijklmnopqrst") == 0);
-  expect("new cmdpoll", s.saw_cmdpoll && s.cmdpoll == 30u);
   expect("exact alias is precise", s.saw_loc && strcmp(s.loc, "precise") == 0);
   expect("sms still legacy", s.legacy_sms == 1);
   expect("foo still other", s.other == 1);
@@ -117,6 +115,7 @@ int main() {
   char roundb[800];
   expect("format", lteCfgFormat(&s, roundb, sizeof(roundb)) > 0);
   expect("format drops sms", strstr(roundb, "sms_") == nullptr && strstr(roundb, "foo=") == nullptr);
+  expect("format drops cmdpoll", strstr(roundb, "cmdpoll") == nullptr);
   expect("format keeps enroll", strstr(roundb, "enroll=abcdefghijklmnopqrst\n") != nullptr);
   LteCfgScan r;
   expect("round trip scan", lteCfgScan(roundb, &r));
@@ -127,24 +126,28 @@ int main() {
   expect("round interval", r.saw_interval && r.interval == s.interval);
   expect("round minv", r.saw_minv && r.minv == s.minv);
   expect("round enroll", strcmp(r.enroll, s.enroll) == 0);
-  expect("round cmdpoll", r.cmdpoll == s.cmdpoll);
   expect("round loc", strcmp(r.loc, "precise") == 0 && r.legacy_sms == 0);
 
-  expect("cmdpoll 0 stays off", lteCfgScan("cmdpoll=0\n", &s) && s.saw_cmdpoll && s.cmdpoll == 0u);
-  expect("cmdpoll junk is 60", lteCfgScan("cmdpoll=5\ncmdpoll=abc\n", &s) && s.cmdpoll == 60u);
-  expect("cmdpoll 15 and 3600", lteCfgScan("cmdpoll=15\n", &s) && s.cmdpoll == 15u &&
-                                    lteCfgScan("cmdpoll=3600\n", &s) && s.cmdpoll == 3600u &&
-                                    lteCfgScan("cmdpoll=3601\n", &s) && s.cmdpoll == 60u);
+  expect("old cmdpoll still loads",
+         lteCfgScan("cmdpoll=60\nurl=https://worker.example\ninterval=3600\n", &s) &&
+             s.saw_interval && s.interval == 3600u && strcmp(s.url, "https://worker.example") == 0 &&
+             s.legacy_sms == 0 && s.other == 0);
+  expect("saved cfg has no cmdpoll line",
+         lteCfgFormat(&s, roundb, sizeof(roundb)) > 0 && strstr(roundb, "cmdpoll") == nullptr &&
+             strstr(roundb, "interval=3600\n") != nullptr);
+  expect("cmdpoll junk is ignored",
+         lteCfgScan("cmdpoll=5\ncmdpoll=abc\ninterval=60\n", &s) && s.saw_interval && s.interval == 60u &&
+             s.other == 0);
   expect("loc aliases", lteCfgScan("loc=none\n", &s) && strcmp(s.loc, "hidden") == 0 &&
                             lteCfgScan("loc=coarse\n", &s) && strcmp(s.loc, "coarse") == 0 &&
                             lteCfgScan("loc=precise\n", &s) && strcmp(s.loc, "precise") == 0);
   expect("bad loc is hidden not other", lteCfgScan("loc=nope\nfoo=bar\n", &s) && s.saw_loc &&
                                             strcmp(s.loc, "hidden") == 0 && s.other == 1);
-  expect("legacy file still has no enroll", lteCfgScan(kOld, &s) && s.enroll[0] == 0 && s.cmdpoll == 60u &&
+  expect("legacy file still has no enroll", lteCfgScan(kOld, &s) && s.enroll[0] == 0 &&
                                                 strcmp(s.loc, "hidden") == 0 &&
                                                 strcmp(s.url, "https://worker.example") == 0);
   expect("empty enroll omitted", lteCfgScan("mode=off\n", &s) && lteCfgFormat(&s, roundb, sizeof(roundb)) > 0 &&
-                                     strstr(roundb, "enroll=") == nullptr && strstr(roundb, "cmdpoll=60\n") != nullptr &&
+                                     strstr(roundb, "enroll=") == nullptr && strstr(roundb, "cmdpoll") == nullptr &&
                                      strstr(roundb, "loc=hidden\n") != nullptr);
   expect("format null", lteCfgFormat(nullptr, roundb, sizeof(roundb)) < 0 && lteCfgFormat(&s, nullptr, 8) < 0);
 

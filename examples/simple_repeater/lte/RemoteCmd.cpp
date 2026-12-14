@@ -44,6 +44,7 @@ bool remoteCmdAllowed(const char* cmd) {
   if (eq(cmd, "reboot")) return true;
   if (eq(cmd, "locate") || eq(cmd, "gps") || eq(cmd, "loc")) return true;
   // lte.token is never accepted remotely (no portal token rotation); USB serial or mesh admin only.
+  // lte.cmdpoll was removed; it is unknown and stays refused here.
   return false;
 }
 
