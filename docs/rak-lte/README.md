@@ -20,7 +20,9 @@ The LTE env adds `-D NRF52_POWER_MANAGEMENT` (RAK4631 already has `PWRMGT_*`, th
 | `get pwrmgt.source` | `> external` when VBUS is present, otherwise `> battery` |
 | `get pwrmgt.bootmv` | `> <n> mV` (the boot ADC sample; boot lock is 3300 mV) |
 
-Powersaving defaults on in the `MyMesh` constructor, before prefs load, so a saved `pwr_sav_en` still wins. With powersaving on, `board.sleep()` runs only when the mesh has nothing outbound and `lteCheckinActive()` is false. That is false in periodic idle with the modem off. OTA counts as active only while a job is running (`lteOtaBusy()`). The modem-on hold after a serial `lte ufs put` also stays awake, because the BG77 is still up.
+Powersaving defaults on in the `MyMesh` constructor, before prefs load, so a saved `pwr_sav_en` still wins. With powersaving on, `board.sleep()` runs only when the mesh has nothing outbound and `lteCheckinActive()` is false. That is false in periodic idle with the modem off, and also false while a fast poll is parked (`lte.cmdpoll`, modem registered, phase Idle). It is true during the poll's AT and HTTP. OTA counts as active only while a job is running (`lteOtaBusy()`). The modem-on hold after a serial `lte ufs put` also stays awake, because the BG77 is still up.
+
+A fast-poll hold does not power the BG77 down between polls. Bring-up leaves PSM and eDRX off (`AT+CPSMS=0`, `AT+CEDRXS=0`) and leaves the PDP context up. The nRF may still WFE-sleep between polls (`NRF52Board::sleep` waits for an event; `millis` keeps running). The ring pin is not armed, so a modem URC during that sleep can be missed; the next poll reads `AT+CEREG?` instead. Current is not measured on this board. A registered BG77 with an open PDP is on the order of a few milliamps to a few tens of milliamps (idle DRX plus transmit spikes), against a few microamps with the modem powered down. GNSS and OTA still take the radio and end by powering the modem off, which drops the hold.
 
 `initiateShutdown` (boot lock, low battery, or user power-off) calls `lteCheckinShutdownModem()` before the existing LoRa power-off and `SYSTEMOFF`. If the driver says the modem is on, it sends `AT+QPOWD=1` and waits up to 3 s for `POWERED DOWN`. If that does not confirm power-down, it runs the BG77Modem PWRKEY off pulse on WIS_PWRKEY (WB_IO1 / P0.17, high for 1000 ms, then low). A modem the driver already considers off is not pulsed: a high pulse would turn the BG77 back on. Then WB_IO2 / P1.02 (3V3_S) is driven low.
 
@@ -70,10 +72,10 @@ Boot (USB serial) includes:
 ```
 lte: check-in armed
 lte: TLS verify
-lte: not configured (set lte.url/id/token); modem stays off
+lte: not configured (set lte.enroll, or lte.id and lte.token); modem stays off
 ```
 
-The periodic check-in **does not power the modem** until `set lte.url`, `set lte.id`, and `set lte.token` are all real (not the placeholders `https://worker.example` / `device-id` / `REPLACE_WITH_DEVICE_KEY`).
+The periodic check-in **does not power the modem** until the node is enrolled or `lte.id` and `lte.token` are both real (not `device-id` / `REPLACE_WITH_DEVICE_KEY`). The built-in URL is `https://lte-portal.mesh-utility.org`. A stored URL is kept. An empty URL, or one that still contains `worker.example`, is replaced in RAM at load and written on the next save. `set lte.url` is USB serial only.
 
 ```
 lte help
@@ -157,18 +159,26 @@ lte idle 120
 lte off
 ```
 
-When you have a Hologram SIM and a worker:
+When you have a Hologram SIM, enroll is the usual path. The key is write-only (USB serial or an authenticated mesh admin). `get lte.enroll` prints `set` or `(none)` and never the key.
 
 ```
-set lte.url https://<worker-origin>
-set lte.id <device-id>
-set lte.token <ingest-key>
+set lte.enroll <portal-enroll-key>
 set lte.apn hologram
 set lte.interval 3600
 lte checkin
 ```
 
-`set lte.mode` accepts `off` or `periodic` (`Err - off|periodic` otherwise). Periodic is the default. An old `/lte.cfg` line `mode=sms` loads as periodic and is saved back as `periodic`.
+The next check-in reads `AT+QCCID`, then `POST /enroll` with `X-Enroll-Key`. On HTTP 200 with a valid `id` and 43-character token, those are written to `/lte.cfg`, read back, and only then is the enroll key cleared. The same session continues with a normal status check-in. A 404 backs off for at least one hour. The key and the token are not logged (the success line shows the id and the last 4 characters of the token).
+
+Hand-set credentials still work, over USB serial for the URL:
+
+```
+set lte.url https://lte-portal.mesh-utility.org
+set lte.id <device-id>
+set lte.token <ingest-key>
+```
+
+`set lte.mode` accepts `off` or `periodic` (`Err - off|periodic` otherwise). Periodic is the default. An old `/lte.cfg` line `mode=sms` loads as periodic and is saved back as `periodic`. Mode `off` does not enroll and does not check in.
 
 ### 4. How to tell the repeater works
 
@@ -192,15 +202,19 @@ lte checkin
 
 | Item | Value |
 | --- | --- |
-| Mode | `periodic` (modem off between check-ins) |
+| Mode | `periodic` (modem off between check-ins, unless fast poll is holding) |
 | Interval | 3600 s (CLI `set lte.interval`, 60–604800) |
 | APN | `hologram` |
-| URL / id / token | placeholders → **not configured**, modem stays off |
-| Low-battery skip | `lte.minv` 3400 mV (check-in and every GPS run) |
+| URL | `https://lte-portal.mesh-utility.org` when none is stored. USB serial may override |
+| id / token | placeholders until enroll or a manual set. Not configured → modem stays off |
+| Enroll key | empty. `set lte.enroll <key>` (20..64 of `A-Za-z0-9_-`). Omitted from the file when empty |
+| Command poll | `lte.cmdpoll` 60 s. `0` off. Otherwise 15..3600 |
+| Location policy | `lte.loc` `hidden` (also `coarse`, `precise`) |
+| Low-battery skip | `lte.minv` 3400 mV (check-in, poll hold, and every GPS run) |
 | GPS auto-location | on, interval 12 h, move 200 m, mesh coarse, grid 1000 m. Boot 300 s, periodic 120 s |
-| Failure backoff | 5 min, 10, 20, 40 … cap at interval; reset on success |
-| Per-attempt cap | 180 s, then `AT+QPOWD` / `POWERED DOWN`, else PWRKEY off pulse |
-| Commands | check-in reply only (`GET /api/dev/<id>/commands`). Text messaging is not implemented |
+| Failure backoff | 5 min, 10, 20, 40 … cap at interval; reset on success. Enroll 404 / bad body: at least 1 h |
+| Per-attempt cap | 180 s check-in, 150 s poll, then `AT+QPOWD` / `POWERED DOWN`, else PWRKEY off pulse |
+| Commands | full check-in `GET /api/dev/<id>/commands?src=checkin`. Fast poll uses `src=poll`. Text messaging is not implemented |
 | TLS | `lte.tls verify` (default). `off` is USB serial only |
 
 ---
@@ -212,7 +226,7 @@ Works on USB serial and remote admin (`MyMesh::handleCommand`). Every reply is o
 | Command | Effect |
 | --- | --- |
 | `lte` / `lte help` / `lte help 2` / `lte help 3` | Short command pages (serial also prints the full list). Page 3 is OTA and UFS |
-| `lte status` | One line: `mode=… int=… cfg=… modem=… run=… last=… fails=… csq=… batt=… tls=verify` (or `tls=off`). `run` is `-`, `test`, `gps`, `at`, `checkin`, `ota`, `hold`, or `shutdown` |
+| `lte status` | One line: `mode=… int=… cfg=… modem=… run=… last=… fails=… csq=… batt=… tls=verify` (or `tls=off`). `cfg` is `yes`, `enr` (enroll key set, no token yet), or `no`. `run` is `-`, `test`, `gps`, `at`, `checkin`, `poll`, `ota`, `hold`, or `shutdown` |
 | `lte test` / `lte test scan` | Non-blocking self-test; scan adds `AT+COPS=?` (~180 s). Reply `OK started - read result: lte last` |
 | `lte gps` | GNSS bench poll up to 5 min; IO2 high then low. Any fix. Reply `OK started (up to 5 min) - read: lte last` |
 | `lte gps auto` | One auto-location run now (300 s, HDOP≤5 and sats≥4, same apply rules as periodic). Reply `OK started (up to 5 min) - read: lte last` |
@@ -221,10 +235,13 @@ Works on USB serial and remote admin (`MyMesh::handleCommand`). Every reply is o
 | `lte timeout <sec>` | Default AT timeout |
 | `lte idle <sec>` | AT-session idle 10–600 s |
 | `lte off` / `lte abort` | Power off now / stop test or check-in and power off (`gps: aborted` in `lte last`) |
-| `lte checkin` | Queue HTTPS check-in (refused if not configured or busy) |
+| `lte checkin` | Queue HTTPS check-in (refused if mode is off, not configured and not waiting to enroll, or busy) |
 | `lte last [n]` | Page n of the last test / gps / at / user check-in (RAM only, 2048-byte body) |
 | `lte ver` | `MeshCore RAK LTE Repeater 1.0.0-beta.1 seq <n> build <id> board RAK_4631_repeater_lte ota=1` |
 | `get lte` / `get lte.*` / `set lte.*` | Prefs in `/lte.cfg`. The token is never echoed |
+| `get/set lte.enroll` | Write-only enroll key, 20..64 of `A-Za-z0-9_-`. Empty clears it. `get` is `set` or `(none)`. USB serial or mesh admin. A dashboard job is `Err - not allowed remotely`. The value is never printed |
+| `get/set lte.cmdpoll` | Seconds between fast command polls. `0` off, otherwise 15..3600, default 60. `get` prints the number. USB serial or mesh admin. Not a dashboard job |
+| `get/set lte.loc` | `hidden` (default), `coarse`, or `precise`. Input aliases `none` = `hidden`, `exact` = `precise`. Stored and printed as the canonical word. USB serial or mesh admin. Not a dashboard job |
 | `get/set lte.tls` | `verify` (default) or `off`. Setting it is USB serial only (`Err - serial only` from mesh admin and from a dashboard `cli` job). `off` skips the clock check and the CA file and uses `seclevel` 0 |
 | `get/set lte.gps` | `on` or `off`, default on. Independent of `lte.mode` |
 | `get/set lte.gps.interval` | Hours 0..168, default 12. `0` = boot fix only |
@@ -258,8 +275,8 @@ Admin text over the mesh, and a dashboard `cli` job, both get a single-line repl
 | --- | --- |
 | `lte` / `lte help` | `lte: status test[ scan] gps[ auto] at <c> at! <s> <c> off abort checkin last [n] ver help 2\|3` |
 | `lte help 3` | `update check\|start[ force]\|status\|auto\|abort\|clear\|local [sha] [name] \| ufs put\|ls\|rm \| ota.url channel minv pubkey check auto` |
-| `lte help 2` | `set/get lte.url id token apn interval minv mode tls gps[.int .move .mesh .grid .last] \| timeout <s> \| idle <s>` |
-| `lte status` | `mode=periodic int=3600 cfg=no modem=off run=- last=none fails=0 csq=99 batt=4012mV tls=verify` (`run` is `-`, `test`, `gps`, `at`, `checkin`, `ota`, `hold`, or `shutdown`) |
+| `lte help 2` | `set/get lte.url id token enroll cmdpoll loc apn interval minv mode tls gps[.int .move .mesh .grid .last] \| timeout <s> \| idle <s>` |
+| `lte status` | `mode=periodic int=3600 cfg=no modem=off run=- last=none fails=0 csq=99 batt=4012mV tls=verify` (`cfg` is `yes`, `enr`, or `no`. `run` is `-`, `test`, `gps`, `at`, `checkin`, `poll`, `ota`, `hold`, or `shutdown`) |
 | `get lte.ota.pubkey` | `default ed25519 2f25da45...` or `override ed25519` plus the first 8 hex digits and `...`. The full key is never in a reply |
 | `get lte.ota.url` | `(default) https://github.com/just-stuff-tm/MeshCore-RAK-LTE-Repeater/releases/download/beta/rak-lte.manifest` until an override is set. Channel `stable` swaps `beta` for `stable` in that path |
 | `lte test` / `lte test scan` | `OK started - read result: lte last`, or `Err - lte busy` |
@@ -275,6 +292,32 @@ Admin text over the mesh, and a dashboard `cli` job, both get a single-line repl
 | `set lte.tls off` | `Err - serial only` (mesh admin and dashboard). USB serial may set `verify` or `off` |
 | `lte update auto` | `auto=off check=24 last=none` |
 | `lte update start force` | Authenticated mesh admin: same as USB. Dashboard `cli` and any other remote sender: `Err - serial only` |
+| `get lte.enroll` | `set` or `(none)`. The key is never in the reply |
+| `set lte.url` | `Err - serial only` from mesh admin and from a dashboard job |
+
+### Dashboard command allowlist
+
+Commands fetched by check-in (`?src=checkin`) or fast poll (`?src=poll`) are matched exactly, before the case-insensitive dispatcher. A mismatch, including a trailing space, a different case, an extra space, or a newline inside the command, is acked with an empty output and error `Err - not allowed remotely`.
+
+| Allowed text | Notes |
+| --- | --- |
+| `cli lte update check` | |
+| `cli lte update start` | not `force`, not `local` |
+| `cli lte status` | |
+| `cli lte update status` | |
+| `cli get lte` | short line, no secrets |
+| `cli set lte.ota.auto on` / `off` | |
+| `cli set lte.ota.check <1..720>` | 1..3 digits. `0` and `721` refused. `060` is 60 |
+| `cli set lte.gps on` / `off` | |
+| `cli set lte.gps.interval <0..168>` | 1..3 digits. `169` refused |
+| `cli set lte.gps.mesh off` / `coarse` | |
+| `checkin_interval <60..604800>` | one space, 2..6 digits |
+| `reboot` | |
+| `locate`, `gps`, `loc` | exact. `Locate` and ` locate` refused |
+
+Refused from the dashboard, including when typed as `cli set ...`: `lte.url`, `lte.ota.url`, `lte.ota.pubkey`, `lte.ota.channel`, `lte.tls`, `lte.enroll`, `lte.id`, `lte.token` (no remote token rotation), `lte.cmdpoll`, `lte.loc`, `lte.mode`, `poweroff` / `shutdown`, any non-lte `cli` command, `lte update local`, `lte update start force`, and anything else. `lte.ota.auto` and `lte.ota.check` stay settable. USB serial can still set the refused keys (mesh admin can too, except `lte.url` and `lte.tls`, which are serial only).
+
+The allowlist is `remoteCmdAllowed` in `examples/simple_repeater/lte/RemoteCmd.cpp`. Setters also refuse a dashboard job on their own (`gWorkerCli` or `remote && !adminAuth`), so a command that skipped the allowlist still cannot change the URL, the enroll key, the poll interval, the location policy, the device id, the mode, or the OTA URL, channel, or public key.
 
 `lte last` is RAM only (lost on reboot). The head is one line; the body is 2048 bytes, entries separated by ` | `. It records `lte test` (one entry per AT step), `lte gps` (searching / fix / no fix / QGPS failure, 5 min), the latest `lte at` reply, and a user `lte checkin` (`checkin: ok` or `checkin: FAIL …`). Periodic check-ins do not overwrite it. `lte abort` sets `<kind>: aborted`. The copy stored for the mesh is coarse: a GPS fix head uses the cell center, and a raw `+QGPSLOC` line is replaced with `+QGPSLOC: (exact position is serial/LTE only)`. USB serial, a dashboard `cli` job, and an authenticated mesh admin read a separate exact copy. Guests and read-only never see it. Adverts stay on the coarse grid (or off).
 
@@ -286,19 +329,22 @@ Long AT replies are stored compactly: the echoed command line and a bare `OK` ar
 
 ## LTE preferences
 
-Every `lte.*` setting has `get` and `set`. A non-admin mesh sender is refused with `Err - admin only` before these run. Check-in, locate, and update commands arrive only in the check-in reply. There is no `lte` solar preference. Solar state is the stock `batt` line (`solar_chg`).
+Every `lte.*` setting has `get` and `set`. A non-admin mesh sender is refused with `Err - admin only` before these run. Dashboard commands arrive in the check-in reply (`?src=checkin`) and, when fast poll is on, in `?src=poll`. There is no `lte` solar preference. Solar state is the stock `batt` line (`solar_chg`).
 
 Who may set: **S** USB serial, **A** authenticated mesh admin, **D** dashboard `cli` job (remote, not admin).
 
 | Name | get / set syntax | Values / range | Default | Persisted | Who may set |
 | --- | --- | --- | --- | --- | --- |
-| `lte.url` | `get lte.url` / `set lte.url <url>` | https origin only, 12..119 characters, no space, quote, CR, or path. One trailing slash is stripped. `Err - https origin only` | `https://worker.example` | y (`url`) | S, A, D |
-| `lte.id` | `get lte.id` / `set lte.id <id>` | 1..32. Starts with a lowercase letter or digit, then lowercase, digit, or `-`. `Err - bad id` | `device-id` | y (`id`) | S, A, D |
-| `lte.token` | `get lte.token` / `set lte.token <token>` | 1..80, no space, `"`, or CR. `get` is `(none)`, `set`, or `set ...` plus the last 4 when the token is at least 12 characters. The placeholder `REPLACE_WITH_DEVICE_KEY` shows as `(none)`. `Err - bad token` | placeholder, shown as `(none)` | y (`token`) | S, A, D |
+| `lte.url` | `get lte.url` / `set lte.url <url>` | https origin only, 12..119 characters, no space, quote, CR, or path. One trailing slash is stripped. `Err - https origin only`. Mesh admin and a dashboard job get `Err - serial only` | `https://lte-portal.mesh-utility.org` when the file has no URL, or when the stored URL contains `worker.example` | y (`url`) | S |
+| `lte.id` | `get lte.id` / `set lte.id <id>` | 1..32. Starts with a lowercase letter or digit, then lowercase, digit, or `-`. `Err - bad id`. A dashboard job is `Err - not allowed remotely` | `device-id` | y (`id`) | S, A |
+| `lte.token` | `get lte.token` / `set lte.token <token>` | Serial and mesh admin: 1..80, no space, `"`, or CR. Refused from the portal (dashboard) with `Err - not allowed remotely`; there is no remote token rotation. `get` is `(none)`, `set`, or `set ...` plus the last 4 when the token is at least 12 characters. The placeholder `REPLACE_WITH_DEVICE_KEY` shows as `(none)`. `Err - bad token` | placeholder, shown as `(none)` | y (`token`) | S, A, D |
+| `lte.enroll` | `get lte.enroll` / `set lte.enroll [key]` | 20..64 of `[A-Za-z0-9_-]`, or empty to clear. `get` is `set` or `(none)`. The key is never printed. Dashboard: `Err - not allowed remotely` | empty | y (`enroll`, omitted when empty) | S, A |
+| `lte.cmdpoll` | `get lte.cmdpoll` / `set lte.cmdpoll <sec>` | `0` or 15..3600. `Err - 0 or 15..3600`. A bad value in the file loads as 60. Dashboard: `Err - not allowed remotely` | `60` | y (`cmdpoll`) | S, A |
+| `lte.loc` | `get lte.loc` / `set lte.loc <policy>` | `hidden`, `coarse`, `precise`. `none` and `exact` are accepted and stored as `hidden` and `precise`. `Err - hidden\|coarse\|precise`. Dashboard: `Err - not allowed remotely` | `hidden` | y (`loc`) | S, A |
 | `lte.apn` | `get lte.apn` / `set lte.apn [apn]` | No `"`. Empty is allowed and `get` prints `(empty)`. `Err - bad apn` | `hologram` | y (`apn`) | S, A, D |
 | `lte.interval` | `get lte.interval` / `set lte.interval <sec>` | 60..604800 seconds. `Err - 60..604800` | `3600` | y (`interval`) | S, A, D |
 | `lte.minv` | `get lte.minv` / `set lte.minv <mV>` | 3000..4300, check-in and GPS gate. `Err - 3000..4300` | `3400` | y (`minv`) | S, A, D |
-| `lte.mode` | `get lte.mode` / `set lte.mode <mode>` | `off` or `periodic`. Other text, including a typed `sms`: `Err - off\|periodic`. An old file with `mode=sms` loads as `periodic` | `periodic` | y (`mode`) | S, A, D |
+| `lte.mode` | `get lte.mode` / `set lte.mode <mode>` | `off` or `periodic`. Other text, including a typed `sms`: `Err - off\|periodic`. An old file with `mode=sms` loads as `periodic`. A dashboard job is `Err - not allowed remotely` | `periodic` | y (`mode`) | S, A |
 | `lte.tls` | `get lte.tls` / `set lte.tls verify\|off` | Exactly `verify` or `off`. `Err - verify\|off`. Any remote set, including back to `verify`, is `Err - serial only` | `verify` | y (`tls`) | S |
 | `lte.gps` | `get lte.gps` / `set lte.gps on\|off` | `Err - on\|off` | `on` | y (`gps`) | S, A, D |
 | `lte.gps.interval` | `get lte.gps.interval` / `set lte.gps.interval <hours>` | 0..168. `0` is a boot fix only. `Err - 0..168` | `12` | y (`gps_int`) | S, A, D |
@@ -309,17 +355,35 @@ Who may set: **S** USB serial, **A** authenticated mesh admin, **D** dashboard `
 | `lte.clock.auto` | `get lte.clock.auto` / `set lte.clock.auto on\|off` | `Err - on\|off`. `on`: a modem GNSS fix (any 2D/3D `+QGPSLOC` with a date) sets the mesh clock when it is unset (before 2025) or off by more than 60 s; with no fix, modem network time (`+QLTS` / `+CCLK`, year 2025 or later) sets it only when unset. A clock set by hand this boot (`clock sync`, `time`) is not changed by GPS. Logs `lte: clock set from GPS` / `from network` | `on` | y (`clock_auto`) | S, A, D |
 | `lte.timeout` | `get lte.timeout` / `set lte.timeout <sec>` also `lte timeout <sec>` | 1..180 seconds. `Err - 1..180` | `10` | n | S, A, D |
 | `lte.idle` | `get lte.idle` / `set lte.idle <sec>` also `lte idle <sec>` | 10..600 seconds. `Err - 10..600` | `120` | n | S, A, D |
-| `lte.ota.url` | `get lte.ota.url` / `set lte.ota.url <url>\|-` | https, 12..255, no space, quote, or control byte. Empty or `-` returns to the channel URL. `get` is `(default) <url>` or the override. Longer than 159 characters: `url <n> chars` (USB serial also prints the full URL). `Err - https only` | beta manifest URL | y (`ota_url`, empty means default) | S, A, D |
-| `lte.ota.channel` | `get lte.ota.channel` / `set lte.ota.channel beta\|stable` | Used only when `lte.ota.url` is empty. `Err - beta\|stable`. A stored value other than `stable` loads as `beta` | `beta` | y (`ota_channel`) | S, A, D |
+| `lte.ota.url` | `get lte.ota.url` / `set lte.ota.url <url>\|-` | https, 12..255, no space, quote, or control byte. Empty or `-` returns to the channel URL. `get` is `(default) <url>` or the override. Longer than 159 characters: `url <n> chars` (USB serial also prints the full URL). `Err - https only`. A dashboard job is `Err - not allowed remotely` | beta manifest URL | y (`ota_url`, empty means default) | S, A |
+| `lte.ota.channel` | `get lte.ota.channel` / `set lte.ota.channel beta\|stable` | Used only when `lte.ota.url` is empty. `Err - beta\|stable`. A stored value other than `stable` loads as `beta`. A dashboard job is `Err - not allowed remotely` | `beta` | y (`ota_channel`) | S, A |
 | `lte.ota.minv` | `get lte.ota.minv` / `set lte.ota.minv <mV>` | 3300..4300, OTA battery gate (not `lte.minv`). `Err - 3300..4300` | `3900` | y (`ota_minv`) | S, A, D |
-| `lte.ota.pubkey` | `get lte.ota.pubkey` / `set lte.ota.pubkey <64 hex>\|default\|-` | `default` or `-` clears the override. `none` is `Err - key required` and does not change the key. Bad hex is `Err - 64 hex chars`. `get` is `default ed25519 <8 hex>...` or `override ed25519 <8 hex>...` | built-in `2f25da45e0c184d1e6540f9386d87bfea9515612e05ba493276385072bbc9f47` | y (`ota_pub` only when overridden) | S, A, D |
+| `lte.ota.pubkey` | `get lte.ota.pubkey` / `set lte.ota.pubkey <64 hex>\|default\|-` | `default` or `-` clears the override. `none` is `Err - key required` and does not change the key. Bad hex is `Err - 64 hex chars`. `get` is `default ed25519 <8 hex>...` or `override ed25519 <8 hex>...`. A dashboard job is `Err - not allowed remotely` | built-in `2f25da45e0c184d1e6540f9386d87bfea9515612e05ba493276385072bbc9f47` | y (`ota_pub` only when overridden) | S, A |
 | `lte.ota.auto` | `get lte.ota.auto` / `set lte.ota.auto on\|off` | `Err - on\|off` | `off` | y (`ota_auto`) | S, A, D |
 | `lte.ota.check` | `get lte.ota.check` / `set lte.ota.check <hours>` | 1..720. `Err - 1..720` | `24` | y (`ota_check`) | S, A, D |
 | `lte.ota.auto.hours` | `get lte.ota.auto.hours` / `set lte.ota.auto.hours <hours>` | Alias of `lte.ota.check`. Same range and the same error. Not a separate value | `24` | y (written as `ota_check`) | S, A, D |
 
 `/lte.cfg` also stores `ca_len`, `ca_xor`, `fix_lat`, and `fix_lon`. Those are not CLI preferences. `ca_len` / `ca_xor` record the CA bundle already uploaded to the modem. `fix_lat` / `fix_lon` are the exact GNSS store.
 
-`/lte.cfg` is text, one `key=value` per line. It is not a packed record. Old files that still contain `sms_allow`, `sms_pass`, `sms_key`, `sms_ctr`, or `mode=sms` still load: those keys are ignored, and `mode=sms` is treated as `periodic`. A save writes `off` or `periodic` and does not write the sms keys.
+`/lte.cfg` is text, one `key=value` per line. It is not a packed record. Old files that still contain `sms_allow`, `sms_pass`, `sms_key`, `sms_ctr`, or `mode=sms` still load: those keys are ignored, and `mode=sms` is treated as `periodic`. A save writes `off` or `periodic` and does not write the sms keys. Unknown keys are ignored. A file without `enroll`, `cmdpoll`, or `loc` gets an empty enroll key, `cmdpoll` 60, and `loc` `hidden`. `cmdpoll` `0` stays off; any other out-of-range value loads as 60. Saves write a temp file and rename it over `/lte.cfg`.
+
+## Enrollment
+
+`POST /enroll` uses header `X-Enroll-Key` and a text body (`hw`, `iccid` when the modem returned one, `ver`, `build`). `hw` is the first 16 hex characters of SHA-256 over the fixed prefix `meshcore-lte-hw-v1:` followed by the 8 little-endian bytes of `NRF_FICR->DEVICEID[0]` and `[1]`. `iccid` is the digits from `AT+QCCID` with one trailing `F` dropped (18..22 digits). Success is HTTP 200 and `id=<id>\ntoken=<token>\n`. The id and token are written, read back, and only then is `enroll=` removed. The same session posts status with the new token. The prefix means the raw chip id cannot be looked up from hw. If /lte.cfg is missing at boot but /lte.cfg.tmp exists (power lost inside a save), the temp file is renamed back first.
+
+Power loss before that rename leaves the old file, so the key is still set and a later check-in retries. Power loss after the verified write and before the key is cleared leaves `id`, `token`, and the key. A token wins: the key is not sent again, and the next successful check-in deletes it. A read-back mismatch does not clear the key and does not continue the check-in on unverified credentials. The key and the token are not printed. Logs show at most the last 4 characters of the token.
+
+A 404 (`not found`) or a 200 that does not contain a valid id and token waits at least one hour (and at least one check-in interval). A network or save failure uses the normal 5-minute check-in backoff.
+
+## Fast command poll
+
+When `lte.mode` is `periodic`, the node has an id and a token, `lte.cmdpoll` is not 0, and the battery is at or above `lte.minv`, a successful check-in leaves the modem powered and registered. The first poll is one `lte.cmdpoll` interval later. Each poll is `GET /api/dev/<id>/commands?src=poll`, then the same command dispatcher as a check-in, then `POST /ingest/<id>` acks (`type` `cmd`) before the next poll. A full check-in on the normal interval still uses `src=checkin` and does not pulse PWRKEY if the modem is already on.
+
+The poll skips power-on and registration when `AT+CEREG?` is already 1 or 5, and it skips uploading the CA bundle again. It does send the four `AT+QHTTPCFG` lines each time. If registration is lost, the firmware logs `lte poll: registration lost`, powers the modem off, and waits for the next check-in. HTTP and coverage failures double the gap up to 30 minutes and do not change the check-in backoff. Success sets the gap back to `lte.cmdpoll`.
+
+Polls do not run during OTA, during a GNSS session (the BG77 GNSS radio is the LTE radio), or while the battery is under `lte.minv`. A GNSS run still ends by powering the modem off.
+
+After each poll that still has registration, the firmware asks `AT+QGDCNT?` and logs `lte poll: bytes tx=<n> rx=<n> (delta tx=.. rx=..)`. It does not reset the counter. If the command fails, it logs `lte poll: qgdcnt unavailable` once and stops asking until reboot. That counter is how to measure poll traffic on a real SIM. The syntax is the Quectel `+QGDCNT: <sent>,<recv>` form and has not been confirmed on this BG77 build.
 
 ## LTE commands
 
@@ -341,7 +405,7 @@ Same access gate as the preferences: a non-admin mesh sender gets `Err - admin o
 | `lte idle` | `<sec>` | Set the AT-session idle, 10..600 s (also `set lte.idle`). Not saved. `Err - 10..600` | S, A, D |
 | `lte off` | none | Power the modem off now. If an OTA job is running, abort it first | S, A, D |
 | `lte abort` | none | Stop test, check-in, GPS, AT, or OTA, then power off. `Err - nothing running` when already idle | S, A, D |
-| `lte checkin` | none | Queue one HTTPS check-in. `Err - mode off`, `Err - not configured`, or `Err - lte busy` | S, A, D |
+| `lte checkin` | none | Queue one HTTPS check-in. Also starts enroll when an enroll key is set and there is no token. `Err - mode off`, `Err - not configured`, or `Err - lte busy` | S, A, D |
 | `lte last` | none | Page 1 of the last test, GPS, AT, or user check-in | S, A, D |
 | `lte last` | `<n>` | Page n. `Err - page` when n is not a number. `Err - page 1..m` when it is out of range | S, A, D |
 | `lte ver` | none | Fork name, semver, seq, build id, board, `ota=1` | S, A, D |
@@ -401,7 +465,7 @@ A published cell still tells the mesh which area the node is in. With the defaul
 
 | Channel | Exact fix |
 | --- | --- |
-| Check-in JSON (`lat` / `lon` when `loc_src` is `gps`) | yes |
+| Check-in JSON (`lat` / `lon`) | only when `lte.loc` is `precise` (exact) or `coarse` (0.01 deg). `hidden` sends none |
 | USB serial, including `lte last` and `get lte.gps.last` | yes |
 | Dashboard `cli` job (`lteCheckinWorkerCli`) | yes |
 | Authenticated mesh admin (`lte last`, `get lte.gps.last`, `lte at`) | yes |
@@ -444,18 +508,20 @@ Auto-location accepts a fix only with HDOP ≤ 5.0 and sats ≥ 4 (and all 11 `+
 
 ### Check-in JSON
 
-`buildStatusJson` adds self-describing keys when they mean something:
+`buildStatusJson` adds self-describing keys when they mean something. `lte.loc` (default `hidden`) decides whether coordinates leave the node. `hidden` omits `lat`, `lon`, `loc_src`, `loc_hdop`, `loc_sats`, and `loc_age_s`. A locate request still runs the GNSS fix; the follow-up check-in just does not send the coordinates. `coarse` sends `loc_src` and lat/lon rounded to 0.01 degrees, half away from zero, two decimal places, and omits hdop, sats, and age. `precise` is the previous 6-decimal output, including fresh hdop, sats, and age. Manual stored coordinates follow the same policy. Rounding is `lteLocFormatDeg` in `LocPolicy.h`.
 
 | Key | Type | When |
 | --- | --- | --- |
-| `loc_src` | string | always: `gps` (exact fix in the LTE store, including one reloaded from `/lte.cfg`), `manual` (prefs node lat/lon, not 0/0; coarse cell or typed), or `none` |
-| `lat`, `lon` | number | WGS84, 6 decimal places. Exact when `loc_src` is `gps`. Omitted when `loc_src` is `none` |
-| `loc_hdop` | number | 1 decimal. Only after a fix taken this boot |
-| `loc_sats` | number | only after a fix taken this boot |
-| `loc_age_s` | number | seconds since that fix. Omitted after reboot until a new fix |
+| `loc_src` | string | `coarse` or `precise`: `gps` (exact fix in the LTE store, including one reloaded from `/lte.cfg`), `manual` (prefs node lat/lon, not 0/0), or `none`. Omitted when `lte.loc` is `hidden` |
+| `lat`, `lon` | number | With `loc_src` `gps` or `manual`. `precise`: 6 decimals. `coarse`: 0.01 deg. Omitted for `hidden` and when `loc_src` is `none` |
+| `loc_hdop` | number | 1 decimal. `precise` only, and only after a fix taken this boot |
+| `loc_sats` | number | `precise` only, after a fix taken this boot |
+| `loc_age_s` | number | seconds since that fix. `precise` only. Omitted after reboot until a new fix |
 | `loc_mesh` | string | always: `coarse` or `off` |
 | `loc_res` | string | last auto-location: `ok` `moved` `unchanged` `nofix` `poor` `lowbatt` `modem` `off` `aborted` (omit if no run yet) |
 | `loc_req` | string | `server` on the follow-up check-in that answers a locate request |
+| `int` | number | check-in interval in seconds, when it fits the 960-byte JSON buffer |
+| `iccid` | string | digits cached from `AT+QCCID`, when known and when it fits |
 
 `loc_res` `ok` / `moved` means the exact fix was accepted (boot, or it moved by more than `lte.gps.move`). When `lte.gps.mesh` is `coarse`, that is also when the cell was published. When mesh is `off`, `ok` / `moved` means only the exact store was updated. `unchanged` means the fix was not accepted, or the coarse cell did not change. `off` means `lte.gps` is off: a locate can still refresh the exact store and does not write node lat/lon. After a reboot the persisted exact fix is `loc_src` `gps` without `loc_hdop`, `loc_sats`, or `loc_age_s` until the next fix.
 

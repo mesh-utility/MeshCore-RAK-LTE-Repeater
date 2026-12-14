@@ -12,8 +12,11 @@ namespace mesh { class MainBoard; }
 
 void lteCheckinBegin(Adafruit_LittleFS* fs, const char* meshVersion);
 void lteCheckinLoop(mesh::MainBoard& board);
-// True while a modem session must not sleep (PWRKEY pulse, AT, HTTP).
-// False in periodic idle. The ring pin is not armed by this image.
+// True while a modem session must not sleep (PWRKEY pulse, AT, HTTP, OTA).
+// False in periodic idle, including a fast-poll hold: the BG77 stays
+// registered between polls, but the nRF may light-sleep. The ring pin is
+// not armed by this image, so a modem URC during that sleep can be missed.
+// The next poll reads CEREG instead of relying on the ring.
 bool lteCheckinActive();
 // Returns true when the line was an LTE CLI command (handled or rejected).
 // remote: mesh path or a dashboard "cli" job. USB serial passes false.

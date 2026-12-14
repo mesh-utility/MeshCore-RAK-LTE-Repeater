@@ -32,6 +32,32 @@ if ! $CXX -o "$TD/cfg" "$HERE/test_lte_cfg.cpp"; then
 fi
 "$TD/cfg" || fail=1
 
+HW=$(python3 - << 'PY'
+import hashlib
+raw = bytes([0x78, 0x56, 0x34, 0x12, 0xF0, 0xDE, 0xBC, 0x9A])
+print(hashlib.sha256(b'meshcore-lte-hw-v1:' + raw).hexdigest()[:16])
+PY
+)
+if ! $CXX -o "$TD/enroll" "$HERE/test_enroll.cpp" \
+  "$ROOT/examples/simple_repeater/lte/EnrollWire.cpp"; then
+  say "FAIL compile enroll"
+  exit 1
+fi
+"$TD/enroll" "$HW" || fail=1
+
+if ! $CXX -o "$TD/remote" "$HERE/test_remote_cmd.cpp" \
+  "$ROOT/examples/simple_repeater/lte/RemoteCmd.cpp"; then
+  say "FAIL compile remote"
+  exit 1
+fi
+"$TD/remote" || fail=1
+
+if ! $CXX -o "$TD/loc" "$HERE/test_loc.cpp"; then
+  say "FAIL compile loc"
+  exit 1
+fi
+"$TD/loc" || fail=1
+
 if ! $CXX -o "$TD/http" "$HERE/test_http_redirect.cpp" \
   "$ROOT/examples/simple_repeater/lte/HttpRedirect.cpp"; then
   say "FAIL compile redirect"

@@ -1708,6 +1708,7 @@ static void printHelp3() {
   Serial.println("  get/set lte.ota.channel    beta (default) or stable");
   Serial.println("  get/set lte.ota.minv       battery gate 3300..4300 (default 3900)");
   Serial.println("  get/set lte.ota.pubkey     64 hex override; - or default = built-in; none refused");
+  Serial.println("  lte.ota.url, channel, pubkey: USB serial or mesh admin, not a dashboard job");
   Serial.println("  get/set lte.ota.auto       on|off (default off), piggyback on check-in");
   Serial.println("  get/set lte.ota.check      hours between auto checks, 1..720 (default 24)");
   Serial.println("  get/set lte.ota.auto.hours same as lte.ota.check (old name)");
@@ -2018,6 +2019,7 @@ bool lteOtaHandleCli(char* command, char* reply, bool remote, bool adminAuth) {
   if (strncmp(command, "set lte.ota.", 12) == 0) {
     const char* rest = command + 12;
     if (strncmp(rest, "url", 3) == 0 && (rest[3] == 0 || rest[3] == ' ')) {
+      if (remote && !adminAuth) return lteBridgeReply(reply, "Err - not allowed remotely");
       const char* v = (rest[3] == ' ') ? rest + 4 : "";
       while (*v == ' ') v++;
       if (*v == 0 || strcmp(v, "-") == 0) gUrl[0] = 0;
@@ -2034,6 +2036,7 @@ bool lteOtaHandleCli(char* command, char* reply, bool remote, bool adminAuth) {
       return lteBridgeReply(reply, "OK");
     }
     if (strncmp(rest, "pubkey", 6) == 0 && (rest[6] == 0 || rest[6] == ' ')) {
+      if (remote && !adminAuth) return lteBridgeReply(reply, "Err - not allowed remotely");
       const char* v = (rest[6] == ' ') ? rest + 7 : "";
       while (*v == ' ') v++;
       // `none` must not turn verification off. `-` and `default` drop the override.
@@ -2052,6 +2055,7 @@ bool lteOtaHandleCli(char* command, char* reply, bool remote, bool adminAuth) {
       return lteBridgeReply(reply, "OK");
     }
     if (strncmp(rest, "channel", 7) == 0 && (rest[7] == 0 || rest[7] == ' ')) {
+      if (remote && !adminAuth) return lteBridgeReply(reply, "Err - not allowed remotely");
       const char* v = (rest[7] == ' ') ? rest + 8 : "";
       while (*v == ' ') v++;
       if (strcmp(v, "beta") == 0) gStable = false;
