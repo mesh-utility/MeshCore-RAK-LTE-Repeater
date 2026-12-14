@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include "GpsLoc.h"
 
 #include <math.h>
@@ -43,6 +44,29 @@ bool gpsShouldApply(GpsApplyKind k, bool haveStored, double storedLat, double st
   return dist > (double)moveM;
 }
 
+// No scanf: the nRF52 build links newlib-nano without _scanf_float, so a
+// "%lf"/"%f" conversion stops sscanf at the latitude and every fix was rejected.
+// Fields are split on commas and converted with strtod/strtol instead.
+static bool qgpsCopyField(const char* b, const char* e, char* dst, size_t cap) {
+  size_t n = (size_t)(e - b);
+  if (n == 0 || n >= cap) return false;
+  memcpy(dst, b, n);
+  dst[n] = 0;
+  return true;
+}
+
+static bool qgpsNum(const char* b, const char* e, double* v) {
+  char tmp[32];
+  if (!qgpsCopyField(b, e, tmp, sizeof(tmp))) return false;
+  char* end = nullptr;
+  double x = strtod(tmp, &end);
+  if (end == tmp) return false;
+  while (*end == ' ') end++;
+  if (*end) return false;
+  *v = x;
+  return true;
+}
+
 bool gpsParseQgpsloc(const char* resp, GpsFix* out) {
   if (!resp || !out) return false;
   memset(out, 0, sizeof(*out));
@@ -51,9 +75,33 @@ bool gpsParseQgpsloc(const char* resp, GpsFix* out) {
   p = strchr(p, ':');
   if (!p) return false;
   p++;
-  int n = sscanf(p, " %19[^,],%lf,%lf,%f,%f,%d,%f,%f,%f,%19[^,],%d",
-                 out->utc, &out->lat, &out->lon, &out->hdop, &out->alt, &out->fix,
-                 &out->cog, &out->spkm, &out->spkn, out->date, &out->sats);
+  while (*p == ' ') p++;
+  int n = 0;
+  while (n < 11) {
+    const char* e = p;
+    while (*e && *e != ',' && *e != '\r' && *e != '\n') e++;
+    double v = 0;
+    bool ok;
+    if (n == 0) ok = qgpsCopyField(p, e, out->utc, sizeof(out->utc));
+    else if (n == 9) ok = qgpsCopyField(p, e, out->date, sizeof(out->date));
+    else ok = qgpsNum(p, e, &v);
+    if (!ok) break;
+    switch (n) {
+      case 1: out->lat = v; break;
+      case 2: out->lon = v; break;
+      case 3: out->hdop = (float)v; break;
+      case 4: out->alt = (float)v; break;
+      case 5: out->fix = (int)v; break;
+      case 6: out->cog = (float)v; break;
+      case 7: out->spkm = (float)v; break;
+      case 8: out->spkn = (float)v; break;
+      case 10: out->sats = (int)v; break;
+      default: break;
+    }
+    n++;
+    if (*e != ',') break;
+    p = e + 1;
+  }
   out->nfields = n;
   if (n < 6) return false;
   if (n < 11) out->sats = 0;

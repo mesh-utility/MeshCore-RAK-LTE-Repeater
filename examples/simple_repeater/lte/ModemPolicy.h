@@ -209,3 +209,12 @@ inline int lteHttpFailText(char* dst, size_t cap, const char* what, const char* 
   int n = (cause && cause[0]) ? snprintf(dst, cap, "%s %s", what, cause) : snprintf(dst, cap, "%s", what);
   return n;
 }
+
+// Check-in HTTP job phases: 0 deferred acks, 1 status, 2 commands, 3 acks,
+// 4 done, 5 enroll. Enroll runs first and is not terminal: a good reply moves
+// to phase 0 in the same session. Only phase 4 ends the job.
+enum { LTE_HTTP_DEFERRED = 0, LTE_HTTP_STATUS = 1, LTE_HTTP_GET = 2, LTE_HTTP_ACKS = 3,
+       LTE_HTTP_DONE = 4, LTE_HTTP_ENROLL = 5 };
+inline int lteHttpFirstPhase(int enroll) { return enroll ? LTE_HTTP_ENROLL : LTE_HTTP_DEFERRED; }
+inline int lteHttpPhaseDone(int phase) { return phase == LTE_HTTP_DONE; }
+inline int lteHttpPhaseAfterEnrollOk() { return LTE_HTTP_DEFERRED; }

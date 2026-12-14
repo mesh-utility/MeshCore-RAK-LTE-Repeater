@@ -17,6 +17,11 @@ static void fail(const char* name, const char* why) {
 
 static bool near(double a, double b, double tol) { return std::fabs(a - b) <= tol; }
 
+static void expect(const char* name, bool ok) {
+  if (ok) pass(name);
+  else fail(name, "check");
+}
+
 int main() {
   // 0.001 deg latitude ~ 111.195 m at R=6371000.
   {
@@ -321,6 +326,21 @@ int main() {
     check(true, false, false, false, "exact remote non-admin");
   }
 
+  {
+    // Exact BG77 reply shape from the bench (2D fix), coordinates replaced.
+    GpsFix f;
+    bool ok = gpsParseQgpsloc("AT+QGPSLOC=2\r\n+QGPSLOC: 233519.000,40.12345,-75.54321,1.3,352.5,2,0.00,0.0,0.0,141226,06\r\n\r\nOK\r\n", &f);
+    expect("bench 2d parse", ok && f.nfields == 11 && f.fix == 2 && f.sats == 6);
+    expect("bench 2d values", f.lat > 40.123 && f.lat < 40.124 && f.lon < -75.543 && f.lon > -75.544 &&
+                                  f.hdop > 1.29f && f.hdop < 1.31f);
+    expect("bench 2d quality", gpsFixQualityOk(f.hdop, f.sats));
+    expect("bench 2d utc/date", strcmp(f.utc, "233519.000") == 0 && strcmp(f.date, "141226") == 0);
+    GpsFix g;
+    expect("10 fields no sats", gpsParseQgpsloc("+QGPSLOC: 1.0,1.5,2.5,0.9,1,3,0,0,0,010126\r\nOK", &g) &&
+                                    g.nfields == 10 && g.sats == 0);
+    expect("bad lat stops", gpsParseQgpsloc("+QGPSLOC: 1.0,abc,2.5,0.9,1,3", &g) == false);
+    expect("cme no parse", gpsParseQgpsloc("+CME ERROR: 516", &g) == false);
+  }
   if (gFail) {
     std::printf("FAIL test-gpsloc\n");
     return 1;

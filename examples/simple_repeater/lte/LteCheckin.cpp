@@ -411,7 +411,11 @@ static const char* kHttpCfg[] = {
 };
 static const int kHttpCfgN = 4;
 
+// Set when this session wrote a result, so a failed finish never shows a stale one.
+static bool gSessResult = false;
+
 static void resultSet(const char* s) {
+  gSessResult = true;
   strncpy(gLastResult, s, sizeof(gLastResult) - 1);
   gLastResult[sizeof(gLastResult) - 1] = 0;
 }
@@ -1669,6 +1673,7 @@ static void sessionCommon(Goal goal) {
   gIccidTries = 0;
   gDidRecover = 0;
   gLightSent = 0;
+  gSessResult = false;
 }
 
 static void startPower(Goal goal) {
@@ -2219,7 +2224,13 @@ static void httpFinished() {
 
 static void finishCheckin(bool ok) {
   gBootWake = false;
-  resultSet(ok ? "ok" : gLastResult);
+  if (ok) {
+    resultSet("ok");
+  } else {
+    if (!gSessResult) resultSet("checkin: no status post");
+    Serial.print("lte fail: ");
+    Serial.println(gLastResult);
+  }
   if (ok) maybeWipeEnroll();
   noteAttemptDone(ok);
   if (gGpsWaitBoot && lteBootGpsAfterCheckin(ok, gFailCount)) {
@@ -2512,7 +2523,7 @@ static void httpOnResult(BG77Modem::Status st) {
       }
       copySess();
       gDoEnroll = false;
-      gHttpPhase = 0;
+      gHttpPhase = lteHttpPhaseAfterEnrollOk();
       gHttpIndex = 0;
       gHsub = HSub::Prep;
       gAwait = false;
@@ -2843,7 +2854,7 @@ static TlsRes tlsResOf(BG77Modem::Status st) {
 
 static void enterHttpPhase() {
   gPhase = Phase::Http;
-  gHttpPhase = gDoEnroll ? 5 : 0;
+  gHttpPhase = lteHttpFirstPhase(gDoEnroll ? 1 : 0);
   gHttpIndex = 0;
   gHttpOk = false;
   gAckN = 0;
@@ -4454,7 +4465,7 @@ static void pump(mesh::MainBoard& board) {
   if (gPhase == Phase::Http) {
     if (!have) {
       if (gHsub == HSub::Prep) {
-        if (gHttpPhase >= 4) {
+        if (lteHttpPhaseDone(gHttpPhase)) {
           httpFinished();
           return;
         }
@@ -4475,7 +4486,7 @@ static void pump(mesh::MainBoard& board) {
     }
     httpOnResult(st);
     if (gPhase == Phase::Http && !gAwait && gHsub == HSub::Prep) {
-      if (gHttpPhase >= 4) httpFinished();
+      if (lteHttpPhaseDone(gHttpPhase)) httpFinished();
       else if (!prepHttp() && gPhase == Phase::Http) {
         failSession("http build");
       }

@@ -123,6 +123,29 @@ int main() {
     expect("fail text connect", std::strcmp(b, "enroll http url connect failed") == 0);
   }
 
+  // Enroll phase is not terminal (beta.1 bug: phase 5 >= 4 ended the job before the enroll POST).
+  expect("http enroll first", lteHttpFirstPhase(1) == LTE_HTTP_ENROLL);
+  expect("http no enroll first", lteHttpFirstPhase(0) == LTE_HTTP_DEFERRED);
+  expect("http enroll not done", !lteHttpPhaseDone(LTE_HTTP_ENROLL));
+  expect("http only 4 done", lteHttpPhaseDone(4) && !lteHttpPhaseDone(0) && !lteHttpPhaseDone(1) &&
+                                 !lteHttpPhaseDone(2) && !lteHttpPhaseDone(3));
+  expect("http after enroll ok", lteHttpPhaseAfterEnrollOk() == LTE_HTTP_DEFERRED &&
+                                     !lteHttpPhaseDone(lteHttpPhaseAfterEnrollOk()));
+  {
+    // Walk an enrolling session the way the driver does: enroll, then 0..3, then done.
+    int ph = lteHttpFirstPhase(1);
+    int posts = 0;
+    int steps = 0;
+    bool enrolled = false;
+    while (!lteHttpPhaseDone(ph) && steps < 20) {
+      steps++;
+      if (ph == LTE_HTTP_ENROLL) { posts++; enrolled = true; ph = lteHttpPhaseAfterEnrollOk(); }
+      else ph++;
+    }
+    expect("http enroll walk posts enroll", enrolled && posts == 1);
+    expect("http enroll walk reaches done", ph == LTE_HTTP_DONE && steps == 5);
+  }
+
   if (gFail) {
     std::printf("FAIL test_modem_policy %d\n", gFail);
     return 1;
