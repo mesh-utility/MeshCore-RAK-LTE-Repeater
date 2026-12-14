@@ -74,7 +74,7 @@ static bool gPendingDelete = false;
 
 enum class Job : uint8_t { None, Check, Start, Local, Clear, Ls, Rm };
 enum class Ph : uint8_t { Power, At, Del, Net, Tls, Man, Hash, Dl, Local, Ver, Clean };
-enum class Pol : uint8_t { Manual, Force, Sms, Auto };
+enum class Pol : uint8_t { Manual, Force, Auto };
 
 static Job gJob = Job::None;
 static Ph gPh = Ph::Power;
@@ -1036,7 +1036,7 @@ static void pumpMan() {
         return;
       }
       OtaSeqKind sk = otaSeqClassify(gMan.have_seq, gMan.seq, (uint32_t)FW_OTA_SEQ);
-      bool automatic = (gPol == Pol::Auto || gPol == Pol::Sms);
+      bool automatic = (gPol == Pol::Auto);
       bool force = (gPol == Pol::Force);
       if (sk == OTA_SEQ_SAME) {
         const char* b = gBuild[0] ? gBuild : "-";
@@ -1953,6 +1953,9 @@ bool lteOtaSetAutoHours(unsigned hours) {
 
 bool lteOtaBegin(int kind) {
   if (gBusy) return false;
+  // Kinds 3 and 4 were text-message check/start. Reject them and leave the
+  // gap so auto stays 5. Unknown kinds still fall through to a manual check.
+  if (kind == 3 || kind == 4) return false;
   Job job = Job::Check;
   gPol = Pol::Manual;
   if (kind == 1) {
@@ -1960,11 +1963,6 @@ bool lteOtaBegin(int kind) {
   } else if (kind == 2) {
     job = Job::Start;
     gPol = Pol::Force;
-  } else if (kind == 3) {
-    gPol = Pol::Sms;
-  } else if (kind == 4) {
-    job = Job::Start;
-    gPol = Pol::Sms;
   } else if (kind == 5) {
     job = Job::Start;
     gPol = Pol::Auto;

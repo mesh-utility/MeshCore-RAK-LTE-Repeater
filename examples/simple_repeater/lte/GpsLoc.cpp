@@ -1,6 +1,5 @@
 #include "GpsLoc.h"
 
-#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -67,23 +66,6 @@ uint32_t gpsIntervalMs(uint32_t hours) {
   return hours * 3600000UL;
 }
 
-static bool verbIsLoc(const char* v) {
-  char buf[12];
-  size_t n = 0;
-  while (v[n] && n < sizeof(buf) - 1) {
-    char c = v[n];
-    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-    if (!((c >= 'a' && c <= 'z') || c == 0)) {
-      if (c == ' ' || c == '\t' || c == '\r' || c == '\n') break;
-      return false;
-    }
-    buf[n++] = c;
-  }
-  buf[n] = 0;
-  if (v[n] != 0 && v[n] != ' ' && v[n] != '\t' && v[n] != '\r' && v[n] != '\n') return false;
-  return strcmp(buf, "loc") == 0 || strcmp(buf, "gps") == 0 || strcmp(buf, "locate") == 0;
-}
-
 static double wrapLon(double lon) {
   if (lon >= -180.0 && lon <= 180.0) return lon;
   lon = fmod(lon + 180.0, 360.0);
@@ -125,15 +107,4 @@ bool gpsCoarseSnap(double lat, double lon, uint32_t gridM, double* clat, double*
 bool gpsCoarseSame(double a, double b) {
   if (!isfinite(a) || !isfinite(b)) return false;
   return fabs(a - b) <= 1e-6;
-}
-
-bool gpsLocSmsMatch(const char* pass, const char* body) {
-  if (!pass || !pass[0] || !body) return false;
-  size_t pn = strlen(pass);
-  if (strncmp(body, pass, pn) != 0) return false;
-  if (body[pn] != ' ') return false;
-  const char* v = body + pn + 1;
-  while (*v == ' ' || *v == '\t') v++;
-  if (*v == 0) return false;
-  return verbIsLoc(v);
 }

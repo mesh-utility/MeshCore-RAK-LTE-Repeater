@@ -39,8 +39,8 @@ constexpr uint8_t LTE_TELEM_CH_GPS = 115;
 // Modem state on channel 111 (digital input).
 // 0 off: driver is Off and no session is running.
 // 1 on: powered, no session. Includes the OTA "hold" that leaves the BG77 up.
-// 2 running: a session is in progress (check-in, GNSS, test, AT, OTA, SMS
-//    listen, power-on, shutdown), even if the driver still reads Off during
+// 2 running: a session is in progress (check-in, GNSS, test, AT, OTA,
+//    power-on, shutdown), even if the driver still reads Off during
 //    the PWRKEY pulse.
 constexpr uint8_t LTE_TELEM_MODEM_OFF = 0;
 constexpr uint8_t LTE_TELEM_MODEM_ON = 1;

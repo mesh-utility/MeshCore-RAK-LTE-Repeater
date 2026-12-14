@@ -18,8 +18,11 @@ bool lteOtaBusy();
 // remote false. A dashboard cli job is remote and not adminAuth.
 bool lteOtaHandleCli(char* command, char* reply, bool remote, bool adminAuth = false);
 
-// 0 manual check, 1 manual start, 2 force start, 3 SMS check, 4 SMS start, 5 auto.
-// Does not check idle or the battery. False only if a job is already running.
+// 0 manual check, 1 manual start, 2 force start, 5 auto.
+// 3 and 4 were text-message check/start. They return false and are not
+// renumbered, so auto stays 5. Unknown kinds still start a manual check.
+// Does not check idle or the battery. False if a job is already running,
+// or if kind is 3 or 4.
 // The built-in pubkey and the channel manifest URL are used when unset.
 bool lteOtaBegin(int kind);
 bool lteOtaAutoEnabled();

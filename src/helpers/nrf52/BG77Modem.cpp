@@ -95,22 +95,6 @@ bool BG77Modem::takeRiWake() {
 #endif
 }
 
-void BG77Modem::noteCmti(const char* line) {
-  const char* p = strstr(line, "+CMTI:");
-  if (!p) return;
-  const char* comma = strrchr(p, ',');
-  if (!comma) return;
-  _cmti = atoi(comma + 1);
-  _cmtiFresh = true;
-}
-
-bool BG77Modem::takeCmti(int* index) {
-  if (!_cmtiFresh) return false;
-  _cmtiFresh = false;
-  if (index) *index = _cmti;
-  return true;
-}
-
 bool BG77Modem::isOff() const { return _st == St::Off; }
 bool BG77Modem::isReady() const { return _st == St::Ready; }
 
@@ -395,7 +379,6 @@ BG77Modem::Status BG77Modem::takeStatus() {
 
 void BG77Modem::handleLine(const char* line) {
   if (!line[0]) return;
-  noteCmti(line);
 
   // POWERED DOWN can arrive after AT+QPOWD (ours or `lte at`) or as a URC.
   if (strstr(line, "POWERED DOWN")) {
@@ -453,13 +436,6 @@ void BG77Modem::feed() {
     }
     _rx[_rxLen++] = c;
     _rx[_rxLen] = 0;
-
-    if (_st == St::WaitAt) {
-      // Quectel SMS prompt is "> " and usually has no newline.
-      if (_rxLen >= 2 && _rx[_rxLen - 2] == '>' && _rx[_rxLen - 1] == ' ') {
-        finish(Status::Prompt);
-      }
-    }
 
     if (c != '\n') continue;
     uint16_t end = (uint16_t)(_rxLen - 1);

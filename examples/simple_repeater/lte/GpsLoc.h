@@ -32,8 +32,6 @@ bool gpsShouldApply(GpsApplyKind k, bool haveStored, double storedLat, double st
 // Auto-location requires nfields==11 and gpsFixQualityOk.
 bool gpsParseQgpsloc(const char* resp, GpsFix* out);
 uint32_t gpsIntervalMs(uint32_t hours);
-// True when body is "<pass> loc|gps|locate" (pass exact, non-empty; verb case-insensitive).
-bool gpsLocSmsMatch(const char* pass, const char* body);
 
 // Deterministic snap to the center of a fixed grid cell. No randomness.
 // latStep = gridM/111320 deg. Lon step uses cos(snapped lat) only, and is at

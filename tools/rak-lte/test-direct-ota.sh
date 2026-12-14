@@ -1,19 +1,19 @@
 #!/bin/bash
-# Host checks for direct-from-GitHub OTA: SMS HMAC, redirects, TLS, CA bundle.
+# Host checks for direct-from-GitHub OTA: config text, redirects, TLS, CA bundle.
 # No PlatformIO, no device, no network. Safe to run on its own.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=""
 d="$HERE"
 while [ "$d" != "/" ]; do
-  if [ -f "$d/examples/simple_repeater/lte/SmsAuth.cpp" ]; then
+  if [ -f "$d/examples/simple_repeater/lte/HttpRedirect.cpp" ]; then
     ROOT="$d"
     break
   fi
   d=$(dirname "$d")
 done
 if [ -z "$ROOT" ]; then
-  echo "FAIL cannot find SmsAuth.cpp"
+  echo "FAIL cannot find HttpRedirect.cpp"
   exit 1
 fi
 TD=$(mktemp -d)
@@ -24,13 +24,13 @@ CXX="g++ -std=c++11 -Wall -Wextra -Werror -O2 $INC"
 fail=0
 say() { printf '%s\n' "$1"; }
 
-if ! $CXX -o "$TD/sms" "$HERE/test_sms_auth.cpp" \
-  "$ROOT/examples/simple_repeater/lte/SmsAuth.cpp" \
-  "$ROOT/lib/ed25519/sha512.c"; then
-  say "FAIL compile sms"
+# Old /lte.cfg text: legacy sms_* keys and mode=sms. Full loadCfg is not
+# host-compiled (LittleFS, GPS, TLS, OTA). This walks the shared policy header.
+if ! $CXX -o "$TD/cfg" "$HERE/test_lte_cfg.cpp"; then
+  say "FAIL compile lte cfg"
   exit 1
 fi
-"$TD/sms" || fail=1
+"$TD/cfg" || fail=1
 
 if ! $CXX -o "$TD/http" "$HERE/test_http_redirect.cpp" \
   "$ROOT/examples/simple_repeater/lte/HttpRedirect.cpp"; then
@@ -113,45 +113,6 @@ for i, block in enumerate(pem):
         sys.exit(1)
 print("PASS ca bundle %d certs" % len(pem))
 PY
-
-# SMS tool matches the C++ MAC and does not print the key.
-KEY="$TD/sms.key"
-printf '%s' '0123456789abcdef' > "$KEY"
-BODY=$(python3 "$HERE/make-sms-cmd.py" --key-file "$KEY" --counter 7 --cmd "UPDATE  start") || {
-  say "FAIL make-sms-cmd"
-  exit 1
-}
-case "$BODY" in
-  rak\ 7\ update\ start\ *) ;;
-  *) say "FAIL sms body shape: $BODY"; fail=1 ;;
-esac
-if printf '%s' "$BODY" | grep -q '0123456789abcdef'; then
-  say "FAIL sms tool printed the key"
-  fail=1
-fi
-cat > "$TD/sms_match.cpp" << 'CPP'
-#include "SmsAuth.h"
-#include <stdio.h>
-#include <string.h>
-int main(int, char** argv) {
-  const char* key = "0123456789abcdef";
-  SmsAuthResult r;
-  int ok = smsAuthCheck(argv[1], key, strlen(key), 0, &r);
-  return (ok && r.cmd == SMS_CMD_UPDATE_START && r.counter == 7) ? 0 : 1;
-}
-CPP
-if ! $CXX -o "$TD/sms_match" "$TD/sms_match.cpp" \
-  "$ROOT/examples/simple_repeater/lte/SmsAuth.cpp" \
-  "$ROOT/lib/ed25519/sha512.c"; then
-  say "FAIL compile sms match"
-  exit 1
-fi
-if ! "$TD/sms_match" "$BODY"; then
-  say "FAIL python mac != C++"
-  fail=1
-else
-  say "PASS python mac matches C++"
-fi
 
 if [ "$fail" -ne 0 ]; then
   say "FAIL test-direct-ota"

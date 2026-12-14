@@ -12,8 +12,8 @@ namespace mesh { class MainBoard; }
 
 void lteCheckinBegin(Adafruit_LittleFS* fs, const char* meshVersion);
 void lteCheckinLoop(mesh::MainBoard& board);
-// True while a modem session must not sleep (PWRKEY pulse, AT, HTTP, SMS exchange).
-// False in periodic idle and in SMS eDRX listen, where RI or UART RX wakes the core.
+// True while a modem session must not sleep (PWRKEY pulse, AT, HTTP).
+// False in periodic idle. The ring pin is not armed by this image.
 bool lteCheckinActive();
 // Returns true when the line was an LTE CLI command (handled or rejected).
 // remote: mesh path or a dashboard "cli" job. USB serial passes false.

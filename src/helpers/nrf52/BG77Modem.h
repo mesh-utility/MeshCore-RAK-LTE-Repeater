@@ -34,7 +34,6 @@ public:
     None,
     Pending,
     Ok,
-    Prompt,     // SMS "> " prompt
     Connect,    // CONNECT (HTTP URL/body/read)
     Urc,        // armed URC prefix seen (+QHTTPPOST, +QHTTPREAD, ...)
     Error,
@@ -83,8 +82,6 @@ public:
   Status takeStatus();
   const char* response() const { return _rx; }
 
-  // +CMTI: "SM",<index> captured even while another command is in flight.
-  bool takeCmti(int* index);
   bool takeRiWake();
   void enableRiWake(bool on);
   static bool riPinConfigured();
@@ -115,8 +112,6 @@ private:
   bool _readyUrc = false;
   bool _uartOn = false;
   bool _gnssOn = false;
-  int _cmti = -1;
-  bool _cmtiFresh = false;
 
   char _rx[1900];
   uint16_t _rxLen = 0;
@@ -142,7 +137,6 @@ private:
   void handleLine(const char* line);
   void finish(Status s);
   void sendQpowd();
-  void noteCmti(const char* line);
 };
 
 #endif

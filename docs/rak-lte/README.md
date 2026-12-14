@@ -86,7 +86,7 @@ get lte.mode
 lte test
 ```
 
-`get lte.token` prints `(none)` if empty or still the `REPLACE` placeholder, otherwise `set`, plus ` ...` and the last 4 characters when the token is at least 12 characters. Never the token. `get lte.sms.pass` prints `set` or `(none)`.
+`get lte.token` prints `(none)` if empty or still the `REPLACE` placeholder, otherwise `set`, plus ` ...` and the last 4 characters when the token is at least 12 characters. Never the token.
 
 `lte test` replies immediately:
 
@@ -168,7 +168,7 @@ set lte.interval 3600
 lte checkin
 ```
 
-`set lte.mode sms` is **Err** on this image (`Err - sms disabled (build without LTE_SMS_ENABLE)`). Periodic is the default.
+`set lte.mode` accepts `off` or `periodic` (`Err - off|periodic` otherwise). Periodic is the default. An old `/lte.cfg` line `mode=sms` loads as periodic and is saved back as `periodic`.
 
 ### 4. How to tell the repeater works
 
@@ -200,7 +200,7 @@ lte checkin
 | GPS auto-location | on, interval 12 h, move 200 m, mesh coarse, grid 1000 m. Boot 300 s, periodic 120 s |
 | Failure backoff | 5 min, 10, 20, 40 … cap at interval; reset on success |
 | Per-attempt cap | 180 s, then `AT+QPOWD` / `POWERED DOWN`, else PWRKEY off pulse |
-| SMS / eDRX | compiled out unless `-DLTE_SMS_ENABLE=1` (not shipped) |
+| Commands | check-in reply only (`GET /api/dev/<id>/commands`). Text messaging is not implemented |
 | TLS | `lte.tls verify` (default). `off` is USB serial only |
 
 ---
@@ -224,9 +224,8 @@ Works on USB serial and remote admin (`MyMesh::handleCommand`). Every reply is o
 | `lte checkin` | Queue HTTPS check-in (refused if not configured or busy) |
 | `lte last [n]` | Page n of the last test / gps / at / user check-in (RAM only, 2048-byte body) |
 | `lte ver` | `MeshCore RAK LTE Repeater 1.0.0-beta.1 seq <n> build <id> board RAK_4631_repeater_lte ota=1` |
-| `get lte` / `get lte.*` / `set lte.*` | Prefs in `/lte.cfg`. Token and SMS pass never echoed |
+| `get lte` / `get lte.*` / `set lte.*` | Prefs in `/lte.cfg`. The token is never echoed |
 | `get/set lte.tls` | `verify` (default) or `off`. Setting it is USB serial only (`Err - serial only` from mesh admin and from a dashboard `cli` job). `off` skips the clock check and the CA file and uses `seclevel` 0 |
-| `get/set lte.sms.key` | HMAC secret, 16..64 printable characters, no spaces. `get` is `set` or `(none)`. Set from USB serial or an authenticated mesh admin only (`Err - serial only` otherwise). Never echoed. Empty clears it. Not settable by SMS |
 | `get/set lte.gps` | `on` or `off`, default on. Independent of `lte.mode` |
 | `get/set lte.gps.interval` | Hours 0..168, default 12. `0` = boot fix only |
 | `get/set lte.gps.move` | Metres 10..20000, default 200. Periodic/locate accept if the exact fix moved farther, or if no exact fix is stored |
@@ -259,7 +258,7 @@ Admin text over the mesh, and a dashboard `cli` job, both get a single-line repl
 | --- | --- |
 | `lte` / `lte help` | `lte: status test[ scan] gps[ auto] at <c> at! <s> <c> off abort checkin last [n] ver help 2\|3` |
 | `lte help 3` | `update check\|start[ force]\|status\|auto\|abort\|clear\|local [sha] [name] \| ufs put\|ls\|rm \| ota.url channel minv pubkey check auto` |
-| `lte help 2` | `set/get lte.url id token apn interval minv mode tls sms.allow sms.pass sms.key sms.ctr gps[.int .move .mesh .grid .last] \| timeout <s> \| idle <s>` |
+| `lte help 2` | `set/get lte.url id token apn interval minv mode tls gps[.int .move .mesh .grid .last] \| timeout <s> \| idle <s>` |
 | `lte status` | `mode=periodic int=3600 cfg=no modem=off run=- last=none fails=0 csq=99 batt=4012mV tls=verify` (`run` is `-`, `test`, `gps`, `at`, `checkin`, `ota`, `hold`, or `shutdown`) |
 | `get lte.ota.pubkey` | `default ed25519 2f25da45...` or `override ed25519` plus the first 8 hex digits and `...`. The full key is never in a reply |
 | `get lte.ota.url` | `(default) https://github.com/just-stuff-tm/MeshCore-RAK-LTE-Repeater/releases/download/beta/rak-lte.manifest` until an override is set. Channel `stable` swaps `beta` for `stable` in that path |
@@ -272,9 +271,6 @@ Admin text over the mesh, and a dashboard `cli` job, both get a single-line repl
 | `lte last` / `lte last <n>` | `[n/m]` plus 140 characters of `head \| body` (reply at most 159). Nothing yet: `(no result yet)`. Bad page: `Err - page 1..m` |
 | `lte ver` | `MeshCore RAK LTE Repeater 1.0.0-beta.1 seq <n> build <sha> board RAK_4631_repeater_lte ota=1` (`-dirty` when the tree is dirty). `ota=1` on this image |
 | `get lte.token` | `(none)` if empty or the `REPLACE` placeholder; otherwise `set`, and ` ...` plus the last 4 characters when the token is at least 12 characters. The token is never sent. |
-| `get lte.sms.pass` | `set` or `(none)` |
-| `get lte.sms.key` | `set` or `(none)`. The secret is never in a reply |
-| `get lte.sms.ctr` / `set lte.sms.ctr <n>` | The replay counter, decimal `0..4294967295`. Set is USB serial or mesh admin (`Err - serial only` for a dashboard `cli` job). SMS cannot set it |
 | `get lte.tls` | `verify` or `off` |
 | `set lte.tls off` | `Err - serial only` (mesh admin and dashboard). USB serial may set `verify` or `off` |
 | `lte update auto` | `auto=off check=24 last=none` |
@@ -290,7 +286,7 @@ Long AT replies are stored compactly: the echoed command line and a bare `OK` ar
 
 ## LTE preferences
 
-Every `lte.*` setting has `get` and `set`. A non-admin mesh sender is refused with `Err - admin only` before these run. SMS cannot set a preference. It can only send `update check`, `update start`, `checkin`, `loc`, `auto on`, and `auto off`. There is no `lte` solar preference. Solar state is the stock `batt` line (`solar_chg`).
+Every `lte.*` setting has `get` and `set`. A non-admin mesh sender is refused with `Err - admin only` before these run. Check-in, locate, and update commands arrive only in the check-in reply. There is no `lte` solar preference. Solar state is the stock `batt` line (`solar_chg`).
 
 Who may set: **S** USB serial, **A** authenticated mesh admin, **D** dashboard `cli` job (remote, not admin).
 
@@ -302,11 +298,7 @@ Who may set: **S** USB serial, **A** authenticated mesh admin, **D** dashboard `
 | `lte.apn` | `get lte.apn` / `set lte.apn [apn]` | No `"`. Empty is allowed and `get` prints `(empty)`. `Err - bad apn` | `hologram` | y (`apn`) | S, A, D |
 | `lte.interval` | `get lte.interval` / `set lte.interval <sec>` | 60..604800 seconds. `Err - 60..604800` | `3600` | y (`interval`) | S, A, D |
 | `lte.minv` | `get lte.minv` / `set lte.minv <mV>` | 3000..4300, check-in and GPS gate. `Err - 3000..4300` | `3400` | y (`minv`) | S, A, D |
-| `lte.mode` | `get lte.mode` / `set lte.mode <mode>` | `off`, `periodic`, or `sms`. `sms` only if the image was built with `LTE_SMS_ENABLE`, otherwise `Err - sms disabled (build without LTE_SMS_ENABLE)`. Other text: `Err - off\|periodic\|sms` | `periodic` | y (`mode`) | S, A, D |
-| `lte.sms.allow` | `get lte.sms.allow` / `set lte.sms.allow [list]` | Up to 4 numbers, comma-separated. Empty `get` is `(empty)`. `Err - max 4 numbers` | empty | y (`sms_allow`) | S, A, D |
-| `lte.sms.pass` | `get lte.sms.pass` / `set lte.sms.pass [pass]` | No spaces, at most 32 characters. `get` is `set` or `(none)`. Empty clears. `Err - no spaces` / `Err - too long` | `(none)` | y (`sms_pass`) | S, A, D |
-| `lte.sms.key` | `get lte.sms.key` / `set lte.sms.key [key]` | Empty clears, or 16..64 bytes in the range 33..126. `get` is only `set` or `(none)`. `Err - 16..64`. A dashboard job gets `Err - serial only` | `(none)` | y (`sms_key`) | S, A |
-| `lte.sms.ctr` | `get lte.sms.ctr` / `set lte.sms.ctr <n>` | Decimal uint32, `0..4294967295`, no sign and no extra characters. `Err - 0..4294967295`. A dashboard job gets `Err - serial only`. SMS does not change it except by a newer valid command | `0` | y (`sms_ctr`) | S, A |
+| `lte.mode` | `get lte.mode` / `set lte.mode <mode>` | `off` or `periodic`. Other text, including a typed `sms`: `Err - off\|periodic`. An old file with `mode=sms` loads as `periodic` | `periodic` | y (`mode`) | S, A, D |
 | `lte.tls` | `get lte.tls` / `set lte.tls verify\|off` | Exactly `verify` or `off`. `Err - verify\|off`. Any remote set, including back to `verify`, is `Err - serial only` | `verify` | y (`tls`) | S |
 | `lte.gps` | `get lte.gps` / `set lte.gps on\|off` | `Err - on\|off` | `on` | y (`gps`) | S, A, D |
 | `lte.gps.interval` | `get lte.gps.interval` / `set lte.gps.interval <hours>` | 0..168. `0` is a boot fix only. `Err - 0..168` | `12` | y (`gps_int`) | S, A, D |
@@ -321,11 +313,13 @@ Who may set: **S** USB serial, **A** authenticated mesh admin, **D** dashboard `
 | `lte.ota.channel` | `get lte.ota.channel` / `set lte.ota.channel beta\|stable` | Used only when `lte.ota.url` is empty. `Err - beta\|stable`. A stored value other than `stable` loads as `beta` | `beta` | y (`ota_channel`) | S, A, D |
 | `lte.ota.minv` | `get lte.ota.minv` / `set lte.ota.minv <mV>` | 3300..4300, OTA battery gate (not `lte.minv`). `Err - 3300..4300` | `3900` | y (`ota_minv`) | S, A, D |
 | `lte.ota.pubkey` | `get lte.ota.pubkey` / `set lte.ota.pubkey <64 hex>\|default\|-` | `default` or `-` clears the override. `none` is `Err - key required` and does not change the key. Bad hex is `Err - 64 hex chars`. `get` is `default ed25519 <8 hex>...` or `override ed25519 <8 hex>...` | built-in `2f25da45e0c184d1e6540f9386d87bfea9515612e05ba493276385072bbc9f47` | y (`ota_pub` only when overridden) | S, A, D |
-| `lte.ota.auto` | `get lte.ota.auto` / `set lte.ota.auto on\|off` | `Err - on\|off`. SMS `auto on` / `auto off` sets this and does not change the hours | `off` | y (`ota_auto`) | S, A, D |
+| `lte.ota.auto` | `get lte.ota.auto` / `set lte.ota.auto on\|off` | `Err - on\|off` | `off` | y (`ota_auto`) | S, A, D |
 | `lte.ota.check` | `get lte.ota.check` / `set lte.ota.check <hours>` | 1..720. `Err - 1..720` | `24` | y (`ota_check`) | S, A, D |
 | `lte.ota.auto.hours` | `get lte.ota.auto.hours` / `set lte.ota.auto.hours <hours>` | Alias of `lte.ota.check`. Same range and the same error. Not a separate value | `24` | y (written as `ota_check`) | S, A, D |
 
 `/lte.cfg` also stores `ca_len`, `ca_xor`, `fix_lat`, and `fix_lon`. Those are not CLI preferences. `ca_len` / `ca_xor` record the CA bundle already uploaded to the modem. `fix_lat` / `fix_lon` are the exact GNSS store.
+
+`/lte.cfg` is text, one `key=value` per line. It is not a packed record. Old files that still contain `sms_allow`, `sms_pass`, `sms_key`, `sms_ctr`, or `mode=sms` still load: those keys are ignored, and `mode=sms` is treated as `periodic`. A save writes `off` or `periodic` and does not write the sms keys.
 
 ## LTE commands
 
@@ -340,20 +334,20 @@ Same access gate as the preferences: a non-admin mesh sender gets `Err - admin o
 | `lte test` | none | Start the modem self-test. `OK started - read result: lte last` or `Err - lte busy` | S, A, D |
 | `lte test scan` | none | Self-test plus `AT+COPS=?` | S, A, D |
 | `lte gps` | none | Bench GNSS, up to 5 min, any fix | S, A, D |
-| `lte gps auto` | none | One auto-location now (300 s, quality filter). `Err - low battery` when the last sample is under `lte.minv`. SMS `loc` starts the same kind of run | S, A, D |
+| `lte gps auto` | none | One auto-location now (300 s, quality filter). `Err - low battery` when the last sample is under `lte.minv`. A server `locate` starts the same kind of run | S, A, D |
 | `lte at` | `<cmd>` | Raw AT, using the current timeout. A command that asks for GNSS position is S, D, or A only (`Err - position is serial/LTE only` otherwise) | S, A, D |
 | `lte at!` | `<sec> <cmd>` | Raw AT with timeout 1..180 s. Same position rule. `Err - lte at! <sec> <cmd>` | S, A, D |
 | `lte timeout` | `<sec>` | Set the default AT timeout, 1..180 s (also `set lte.timeout`). Not saved. `Err - 1..180` | S, A, D |
 | `lte idle` | `<sec>` | Set the AT-session idle, 10..600 s (also `set lte.idle`). Not saved. `Err - 10..600` | S, A, D |
 | `lte off` | none | Power the modem off now. If an OTA job is running, abort it first | S, A, D |
 | `lte abort` | none | Stop test, check-in, GPS, AT, or OTA, then power off. `Err - nothing running` when already idle | S, A, D |
-| `lte checkin` | none | Queue one HTTPS check-in. `Err - mode off`, `Err - not configured`, or `Err - lte busy`. SMS `checkin` does the same | S, A, D |
+| `lte checkin` | none | Queue one HTTPS check-in. `Err - mode off`, `Err - not configured`, or `Err - lte busy` | S, A, D |
 | `lte last` | none | Page 1 of the last test, GPS, AT, or user check-in | S, A, D |
 | `lte last` | `<n>` | Page n. `Err - page` when n is not a number. `Err - page 1..m` when it is out of range | S, A, D |
 | `lte ver` | none | Fork name, semver, seq, build id, board, `ota=1` | S, A, D |
-| `get lte` | none | Short line: mode, interval, minv, id, sms, suppressed | S, A, D |
-| `lte update check` | none | Fetch the manifest and compare. Does not take `force`. SMS `update check` | S, A, D |
-| `lte update start` | none | Download and flash when `seq` is newer. `Err - batt <mv>mV < <minv>` when the last sample is already low. SMS `update start` | S, A, D |
+| `get lte` | none | Short line: `m=<mode> i=<sec> v=<mV> id=<id>` (mode, interval, minv, id) | S, A, D |
+| `lte update check` | none | Fetch the manifest and compare. Does not take `force` | S, A, D |
+| `lte update start` | none | Download and flash when `seq` is newer. `Err - batt <mv>mV < <minv>` when the last sample is already low | S, A, D |
 | `lte update start` | `force` | Also allow a missing or older `seq`. Same `seq` stays `update: current`. Dashboard and any other remote non-admin get `Err - serial only` | S, A |
 | `lte update status` | none | Phase, result, flash record, `pub=default\|override`, `auto=on\|off` | S, A, D |
 | `lte update auto` | none | `auto=<on\|off> check=<hours> last=<result>` | S, A, D |
@@ -379,7 +373,7 @@ A RAK4631 already running a stock MeshCore repeater can take this firmware over 
 | `/regions2` | 3 reserved bytes, default id, home id, wildcard flags, next id, then records of id, parent, 31-byte name, flags, 128-byte pad | Loaded. This image does not define `DEFAULT_FLOOD_SCOPE_NAME`, so a missing file does not create a region |
 | `/lte.cfg` | LTE and OTA preferences only | Created on the first `set` that saves. Missing file means the LTE defaults (including `lte.ota.check` 24 and auto off). Stock firmware does not open this file |
 
-Nothing in the LTE, OTA, TLS, or SMS code renames, reformats, or deletes `/_main.id`, `/prefs.json`, `/com_prefs`, `/s_contacts`, or `/regions2`. `erase` on USB serial is still the only command that formats the filesystem, and it is not run at boot.
+Nothing in the check-in code renames, reformats, or deletes `/_main.id`, `/prefs.json`, `/com_prefs`, `/s_contacts`, or `/regions2`. `erase` on USB serial is still the only command that formats the filesystem, and it is not run at boot.
 
 `GPS_GUARD` is not defined for this repeater, same as the RAK4631 repeater build. `gps.fence` and `gps.guard` are compiled out of `NodePrefs`. If a file from a build that did define `GPS_GUARD` contains those two keys, they are skipped and the other fields still load. A later prefs save rewrites `/prefs.json` without them.
 
@@ -430,7 +424,7 @@ Dynamic sensor channels start at 2 and this tree's environment manager stops at 
 | Channel | LPP type | Meaning | Units / codes |
 | --- | --- | --- | --- |
 | 110 | Analog Input (2) | RSSI from the last modem session | dBm, `-113 + 2×CSQ`, 0.01 resolution (integer dBm is exact). Omitted when CSQ is 99 or outside 0..31 |
-| 111 | Digital Input (0) | Modem state | `0` off (driver Off, no session). `1` on (powered, no session, including OTA hold). `2` running (check-in, GNSS, test, AT, OTA, SMS listen, power-on, or shutdown, including the PWRKEY pulse while the driver still says Off) |
+| 111 | Digital Input (0) | Modem state | `0` off (driver Off, no session). `1` on (powered, no session, including OTA hold). `2` running (check-in, GNSS, test, AT, OTA, power-on, or shutdown, including the PWRKEY pulse while the driver still says Off) |
 | 112 | Generic Sensor (100) | Seconds since the last successful check-in | unsigned seconds. Omitted until the first success this boot. Float32 encoding, exact through 2^24 s. Lost on reboot |
 | 113 | Digital Input (0) | Consecutive check-in failures | count 0..250, cleared on success. RAM, this boot |
 | 114 | Digital Input (0) | LTE battery-low flag | `1` when the cached millivolt sample is non-zero and below `lte.minv`, else `0`. No new ADC sample |
@@ -444,7 +438,7 @@ The CayenneLPP object is `MAX_PACKET_PAYLOAD - 4` bytes (180). The reply is a 4-
 
 Default **on**, independent of `lte.mode` (Off / unconfigured still take GPS fixes). First run is after the boot check-in, or `kBootDelayMs+30s` (90 s) if check-ins are off or unconfigured. Kind **BOOT** always accepts a valid exact fix. Later runs are **PERIODIC** (120 s timeout): accept only if there is no stored exact fix or the exact fix moved more than `lte.gps.move` metres (haversine, R=6371000). Interval `0` means boot fix only. Battery below `lte.minv` skips the run (`skipped low battery`, retry in 1 h). Failures (no fix, poor fix, QGPS/modem fail, abort) retry in 1 h, at most 3 consecutive retries, then the normal interval.
 
-Auto-location accepts a fix only with HDOP ≤ 5.0 and sats ≥ 4 (and all 11 `+QGPSLOC` fields). Bench `lte gps` still accepts any parseable fix and stores it as the exact fix, but it does not move the mesh. `lte gps auto` and a server/SMS locate use a 300 s timeout and the same accept rules. When `lte.gps` is off, explicit locate still runs and can refresh the exact store, but does **not** write node lat/lon.
+Auto-location accepts a fix only with HDOP ≤ 5.0 and sats ≥ 4 (and all 11 `+QGPSLOC` fields). Bench `lte gps` still accepts any parseable fix and stores it as the exact fix, but it does not move the mesh. `lte gps auto` and a server locate use a 300 s timeout and the same accept rules. When `lte.gps` is off, explicit locate still runs and can refresh the exact store, but does **not** write node lat/lon.
 
 `lte abort` cancels an auto run (`aborted` in `get lte.gps.last`), powers the modem down, and schedules a retry.
 
@@ -461,21 +455,15 @@ Auto-location accepts a fix only with HDOP ≤ 5.0 and sats ≥ 4 (and all 11 `+
 | `loc_age_s` | number | seconds since that fix. Omitted after reboot until a new fix |
 | `loc_mesh` | string | always: `coarse` or `off` |
 | `loc_res` | string | last auto-location: `ok` `moved` `unchanged` `nofix` `poor` `lowbatt` `modem` `off` `aborted` (omit if no run yet) |
-| `loc_req` | string | `server` or `sms` on the follow-up check-in that answers a locate request |
+| `loc_req` | string | `server` on the follow-up check-in that answers a locate request |
 
 `loc_res` `ok` / `moved` means the exact fix was accepted (boot, or it moved by more than `lte.gps.move`). When `lte.gps.mesh` is `coarse`, that is also when the cell was published. When mesh is `off`, `ok` / `moved` means only the exact store was updated. `unchanged` means the fix was not accepted, or the coarse cell did not change. `off` means `lte.gps` is off: a locate can still refresh the exact store and does not write node lat/lon. After a reboot the persisted exact fix is `loc_src` `gps` without `loc_hdop`, `loc_sats`, or `loc_age_s` until the next fix.
 
-Wake codes: `0` timer, `1` boot, `2` sms, `3` locate follow-up.
+Wake codes: `0` timer, `1` boot, `3` locate follow-up. Code `2` is retired and is not sent.
 
 ### Server locate
 
 Worker command `locate` (aliases `gps`, `loc`) in the check-in response. Ack `locate queued`, or error `rate limit` / `low battery`. After the modem is down, Idle starts a 300 s LOCATE run. Success or failure arms a follow-up check-in (`gForceCheckin`, wake `3`, `loc_req`) unless the battery is low. A locate request less than 300 s after the previous locate run ended is `rate limit`. Not accepted as `cli lte gps auto`.
-
-### SMS locate (Hologram C2D, no reply)
-
-Command body: `<lte.sms.pass> loc` (aliases `gps`, `locate`; verb case-insensitive; passphrase exact and non-empty). No sender allowlist (`lte.sms.allow` is not used). Never sends an SMS; the result goes out in the next check-in JSON. Logs only `lte sms: loc`, never the passphrase or raw body.
-
-Release image (`LTE_SMS_ENABLE` off): after a successful check-in, if `lte.sms.pass` is set, the firmware polls `AT+CMGL="REC UNREAD"`, matches `loc`, deletes inspected messages, then shuts the modem down. A poll failure does not fail the check-in. An SMS sent while the modem is off waits at the carrier until the next check-in attach, so latency is up to `lte.interval`. Real-time SMS needs the `LTE_SMS_ENABLE` listen build, which also handles `<pass> loc` in `prepareSms` before the allowlist (no reply).
 
 ---
 
@@ -490,7 +478,7 @@ Arduino pin = nRF port via `variants/rak4631/variant.cpp` `g_ADigitalPinMap` (0�
 | nRF RX ← BG77 TX | P0.15 / `PIN_SERIAL1_RX` (15) | Zephyr: IO pin 34 RXD1 = P0.15. RAK5860 pin 34 WIS_RX = BG77 MAIN_TX. `variant.h:126`. | **VERIFIED** (doc + code) |
 | 3V3_S / GNSS bias | P1.02 / `WB_IO2` (34) | RAK5860 DS: “3V3_S is controlled by IO2 of WisBlock (P1.02 of NRF52840)” and must be HIGH for the active GNSS antenna. [RAK19007 DS](https://docs.rakwireless.com/product-categories/wisblock/rak19007/datasheet/): IO2=1 turns 3V3_S on. `variant.h:45`. Held LOW except during `lte gps`. | **VERIFIED** (doc + code) |
 | WIS_DISABLE | P0.21 / `WB_IO3` (21) | RAK5860 pin 31 WIS_DISABLE. Zephyr IO pin 31 = IO3 = P0.21. `variant.h:46`. Not driven (Hi-Z). Function (RF mute vs something else) is not described in the DS comment table. | Pin **VERIFIED**. Function **UNVERIFIED** |
-| WIS_RI | P0.24 / `WB_I2C2_SDA` (24) | RAK5860 pin 35 WIS_RI. Zephyr IO pin 35 = I2C2_SDA = P0.24. `variant.h:55`. Used only if SMS is compiled in. Polarity (active-low) is a guess. | Pin **VERIFIED** (connector numbers). Polarity **UNVERIFIED** |
+| WIS_RI | P0.24 / `WB_I2C2_SDA` (24) | RAK5860 pin 35 WIS_RI. Zephyr IO pin 35 = I2C2_SDA = P0.24. `variant.h:55`. The pin is not armed by this image. The driver detaches the interrupt on power-on and shutdown. Polarity (active-low) is a guess. | Pin **VERIFIED** (connector numbers). Polarity **UNVERIFIED** |
 | Battery ADC | P0.05 / `PIN_VBAT_READ` | `variant.h` PIN_A0=5, `RAK4631Board::getBattMilliVolts()`. | **VERIFIED** (code) |
 
 SX1262 uses Arduino 37–47 (`SX126X_POWER_EN`, NSS, DIO1, BUSY, SPI). No overlap with IO1/IO2/UART1. LEDs are P1.03/P1.04. `initVariant()` only touches LEDs. `RAK4631Board::begin()` does not drive IO1/IO2 (the IO2-high constructor is `#ifdef ETHERNET_ENABLED` only). `PIN_GPS_1PPS` is 17 (same as IO1); GPS is compiled out (`-UENV_INCLUDE_GPS`).
@@ -559,7 +547,7 @@ next_pub=<64 lowercase hex>
 
 Each line ends with `\n`. The `seq=` line is omitted when the manifest has no `seq`, and `next_pub=` is omitted when that field is absent, so an older manifest still verifies. When both are present, `seq` comes first. The `sig=` line is not part of the message. Any change to a signed field changes the message. `version` is the fork semver (`1.0.0-beta.1`), shown in `update: current` and `update: available`. Offer and apply decisions use `seq`, not a string compare of `version`.
 
-`seq` is compared with `FW_OTA_SEQ`, which `build_id.py` sets from `git rev-list --count HEAD` (0 if git does not answer). A manifest is offered only when `seq` is greater than that count. The same `seq` is `update: current` even if the hash differs, and `force` does not reinstall it. A smaller `seq` is `update: err downgrade`. A manifest with no `seq` is `update: err no seq` for `lte update check`, `lte update start`, SMS, and auto-update. `lte update start force` (USB serial or authenticated mesh admin only) skips the missing-`seq` and downgrade gates, then downloads only when the hash differs. It still requires the signature, the board, the size, and the battery. SMS and auto-update cannot force.
+`seq` is compared with `FW_OTA_SEQ`, which `build_id.py` sets from `git rev-list --count HEAD` (0 if git does not answer). A manifest is offered only when `seq` is greater than that count. The same `seq` is `update: current` even if the hash differs, and `force` does not reinstall it. A smaller `seq` is `update: err downgrade`. A manifest with no `seq` is `update: err no seq` for `lte update check`, `lte update start`, and auto-update. `lte update start force` (USB serial or authenticated mesh admin only) skips the missing-`seq` and downgrade gates, then downloads only when the hash differs. It still requires the signature, the board, the size, and the battery. Auto-update cannot force.
 
 The production signing seed stays offline. This repo does not name a key path and the tests use a throwaway key only. `tools/rak-lte/ota-keygen.py` is for those tests. A release manifest is signed with the offline seed whose public half is the built-in key above.
 
@@ -577,7 +565,7 @@ python3 tools/rak-lte/make-ota-manifest.py rak-lte.manifest --verify 2f25da45e0c
 
 `firmware.bin` is the PlatformIO app image (vector table at byte 0, not a full-chip dump). The script checks the stack pointer, the reset vector, and the size, and prints the lowercase SHA-256.
 
-`set lte.ota.pubkey <64 hex>` stores an override. `get` shows `override ed25519` plus 8 hex digits. `set lte.ota.pubkey -` or `default` returns to the built-in key. `none` is `Err - key required`. An empty `ota_pub` line in an old `/lte.cfg` loads as the built-in key. A stored 64-hex `ota_pub` stays an override. New prefs (`sms_key`, `sms_ctr`, `tls`, `ca_len`, `ca_xor`, `ota_auto`, `ota_check`, `ota_channel`) are written with the OTA lines. A file that lacks them still loads. An old `ota_auto_h` line is read as `lte.ota.check` and is not written back.
+`set lte.ota.pubkey <64 hex>` stores an override. `get` shows `override ed25519` plus 8 hex digits. `set lte.ota.pubkey -` or `default` returns to the built-in key. `none` is `Err - key required`. An empty `ota_pub` line in an old `/lte.cfg` loads as the built-in key. A stored 64-hex `ota_pub` stays an override. New prefs (`tls`, `ca_len`, `ca_xor`, `ota_auto`, `ota_check`, `ota_channel`) are written with the OTA lines. A file that lacks them still loads. An old `ota_auto_h` line is read as `lte.ota.check` and is not written back. Legacy `sms_allow`, `sms_pass`, `sms_key`, and `sms_ctr` lines are ignored and are not written back.
 
 Optional `next_pub=<64 hex>` is part of the signed message. When that manifest verifies and the image is about to be flashed, the device stores it as the pubkey override (or clears the override when `next_pub` is the built-in key). A flash that fails after that save leaves the override in place. `set lte.ota.pubkey default` restores the built-in key so the same manifest can be retried. Check-only jobs do not rotate the key.
 
@@ -620,27 +608,9 @@ Before the first request of a session the firmware compares `AT+QFLST` size and 
 
 Any of those commands failing closes the session. `set lte.tls off` (USB serial only) skips the clock and the CA file, sets `seclevel` 0 and `ignorelocaltime` 1, and still sets sslversion 4, ciphersuite `0xFFFF`, and SNI.
 
-### SMS commands
+### Commands
 
-Hologram cloud-to-device SMS is addressed by device id. The SIM has no phone number. The dashboard queues the SMS while the modem sleeps. The normal image reads the inbox at the end of a successful check-in (when `lte.sms.pass` or `lte.sms.key` is set). The `LTE_SMS_ENABLE` build also reads it in real time. A telemetry read never wakes the modem.
-
-Recommended body:
-
-```
-rak <counter> <cmd...> <mac>
-```
-
-`mac` is the first 16 hex characters of HMAC-SHA512. The key is `lte.sms.key`. The message is `rak|<counter>|<cmd>` after the command is lowercased and its whitespace collapsed. The counter digits are used as written. The counter is a decimal uint32 and must be strictly greater than `lte.sms.ctr` in `/lte.cfg`. The counter is stored only after a valid MAC and an allowed command. Allowed commands, exactly: `update check`, `update start`, `checkin`, `loc`, `auto on`, `auto off`. Anything malformed, unsigned, replayed, or not in that list is deleted and a line is added to `lte last` (`sms: ignored …`). The key and the raw body are not logged.
-
-`update start` and auto-update use the same signature, `seq`, and battery rules as a manual start. `update check` does not require the battery. SMS cannot pass `force`. If an SMS update and auto-update are both due in the same check-in, the SMS job runs and auto waits for the next interval.
-
-`<passphrase> loc` still queues a locate. HMAC is the way to send the other commands. Build a body without printing the key:
-
-```sh
-python3 tools/rak-lte/make-sms-cmd.py --key-file sms.key --counter 7 --cmd "update start"
-```
-
-The key may also come from the `SMS_KEY` environment variable. On the Hologram dashboard, open the device and send an SMS to that device id. The REST call is `POST https://dashboard.hologram.io/api/1/sms/incoming` with the device id and the body. No API key belongs in this repo.
+Commands reach the device only in the check-in reply (`GET /api/dev/<id>/commands`). Text messaging is not implemented. A telemetry read never wakes the modem.
 
 ### Auto-update
 
@@ -713,7 +683,7 @@ python3 tools/rak-lte/ota-local-test.py --port /dev/ttyACM0 \
 
 TLS verification is on by default, so the peer certificate has to chain to a root in the bundle. The ed25519 signature still authenticates the manifest: the device will not report an update or enter the flasher unless `sig` verifies with the built-in key or the override and the file hash matches the signed `sha256`. A bad signature is `update: err sig`. Verification cannot be turned off.
 
-`seq` is the rollback check. A manifest is applied only when `seq` is greater than `FW_OTA_SEQ` (`git rev-list --count HEAD` at build time). The same count is current. An older count is `update: err downgrade` unless `lte update start force` is sent from USB serial or an authenticated mesh admin. A manifest with no `seq` is refused the same way (`update: err no seq`) by check, start, SMS, and auto-update; `force` is the only bypass, and it still will not reinstall an image whose `seq` equals the running firmware. Rotate the key with `next_pub` on a manifest signed by the current key, or with `set lte.ota.pubkey`. The bench path `lte update local` skips the signature; it is refused over the mesh (`Err - serial only`).
+`seq` is the rollback check. A manifest is applied only when `seq` is greater than `FW_OTA_SEQ` (`git rev-list --count HEAD` at build time). The same count is current. An older count is `update: err downgrade` unless `lte update start force` is sent from USB serial or an authenticated mesh admin. A manifest with no `seq` is refused the same way (`update: err no seq`) by check, start, and auto-update; `force` is the only bypass, and it still will not reinstall an image whose `seq` equals the running firmware. Rotate the key with `next_pub` on a manifest signed by the current key, or with `set lte.ota.pubkey`. The bench path `lte update local` skips the signature; it is refused over the mesh (`Err - serial only`).
 
 ### Bench fixes (v1.19 LTE)
 
@@ -732,8 +702,6 @@ From the repo root:
 ```sh
 pio run -e RAK_4631_repeater
 pio run -e RAK_4631_repeater_lte
-# SMS/eDRX proof only (do not ship):
-PLATFORMIO_BUILD_FLAGS='-DLTE_SMS_ENABLE=1' pio run -e RAK_4631_repeater_lte
 ```
 
 nRF52 UF2:
@@ -750,7 +718,7 @@ OTA (no extra flash, in this firmware): the section above. The RAK15001 plan is 
 
 The RAK4631 has no RTC battery, so the mesh clock goes back to 2024 after every reboot. With `lte.clock.auto on` (default):
 
-- **GNSS** (`lte gps`, `lte gps auto`, boot/periodic auto-location, SMS/server locate): every parseable `+QGPSLOC` reply with a 2D/3D fix and the date field gives UTC from `hhmmss.sss` + `ddmmyy`. The clock is set when it is unset (before 2025-01-01) or more than 60 s off. A poor fix still has good time, so this runs before the HDOP/sats filter.
+- **GNSS** (`lte gps`, `lte gps auto`, boot/periodic auto-location, server or CLI locate): every parseable `+QGPSLOC` reply with a 2D/3D fix and the date field gives UTC from `hhmmss.sss` + `ddmmyy`. The clock is set when it is unset (before 2025-01-01) or more than 60 s off. A poor fix still has good time, so this runs before the HDOP/sats filter.
 - **Network** (fallback): the `AT+QLTS=2` / `AT+CCLK?` replies already read before every HTTPS request (check-in and OTA). Local time minus the `±zz` quarter-hour zone = UTC. Used only while the clock is still unset; GPS always wins. Two-digit years 80..99 are 19xx, so the BG77 default `80/01/06` (no NITZ) is rejected.
 - A clock set by hand this boot (`clock sync`, `time <epoch>`) is not changed by GPS unless it is still before 2025. In `GPS_GUARD` builds GPS moves a valid clock at most `GPS_GUARD_TIME_MAX_STEP` seconds.
 - One serial line when the clock changes: `lte: clock set from GPS` or `lte: clock set from network`. No coordinates.

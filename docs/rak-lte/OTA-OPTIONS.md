@@ -1,6 +1,6 @@
 # OTA path: RAK15001 staging + forked Adafruit bootloader
 
-This is the only update path for the RAK4631 repeater. There is no helper MCU and no phone BLE-DFU step in the field. The prototype firmware does not implement the download yet. `start update` (HTTPS command or SMS) logs `not implemented` and, for SMS, replies with that text.
+This is the only update path for the RAK4631 repeater. There is no helper MCU and no phone BLE-DFU step in the field. The prototype firmware does not implement the download yet. `start update` (an HTTPS command in the check-in reply) logs `not implemented`.
 
 The image the bootloader copies is a normal SoftDevice app: origin `0x26000`, length 815104 bytes (`boards/rak4631.json` `upload.maximum_size`, linker `boards/nrf52840_s140_v6.ld`). The stock Adafruit bootloader on this board is single-bank. It cannot keep two internal copies, so power loss during an internal erase/write is fatal unless the external flash still holds a good image and the bootloader can resume.
 
@@ -59,9 +59,9 @@ Practical sequence: SWD (or the current UF2/serial bootloader) writes the forked
 
 ## `start update` flow
 
-1. The worker command, or an allowlisted SMS `start update`, asks the firmware to stage an image. In this build that path logs `lte: start update not implemented` and does not touch SPI.
+1. The worker command asks the firmware to stage an image. In this build that path logs `lte: start update not implemented` and does not touch SPI.
 2. The future firmware checks the battery (same `lte.minv` gate), raises 3V3_S only while the SPI flash is in use, and downloads the image with the BG77 HTTPS stack into the inactive slot. The nRF52 still does not terminate TLS.
-3. The firmware checks CRC-32 and SHA-256, writes size, version, and `state = staged`, `copy_offset = 0`, posts a command ack, then reboots. In SMS mode it does not need to be registered during the copy; the bootloader does not use the modem.
+3. The firmware checks CRC-32 and SHA-256, writes size, version, and `state = staged`, `copy_offset = 0`, posts a command ack, then reboots. The bootloader does not use the modem.
 4. The forked bootloader copies into `0x26000` with the resume offset above. The app marks itself healthy within N boots or the previous slot is restored.
 
 3V3_S is `WB_IO2`. Raising it also biases the RAK5860 GNSS active antenna. The copy should be as short as possible, and the GNSS antenna current is a reason to keep the antenna disconnected or to gate it separately if the schematic allows. Confirm that the RAK15001 on the chosen sensor slot is actually behind 3V3_S before relying on that rail. Flash standby is microamps if the part is powered only during the copy. That current was not measured here.

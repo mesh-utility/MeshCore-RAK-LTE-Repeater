@@ -34,7 +34,7 @@ enum OtaSeqKind : uint8_t {
 
 OtaSeqKind otaSeqClassify(bool haveSeq, uint32_t seq, uint32_t running);
 
-// automatic (auto-update and SMS) applies only a newer seq.
+// automatic (auto-update) applies only a newer seq.
 // force (USB serial or authenticated mesh admin on `lte update start force`)
 // also allows a missing or older seq. Same seq is never an apply.
 bool otaSeqAllowsApply(OtaSeqKind kind, bool force, bool automatic);

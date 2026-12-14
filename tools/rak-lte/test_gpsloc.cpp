@@ -158,21 +158,6 @@ int main() {
     else pass("parse no QGPSLOC");
   }
 
-  if (gpsLocSmsMatch("secret", "secret loc")) pass("sms match loc");
-  else fail("sms match loc", "false");
-  if (gpsLocSmsMatch("secret", "secret GPS")) pass("sms match GPS");
-  else fail("sms match GPS", "false");
-  if (gpsLocSmsMatch("secret", "secret locate")) pass("sms match locate");
-  else fail("sms match locate", "false");
-  if (!gpsLocSmsMatch("", " loc")) pass("sms empty pass refused");
-  else fail("sms empty pass refused", "true");
-  if (!gpsLocSmsMatch("secret", "wrong loc")) pass("sms pass exact");
-  else fail("sms pass exact", "matched");
-  if (!gpsLocSmsMatch("secret", "secretloc")) pass("sms needs space");
-  else fail("sms needs space", "matched");
-  if (!gpsLocSmsMatch("secret", "secret reboot")) pass("sms other verb");
-  else fail("sms other verb", "matched");
-
   if (gpsCoarseSame(1.0, 1.0 + 1e-6) && !gpsCoarseSame(1.0, 1.0 + 1.1e-6))
     pass("coarse same 1e-6");
   else fail("coarse same 1e-6", "tolerance");
