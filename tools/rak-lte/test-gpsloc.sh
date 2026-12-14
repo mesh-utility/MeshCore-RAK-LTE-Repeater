@@ -47,5 +47,21 @@ if ! "$TD/test_ltetelem"; then
   echo "FAIL test-ltetelem"
   exit 1
 fi
+g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+  -I"$ROOT/examples/simple_repeater/lte" \
+  -o "$TD/test_clocksync" \
+  "$HERE/test_clocksync.cpp" \
+  "$ROOT/examples/simple_repeater/lte/ClockSync.cpp" || {
+  echo "FAIL compile clocksync"
+  exit 1
+}
+if ! "$TD/test_clocksync"; then
+  echo "FAIL test-clocksync"
+  exit 1
+fi
+if ! bash "$HERE/test-direct-ota.sh"; then
+  echo "FAIL test-direct-ota"
+  exit 1
+fi
 echo "PASS test-gpsloc.sh"
 exit 0

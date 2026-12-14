@@ -4,6 +4,10 @@
 
 #include "LteCheckin.h"
 #include "GpsLoc.h"
+#include "ClockSync.h"
+#include "HttpRedirect.h"
+#include "SmsAuth.h"
+#include "TlsSetup.h"
 #if defined(LTE_OTA) && LTE_OTA
 #include "LteOta.h"
 #endif
@@ -52,7 +56,27 @@ using Adafruit_LittleFS_Namespace::FILE_O_READ;
 using Adafruit_LittleFS_Namespace::FILE_O_WRITE;
 using Adafruit_LittleFS_Namespace::File;
 
-static const char* kFw = "rak4631-lte-0.1.0";
+#ifndef FIRMWARE_NAME
+#define FIRMWARE_NAME "MeshCore RAK LTE Repeater"
+#endif
+#ifndef FORK_VERSION
+#define FORK_VERSION "1.0.0-beta.1"
+#endif
+#ifndef FORK_BUILD_ID
+#define FORK_BUILD_ID "unknown"
+#endif
+#ifndef FORK_BUILD_DATE
+#define FORK_BUILD_DATE "unknown"
+#endif
+#ifndef FW_OTA_SEQ
+#define FW_OTA_SEQ 0
+#endif
+#ifndef MESHCORE_UPSTREAM
+#define MESHCORE_UPSTREAM "v1.19.0"
+#endif
+
+// SMS status uses the semver only. Check-in JSON adds the name, seq, and build.
+static const char* kFw = FORK_VERSION;
 static const char* kCfgPath = "/lte.cfg";
 static const char* kPendPath = "/lte.pending";
 
@@ -146,11 +170,12 @@ enum class HSub : uint8_t {
   CodeWait,
   ReadWait,
   ReadArm,
-  ReadDone
+  ReadDone,
+  RedirWait
 };
 
 static Adafruit_LittleFS* gFs = nullptr;
-static char gMeshVer[24] = "v1.19.0";
+static char gMeshVer[24] = FORK_VERSION;
 static void (*gExec)(char* cmd, char* reply) = nullptr;
 
 static char gUrl[120];
@@ -167,7 +192,7 @@ static char gSessUrl[120];
 static char gSessId[40];
 static char gSessToken[88];
 static char gSessApn[64];
-static char gHost[80];
+static char gHost[128];
 
 static BG77Modem gModem;
 static Phase gPhase = Phase::Idle;
@@ -236,6 +261,11 @@ static uint32_t gGpsProgMs = 0;
 static char gGpsErr[72];
 static char gGpsExtra[160];
 static bool gGpsOn = true;
+// lte.clock.auto: GNSS fix / network time set the mesh clock (no RTC battery).
+static bool gClockAuto = true;
+static uint32_t (*gClockGet)() = nullptr;
+static void (*gClockSet)(uint32_t epoch) = nullptr;
+static bool (*gClockManual)() = nullptr;
 static uint32_t gGpsIntHours = 12;
 static uint32_t gGpsMoveM = 200;
 enum class GpsMesh : uint8_t { Off, Coarse };
@@ -294,8 +324,24 @@ static bool gPowerOff = false;
 static char gCmd[160];
 static char gHttp[1400];
 static uint16_t gHttpLen = 0;
-static char gUrlBuf[180];
 static char gJson[960];
+// One URL for check-in and OTA (redirects up to 2048). Not on the stack.
+static char gActiveUrl[HTTP_URL_MAX + 1];
+// QHTTPREAD capture for a redirect body. OTA uses the same buffer.
+static uint8_t gCap[2560];
+static int gHops = 0;
+static bool gUseAbs = false;
+static int gRedirCode = 0;
+static int gSmsUpd = 0;
+static bool gTlsVerify = true;
+static char gSmsKey[65];
+static uint32_t gSmsCtr = 0;
+static uint32_t gCaLen = 0;
+static uint16_t gCaXor = 0;
+static bool gCaHave = false;
+static TlsDrive gTls;
+static bool gTlsSaw = false;
+static int gCfgStep = 0;
 static_assert(sizeof(gJson) + 400 <= sizeof(gHttp), "HTTP buffer must fit headers+JSON");
 static HSub gHsub = HSub::Prep;
 static int gHttpPhase = 0; // 0 deferred, 1 status, 2 get, 3 acks, 4 done
@@ -336,21 +382,15 @@ static uint32_t gSmsStamps[8];
 static uint8_t gSmsStampN = 0;
 static uint32_t gLastSmsReply = 0;
 
-// Bench build: TLS certificate checking is OFF (seclevel 0). The modem will
-// complete TLS with any peer. Fine against a known worker host on the bench;
-// do not ship this as a permanent field setting.
-static const char* kSsl[] = {
+// After the TLS drive: context, SSL id, custom request headers, response headers
+// so a 3xx Location can be read. Certificate check is seclevel 1 unless lte.tls off.
+static const char* kHttpCfg[] = {
     "AT+QHTTPCFG=\"contextid\",1",
     "AT+QHTTPCFG=\"sslctxid\",1",
     "AT+QHTTPCFG=\"requestheader\",1",
-    "AT+QHTTPCFG=\"responseheader\",0",
-    "AT+QSSLCFG=\"sslversion\",1,3",
-    "AT+QSSLCFG=\"ciphersuite\",1,0xFFFF",
-    "AT+QSSLCFG=\"seclevel\",1,0",
-    "AT+QSSLCFG=\"sni\",1,1",
-    "AT+QSSLCFG=\"ignoreretime\",1,1",
+    "AT+QHTTPCFG=\"responseheader\",1",
 };
-static const int kSslN = 9;
+static const int kHttpCfgN = 4;
 
 static void resultSet(const char* s) {
   strncpy(gLastResult, s, sizeof(gLastResult) - 1);
@@ -585,9 +625,38 @@ static void rememberExactHead(const char* text) {
   gExactOverlay = gExactHead[0] != 0;
 }
 
+// One clock offer. GPS corrects drift > 60 s; network only fills an unset clock.
+// A clock set by hand this boot is not fought. The log line has no coordinates.
+static void offerClock(CsSource src, uint32_t cand) {
+  if (!gClockGet || !gClockSet) return;
+  bool manual = gClockManual ? gClockManual() : false;
+  uint32_t maxStep = 0;
+#ifdef GPS_GUARD
+#ifdef GPS_GUARD_TIME_MAX_STEP
+  maxStep = GPS_GUARD_TIME_MAX_STEP;
+#else
+  maxStep = 600;
+#endif
+#endif
+  CsDecision d = csDecide(src, gClockGet(), cand, gClockAuto, manual, maxStep);
+  if (d != CS_SET) return;
+  gClockSet(cand);
+  Serial.println(src == CS_SRC_GPS ? "lte: clock set from GPS" : "lte: clock set from network");
+}
+
+void lteCheckinOfferNetTime(const char* resp) {
+  uint32_t e = 0;
+  if (csParseNet(resp, &e)) offerClock(CS_SRC_NET, e);
+}
+
 static bool parseGpsFix(const char* buf) {
   GpsFix f;
   if (!gpsParseQgpsloc(buf, &f)) return false;
+  // Time from any 2D/3D fix with the date field, before the auto-location quality gate.
+  if (f.nfields >= 10 && f.fix >= 2) {
+    uint32_t e = 0;
+    if (csParseGps(f.utc, f.date, &e)) offerClock(CS_SRC_GPS, e);
+  }
   if (gGpsAuto) {
     if (f.nfields < 11 || !gpsFixQualityOk(f.hdop, f.sats)) {
       gGpsSawPoor = true;
@@ -894,6 +963,22 @@ static void trimCopy(char* dst, size_t cap, const char* src) {
   }
 }
 
+// Decimal uint32. Rejects a sign, a leading plus, extra junk, and overflow.
+static bool parseU32(const char* s, uint32_t* out) {
+  if (!s || *s < '0' || *s > '9') return false;
+  uint64_t c = 0;
+  size_t n = 0;
+  for (; s[n]; n++) {
+    if (s[n] < '0' || s[n] > '9') return false;
+    if (n >= 10) return false;
+    c = c * 10u + (uint64_t)(s[n] - '0');
+    if (c > 4294967295ULL) return false;
+  }
+  if (n == 0) return false;
+  *out = (uint32_t)c;
+  return true;
+}
+
 static bool validId(const char* s) {
   size_t n = strlen(s);
   if (n < 1 || n > 32) return false;
@@ -967,13 +1052,18 @@ static bool saveCfg() {
   const char* mode = "periodic";
   if (gMode == Mode::Off) mode = "off";
   else if (gMode == Mode::Sms) mode = "sms";
-  char buf[1100];
+  // New keys sit before the OTA block. Old files omit them and still load.
+  char buf[1600];
   int n = snprintf(buf, sizeof(buf),
                    "url=%s\nid=%s\ntoken=%s\napn=%s\ninterval=%lu\nminv=%u\nmode=%s\nsms_allow=%s\nsms_pass=%s\n"
-                   "gps=%s\ngps_int=%lu\ngps_move=%lu\ngps_mesh=%s\ngps_grid=%lu\n",
+                   "sms_key=%s\nsms_ctr=%lu\ntls=%s\nca_len=%lu\nca_xor=%u\n"
+                   "gps=%s\ngps_int=%lu\ngps_move=%lu\ngps_mesh=%s\ngps_grid=%lu\nclock_auto=%s\n",
                    gUrl, gId, gToken, gApn, (unsigned long)gInterval, (unsigned)gMinV, mode, gAllow, gPass,
+                   gSmsKey, (unsigned long)gSmsCtr, gTlsVerify ? "verify" : "off",
+                   (unsigned long)(gCaHave ? gCaLen : 0), (unsigned)(gCaHave ? gCaXor : 0),
                    gGpsOn ? "on" : "off", (unsigned long)gGpsIntHours, (unsigned long)gGpsMoveM,
-                   gGpsMesh == GpsMesh::Coarse ? "coarse" : "off", (unsigned long)gGpsGridM);
+                   gGpsMesh == GpsMesh::Coarse ? "coarse" : "off", (unsigned long)gGpsGridM,
+                   gClockAuto ? "on" : "off");
   if (n < 0 || (size_t)n >= sizeof(buf)) {
     f.close();
     return false;
@@ -1005,7 +1095,14 @@ static void applyDefaults() {
   gMode = Mode::Periodic;
   gAllow[0] = 0;
   gPass[0] = 0;
+  gSmsKey[0] = 0;
+  gSmsCtr = 0;
+  gTlsVerify = true;
+  gCaLen = 0;
+  gCaXor = 0;
+  gCaHave = false;
   gGpsOn = true;
+  gClockAuto = true;
   gGpsIntHours = 12;
   gGpsMoveM = 200;
   gGpsMesh = GpsMesh::Coarse;
@@ -1030,8 +1127,10 @@ static void loadCfg() {
   if (!gFs || !gFs->exists(kCfgPath)) return;
   File f = gFs->open(kCfgPath, FILE_O_READ);
   if (!f) return;
-  char buf[1100];
+  char buf[1600];
   size_t n = 0;
+  bool sawCaLen = false;
+  bool sawCaXor = false;
   while (f.available() && n + 1 < sizeof(buf)) buf[n++] = (char)f.read();
   f.close();
   buf[n] = 0;
@@ -1058,7 +1157,34 @@ static void loadCfg() {
       } else gMode = Mode::Periodic;
     } else if (strcmp(line, "sms_allow") == 0) copyClip(gAllow, sizeof(gAllow), v);
     else if (strcmp(line, "sms_pass") == 0) copyClip(gPass, sizeof(gPass), v);
-    else if (strcmp(line, "gps") == 0) {
+    else if (strcmp(line, "sms_key") == 0) {
+      size_t kn = strlen(v);
+      if (kn == 0 || (kn >= 16 && kn <= 64)) copyClip(gSmsKey, sizeof(gSmsKey), v);
+    } else if (strcmp(line, "sms_ctr") == 0) {
+      char* end = nullptr;
+      unsigned long c = strtoul(v, &end, 10);
+      if (end != v && end && *end == 0) gSmsCtr = (uint32_t)c;
+    } else if (strcmp(line, "tls") == 0) {
+      // Anything other than off stays verify (fail closed).
+      gTlsVerify = (strcmp(v, "off") != 0);
+    } else if (strcmp(line, "ca_len") == 0) {
+      char* end = nullptr;
+      unsigned long c = strtoul(v, &end, 10);
+      if (end != v && end && *end == 0) {
+        gCaLen = (uint32_t)c;
+        sawCaLen = true;
+      }
+    } else if (strcmp(line, "ca_xor") == 0) {
+      char* end = nullptr;
+      unsigned long c = strtoul(v, &end, 10);
+      if (end != v && end && *end == 0 && c <= 0xFFFFUL) {
+        gCaXor = (uint16_t)c;
+        sawCaXor = true;
+      }
+    } else if (strcmp(line, "clock_auto") == 0) {
+      if (strcmp(v, "off") == 0) gClockAuto = false;
+      else if (strcmp(v, "on") == 0) gClockAuto = true;
+    } else if (strcmp(line, "gps") == 0) {
       if (strcmp(v, "off") == 0) gGpsOn = false;
       else if (strcmp(v, "on") == 0) gGpsOn = true;
     } else if (strcmp(line, "gps_int") == 0) {
@@ -1103,6 +1229,7 @@ static void loadCfg() {
   if (gInterval < (uint32_t)kMinInterval) gInterval = kMinInterval;
   if (gInterval > (uint32_t)kMaxInterval) gInterval = kMaxInterval;
   if (gMinV < 3000 || gMinV > 4300) gMinV = LTE_MIN_BATT_MV;
+  gCaHave = sawCaLen && sawCaXor && tlsCaMatches(gCaLen, gCaXor);
 }
 
 static void savePending() {
@@ -1160,6 +1287,14 @@ static bool issue(const char* cmd, uint32_t timeoutMs) {
   return true;
 }
 
+static void hostFromUrl(const char* url) {
+  gHost[0] = 0;
+  if (!url || strncmp(url, "https://", 8) != 0) return;
+  copyClip(gHost, sizeof(gHost), url + 8);
+  char* sl = strchr(gHost, '/');
+  if (sl) *sl = 0;
+}
+
 static void copySess() {
   copyClip(gSessUrl, sizeof(gSessUrl), gUrl);
   size_t n = strlen(gSessUrl);
@@ -1167,12 +1302,7 @@ static void copySess() {
   copyClip(gSessId, sizeof(gSessId), gId);
   copyClip(gSessToken, sizeof(gSessToken), gToken);
   copyClip(gSessApn, sizeof(gSessApn), gApn);
-  gHost[0] = 0;
-  if (strncmp(gSessUrl, "https://", 8) == 0) {
-    copyClip(gHost, sizeof(gHost), gSessUrl + 8);
-    char* sl = strchr(gHost, '/');
-    if (sl) *sl = 0;
-  }
+  hostFromUrl(gSessUrl);
 }
 
 static void beginShutdown() {
@@ -1269,12 +1399,22 @@ static bool jbAdd(char* dst, size_t cap, size_t* used, const char* chunk) {
   return true;
 }
 
+static bool appendFwFields(char* dst, size_t cap, size_t* u) {
+  if (!jbAdd(dst, cap, u, FIRMWARE_NAME)) return false;
+  if (!jbAdd(dst, cap, u, "\",\"ver\":\"")) return false;
+  if (!jbAdd(dst, cap, u, FORK_VERSION)) return false;
+  char num[64];
+  snprintf(num, sizeof(num), "\",\"seq\":%lu,\"build\":\"", (unsigned long)FW_OTA_SEQ);
+  if (!jbAdd(dst, cap, u, num)) return false;
+  return jbAdd(dst, cap, u, FORK_BUILD_ID);
+}
+
 static bool buildStatusJson() {
   size_t u = 0;
   gJson[0] = 0;
   char num[24];
   if (!jbAdd(gJson, sizeof(gJson), &u, "{\"type\":\"status\",\"fw\":\"")) return false;
-  if (!jbAdd(gJson, sizeof(gJson), &u, kFw)) return false;
+  if (!appendFwFields(gJson, sizeof(gJson), &u)) return false;
   snprintf(num, sizeof(num), "\",\"uptime\":%lu,\"wake\":%d", (unsigned long)(millis() / 1000UL), gWakeCode);
   if (!jbAdd(gJson, sizeof(gJson), &u, num)) return false;
   if (gIdleMv > 0) {
@@ -1362,7 +1502,7 @@ static bool buildCmdJson(const char* id, const char* cmd, const char* output, co
   size_t u = 0;
   gJson[0] = 0;
   if (!jbAdd(gJson, sizeof(gJson), &u, "{\"type\":\"cmd\",\"fw\":\"")) return false;
-  if (!jbAdd(gJson, sizeof(gJson), &u, kFw)) return false;
+  if (!appendFwFields(gJson, sizeof(gJson), &u)) return false;
   if (!jbAdd(gJson, sizeof(gJson), &u, "\",\"cmd_id\":\"")) return false;
   if (!appendEsc(gJson, sizeof(gJson), &u, id)) return false;
   if (!jbAdd(gJson, sizeof(gJson), &u, "\",\"cmd\":\"")) return false;
@@ -1388,7 +1528,7 @@ static bool buildHttp(const char* verbPath, bool isGet) {
                  "GET %s HTTP/1.1\r\n"
                  "Host: %s\r\n"
                  "X-Device-Key: %s\r\n"
-                 "User-Agent: rak4631-lte/0.1.0\r\n"
+                 "User-Agent: MeshCore-RAK-LTE/" FORK_VERSION "\r\n"
                  "Connection: close\r\n"
                  "\r\n",
                  verbPath, gHost, gSessToken);
@@ -1400,7 +1540,7 @@ static bool buildHttp(const char* verbPath, bool isGet) {
                  "X-Device-Key: %s\r\n"
                  "Content-Length: %d\r\n"
                  "Connection: close\r\n"
-                 "User-Agent: rak4631-lte/0.1.0\r\n"
+                 "User-Agent: MeshCore-RAK-LTE/" FORK_VERSION "\r\n"
                  "\r\n"
                  "%s",
                  verbPath, gHost, gSessToken, blen, body);
@@ -1669,6 +1809,103 @@ static int parseCmgl(const char* buf) {
 }
 #endif
 
+// "rak <counter> <cmd> <mac>". A body that starts this way never falls through
+// to the passphrase verb, even when the MAC is wrong.
+static bool looksRak(const char* body) {
+  if (!body) return false;
+  char a = body[0];
+  char b = body[1];
+  char c = body[2];
+  if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+  if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+  if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+  if (a != 'r' || b != 'a' || c != 'k') return false;
+  return body[3] == ' ' || body[3] == '\t';
+}
+
+static void smsNote(const char* line) {
+  if (!line || !line[0]) return;
+  Serial.print("lte ");
+  Serial.println(line);
+  if (gLastHead[0]) lastBodyAdd(line);
+  else lastBegin("sms", line);
+}
+
+static const char* smsErrWord(SmsAuthErr e) {
+  switch (e) {
+    case SMS_AUTH_LONG: return "long";
+    case SMS_AUTH_CMD: return "cmd";
+    case SMS_AUTH_MAC: return "mac";
+    case SMS_AUTH_REPLAY: return "replay";
+    case SMS_AUTH_OVERFLOW: return "overflow";
+    case SMS_AUTH_KEY: return "key";
+    default: return "format";
+  }
+}
+
+static void acceptSmsCmd(const SmsAuthResult& r) {
+  // Persist the counter only after a valid MAC and an allowed command.
+  gSmsCtr = r.counter;
+  char line[40];
+  snprintf(line, sizeof(line), "sms: %.20s", r.cmd_text);
+  smsNote(line);
+  switch (r.cmd) {
+    case SMS_CMD_UPDATE_CHECK:
+#if defined(LTE_OTA) && LTE_OTA
+      if (gSmsUpd != 2) gSmsUpd = 1;
+#endif
+      break;
+    case SMS_CMD_UPDATE_START:
+#if defined(LTE_OTA) && LTE_OTA
+      gSmsUpd = 2;
+#endif
+      break;
+    case SMS_CMD_CHECKIN:
+      gForceCheckin = true;
+      gSmsWake = true;
+      break;
+    case SMS_CMD_LOC: {
+      char err[24];
+      err[0] = 0;
+      queueLocate(LocReq::Sms, err, sizeof(err));
+      break;
+    }
+    case SMS_CMD_AUTO_ON:
+#if defined(LTE_OTA) && LTE_OTA
+      lteOtaSetAuto(true);
+#endif
+      break;
+    case SMS_CMD_AUTO_OFF:
+#if defined(LTE_OTA) && LTE_OTA
+      lteOtaSetAuto(false);
+#endif
+      break;
+    default:
+      break;
+  }
+  if (!saveCfg()) Serial.println("lte sms: counter not saved");
+}
+
+static void handleInboxBody(const char* body) {
+  if (looksRak(body)) {
+    SmsAuthResult r;
+    smsAuthCheck(body, gSmsKey, strlen(gSmsKey), gSmsCtr, &r);
+    if (r.err == SMS_AUTH_OK) acceptSmsCmd(r);
+    else {
+      char line[32];
+      snprintf(line, sizeof(line), "sms: ignored %s", smsErrWord(r.err));
+      smsNote(line);
+    }
+    return;
+  }
+  if (locSmsMatch(body)) {
+    Serial.println("lte sms: loc");
+    char err[24];
+    err[0] = 0;
+    queueLocate(LocReq::Sms, err, sizeof(err));
+  }
+}
+
 #if defined(LTE_SMS_ENABLE) && LTE_SMS_ENABLE
 static bool smsReplyAllowed(uint32_t now) {
   if (gLastSmsReply && (uint32_t)(now - gLastSmsReply) < kSmsGapMs) return false;
@@ -1687,6 +1924,10 @@ static void noteSmsReply(uint32_t now) {
 static void prepareSms(SmsIn& m) {
   m.sendReply = false;
   m.reply[0] = 0;
+  if (looksRak(m.body)) {
+    handleInboxBody(m.body);
+    return;
+  }
   if (locSmsMatch(m.body)) {
     Serial.println("lte sms: loc");
     char err[24];
@@ -1785,6 +2026,33 @@ static void prepareSms(SmsIn& m) {
 }
 #endif
 
+// SMS update wins over auto for this session. Auto runs only after a successful
+// check-in, and only when the inbox did not ask for an update. No extra wake.
+static bool maybeOtaAfter(bool checkinOk) {
+  if (gReboot || gPowerOff) return false;
+#if defined(LTE_OTA) && LTE_OTA
+  if (gSmsUpd) {
+    int kind = (gSmsUpd == 2) ? 4 : 3;
+    gSmsUpd = 0;
+    if (lteOtaBegin(kind)) return true;
+    return false;
+  }
+  if (checkinOk && lteOtaAutoDue(millis())) {
+    lteOtaAutoStamp(millis());
+    if (lteOtaBegin(5)) return true;
+  }
+#else
+  (void)checkinOk;
+  gSmsUpd = 0;
+#endif
+  return false;
+}
+
+static void endAfterPoll(bool checkinOk) {
+  gLocPoll = LocPoll::None;
+  if (!maybeOtaAfter(checkinOk)) beginShutdown();
+}
+
 static void finishCheckin(bool ok) {
   gBootWake = false;
   if (gGpsWaitBoot) {
@@ -1795,7 +2063,9 @@ static void finishCheckin(bool ok) {
   noteAttemptDone(ok);
   Serial.println(ok ? "lte: check-in done" : "lte: check-in finished with error");
 #if defined(LTE_SMS_ENABLE) && LTE_SMS_ENABLE
+  // Inbox was already read in the listen session. OTA (if any) before eDRX.
   if (!(gReboot || gPowerOff || gMode != Mode::Sms || gSuppressed || !smsCreds())) {
+    if (maybeOtaAfter(ok)) return;
     gGoal = Goal::Listen;
     gPhase = Phase::ListenCfg;
     gStep = 0;
@@ -1804,10 +2074,11 @@ static void finishCheckin(bool ok) {
     return;
   }
 #endif
-  if (ok && gPass[0] && !gReboot && !gPowerOff) {
+  if (ok && (gPass[0] || gSmsKey[0]) && !gReboot && !gPowerOff) {
     startLocPoll();
     return;
   }
+  if (maybeOtaAfter(ok)) return;
   gGoal = Goal::None;
   beginShutdown();
 }
@@ -1847,10 +2118,29 @@ static bool prepHttp() {
   } else {
     return true;
   }
-  snprintf(gUrlBuf, sizeof(gUrlBuf), "%s%s", gSessUrl, path);
-  if (!buildHttp(path, isGet)) return false;
+  const char* verbPath = path;
+  if (!gUseAbs) {
+    gHops = 0;
+    hostFromUrl(gSessUrl);
+    int un = snprintf(gActiveUrl, sizeof(gActiveUrl), "%s%s", gSessUrl, path);
+    if (un <= 0 || un >= (int)sizeof(gActiveUrl)) {
+      failSession("Err - redirect url too long");
+      return false;
+    }
+  } else {
+    // Path can be ~1.4 KB. gCap is free until the next QHTTPREAD capture.
+    if (!httpSplitHttps(gActiveUrl, gHost, sizeof(gHost), (char*)gCap, sizeof(gCap))) {
+      failSession("url");
+      return false;
+    }
+    verbPath = (const char*)gCap;
+  }
+  if (!buildHttp(verbPath, isGet)) {
+    failSession("Err - redirect url too long");
+    return false;
+  }
   char at[48];
-  snprintf(at, sizeof(at), "AT+QHTTPURL=%u,80", (unsigned)strlen(gUrlBuf));
+  snprintf(at, sizeof(at), "AT+QHTTPURL=%u,80", (unsigned)strlen(gActiveUrl));
   gHsub = HSub::UrlWait;
   return issue(at, 20000);
 }
@@ -1872,11 +2162,21 @@ static void advanceHttpJob(bool ok) {
   }
   gHsub = HSub::Prep;
   gAwait = false;
+  gUseAbs = false;
+  gHops = 0;
+}
+
+static bool isHttpRedirect(int code) {
+  return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
 }
 
 static void httpOnResult(BG77Modem::Status st) {
   if (gHsub == HSub::UrlWait) {
     if (st != BG77Modem::Status::Connect) {
+      if (st == BG77Modem::Status::Error && strlen(gActiveUrl) > 255) {
+        failSession("Err - redirect url too long");
+        return;
+      }
       Serial.println("lte http: url connect failed");
       advanceHttpJob(false);
       return;
@@ -1917,13 +2217,51 @@ static void httpOnResult(BG77Modem::Status st) {
     const char* key = (gHttpPhase == 2) ? "+QHTTPGET:" : "+QHTTPPOST:";
     const char* p = strstr(gModem.response(), key);
     bool parsed = p && sscanf(strchr(p, ':') ? strchr(p, ':') + 1 : p, " %d,%d", &err, &code) == 2;
-    if (st != BG77Modem::Status::Urc || !parsed || err != 0 || code != 200) {
+    if (st != BG77Modem::Status::Urc || !parsed || err != 0) {
+      Serial.println("lte http: bad status");
+      advanceHttpJob(false);
+      return;
+    }
+    if (isHttpRedirect(code)) {
+      gRedirCode = code;
+      memset(gCap, 0, sizeof(gCap));
+      if (!gModem.startCapture("AT+QHTTPREAD=80", gCap, (uint16_t)(sizeof(gCap) - 1), 30000)) {
+        failSession("redirect");
+        return;
+      }
+      gAwait = true;
+      gHsub = HSub::RedirWait;
+      return;
+    }
+    if (code != 200) {
       Serial.println("lte http: bad status");
       advanceHttpJob(false);
       return;
     }
     gHsub = HSub::ReadWait;
     issue("AT+QHTTPREAD=80", 30000);
+    return;
+  }
+  if (gHsub == HSub::RedirWait) {
+    if (st != BG77Modem::Status::Ok) {
+      failSession("redirect");
+      return;
+    }
+    HttpParsed* hp = httpParsedScratch();
+    HttpDecision* dec = httpDecisionScratch();
+    const char* body = (const char*)gCap;
+    httpParseResponse(body, strlen(body), hp);
+    int status = hp->saw_status ? hp->status : gRedirCode;
+    httpDecideRedirect(status, hp->location, hp->has_location, gActiveUrl, gHops, dec);
+    if (dec->act != HTTP_ACT_FOLLOW) {
+      failSession(dec->err ? dec->err : "redirect");
+      return;
+    }
+    copyClip(gActiveUrl, sizeof(gActiveUrl), dec->next);
+    gHops++;
+    gUseAbs = true;
+    gHsub = HSub::Prep;
+    gAwait = false;
     return;
   }
   if (gHsub == HSub::ReadWait) {
@@ -2015,7 +2353,65 @@ static void onBringup(BG77Modem::Status st) {
   gAtTries = 0;
 }
 
+static TlsRes tlsResOf(BG77Modem::Status st) {
+  if (st == BG77Modem::Status::Ok) return TLS_RES_OK;
+  if (st == BG77Modem::Status::Connect) return TLS_RES_CONNECT;
+  return TLS_RES_ERR;
+}
+
+static void enterHttpPhase() {
+  gPhase = Phase::Http;
+  gHttpPhase = 0;
+  gHttpIndex = 0;
+  gHttpOk = false;
+  gAckN = 0;
+  gHsub = HSub::Prep;
+  gAwait = false;
+  gHops = 0;
+  gUseAbs = false;
+  gTlsSaw = false;
+}
+
+// Step 100 is the TLS drive (clock, CA file, seclevel). Step 101 is QHTTPCFG.
+// A bad clock or any SSL error fails the session before the first HTTPS request.
 static void startCheckinStep() {
+  if (gStep == 100) {
+    if (!gTlsSaw) {
+      bool match = gCaHave && tlsCaMatches(gCaLen, gCaXor);
+      tlsDriveInit(&gTls, gTlsVerify, match);
+      gTlsSaw = true;
+    }
+    if (!tlsDriveNext(&gTls)) {
+      if (gTls.failed) {
+        failSession(gTls.err[0] ? gTls.err : "tls: sslcfg");
+        return;
+      }
+      gStep = 101;
+      gCfgStep = 0;
+      if (!issue(kHttpCfg[0], 8000)) failSession("httpcfg");
+      return;
+    }
+    if (gTls.send == TLS_SEND_PEM) {
+      const char* pem = tlsCaPem();
+      size_t n = tlsCaLen();
+      if (!pem || !n || !gModem.startRaw((const uint8_t*)pem, n, 30000, nullptr)) {
+        failSession("tls: cacert");
+        return;
+      }
+      gAwait = true;
+      return;
+    }
+    if (!gTls.cmd[0] || !issue(gTls.cmd, 8000)) failSession("tls: sslcfg");
+    return;
+  }
+  if (gStep == 101) {
+    if (gCfgStep < 0 || gCfgStep >= kHttpCfgN) {
+      enterHttpPhase();
+      return;
+    }
+    if (!issue(kHttpCfg[gCfgStep], 8000)) failSession("httpcfg");
+    return;
+  }
   if (gStep == 0) issue("AT+CEDRXS=0", 5000);
   else if (gStep == 1) issue("AT+CSQ", 5000);
   else if (gStep == 2) issue("AT+QCSQ", 5000);
@@ -2026,10 +2422,37 @@ static void startCheckinStep() {
     issue(gCmd, 8000);
   } else if (gStep == 6) issue("AT+QIACT=1", 60000);
   else if (gStep == 7) issue("AT+CGPADDR=1", 8000);
-  else if (gStep >= 8 && gStep < 8 + kSslN) issue(kSsl[gStep - 8], 8000);
 }
 
 static void onCheckin(BG77Modem::Status st) {
+  if (gStep == 100) {
+    if (st == BG77Modem::Status::Ok) lteCheckinOfferNetTime(gModem.response());
+    if (!tlsDriveResult(&gTls, tlsResOf(st), gModem.response())) {
+      failSession(gTls.err[0] ? gTls.err : "tls: sslcfg");
+      return;
+    }
+    if (gTls.did_upload) {
+      gCaLen = (uint32_t)tlsCaLen();
+      gCaXor = tlsCaXor();
+      gCaHave = true;
+      gTls.did_upload = false;
+      if (!saveCfg()) Serial.println("lte tls: ca note not saved");
+    }
+    if (gTls.wait_ms > 0) {
+      gWaitUntil = millis() + (uint32_t)gTls.wait_ms;
+      gTls.wait_ms = 0;
+    }
+    return;
+  }
+  if (gStep == 101) {
+    if (st != BG77Modem::Status::Ok) {
+      failSession("httpcfg");
+      return;
+    }
+    gCfgStep++;
+    if (gCfgStep >= kHttpCfgN) enterHttpPhase();
+    return;
+  }
   if (gStep == 1 || gStep == 2 || gStep == 3) noteSignal(gModem.response());
   if (gStep == 4 && st == BG77Modem::Status::Ok) noteModemFw(gModem.response());
   if (gStep == 7) {
@@ -2040,8 +2463,9 @@ static void onCheckin(BG77Modem::Status st) {
     }
   }
   bool requiredFail = (st != BG77Modem::Status::Ok);
-  // QCFG-equivalent: eDRX off, signal, COPS, CGMR, QIACT (already-active errors), SSL: optional.
-  bool optional = (gStep == 0 || gStep == 2 || gStep == 3 || gStep == 4 || gStep == 6 || gStep >= 8);
+  // eDRX off, signal, COPS, CGMR, and an already-active QIACT are optional.
+  // TLS (step 100) and QHTTPCFG (step 101) are not: those return above.
+  bool optional = (gStep == 0 || gStep == 2 || gStep == 3 || gStep == 4 || gStep == 6);
   if (gStep == 5 && requiredFail) {
     failSession("qicsgp");
     return;
@@ -2052,14 +2476,9 @@ static void onCheckin(BG77Modem::Status st) {
   }
   if (gStep == 1 && st != BG77Modem::Status::Ok) gCsq = 99;
   gStep++;
-  if (gStep >= 8 + kSslN) {
-    gPhase = Phase::Http;
-    gHttpPhase = 0;
-    gHttpIndex = 0;
-    gHttpOk = false;
-    gAckN = 0;
-    gHsub = HSub::Prep;
-    gAwait = false;
+  if (gStep == 8) {
+    gStep = 100;
+    gTlsSaw = false;
   }
 }
 
@@ -2199,6 +2618,15 @@ static void onSms(BG77Modem::Status st) {
       gAwait = false;
       return;
     }
+#if defined(LTE_OTA) && LTE_OTA
+    // Listen-only: an authenticated update uses the modem that is already up.
+    // Auto-update does not run here.
+    if (gSmsUpd) {
+      int kind = (gSmsUpd == 2) ? 4 : 3;
+      gSmsUpd = 0;
+      if (lteOtaBegin(kind)) return;
+    }
+#endif
     enterListening();
   }
 }
@@ -2494,8 +2922,7 @@ static void startLocPoll() {
 static void locPollOnResult(BG77Modem::Status st) {
   if (gLocPoll == LocPoll::Cmgf) {
     if (st == BG77Modem::Status::Timeout || st == BG77Modem::Status::Error) {
-      gLocPoll = LocPoll::None;
-      beginShutdown();
+      endAfterPoll(true);
       return;
     }
     gLocPoll = LocPoll::Cscs;
@@ -2507,23 +2934,14 @@ static void locPollOnResult(BG77Modem::Status st) {
   }
   if (gLocPoll == LocPoll::Cmgl) {
     if (st == BG77Modem::Status::Timeout) {
-      gLocPoll = LocPoll::None;
-      beginShutdown();
+      endAfterPoll(true);
       return;
     }
     parseCmgl(gModem.response());
-    for (int i = 0; i < gInboxN; i++) {
-      if (locSmsMatch(gInbox[i].body)) {
-        Serial.println("lte sms: loc");
-        char err[24];
-        err[0] = 0;
-        queueLocate(LocReq::Sms, err, sizeof(err));
-      }
-    }
+    for (int i = 0; i < gInboxN; i++) handleInboxBody(gInbox[i].body);
     gLocDelIdx = 0;
     if (gInboxN <= 0) {
-      gLocPoll = LocPoll::None;
-      beginShutdown();
+      endAfterPoll(true);
       return;
     }
     gLocPoll = LocPoll::Del;
@@ -2531,10 +2949,7 @@ static void locPollOnResult(BG77Modem::Status st) {
   }
   if (gLocPoll == LocPoll::Del) {
     gLocDelIdx++;
-    if (gLocDelIdx >= gInboxN) {
-      gLocPoll = LocPoll::None;
-      beginShutdown();
-    }
+    if (gLocDelIdx >= gInboxN) endAfterPoll(true);
   }
 }
 
@@ -3136,11 +3551,11 @@ static void pump(mesh::MainBoard& board) {
   }
   if (gPhase == Phase::Checkin) {
     if (!have) {
-      startCheckinStep();
+      if (gWaitUntil == 0) startCheckinStep();
       return;
     }
     onCheckin(st);
-    if (gPhase == Phase::Checkin && !gAwait) startCheckinStep();
+    if (gPhase == Phase::Checkin && !gAwait && gWaitUntil == 0) startCheckinStep();
     return;
   }
 #if defined(LTE_SMS_ENABLE) && LTE_SMS_ENABLE
@@ -3163,7 +3578,7 @@ static void pump(mesh::MainBoard& board) {
         }
         if (!prepHttp()) failSession("http build");
       } else if (gHsub == HSub::UrlPause) {
-        gModem.startRaw((const uint8_t*)gUrlBuf, strlen(gUrlBuf), 20000, nullptr);
+        gModem.startRaw((const uint8_t*)gActiveUrl, strlen(gActiveUrl), 20000, nullptr);
         gAwait = true;
         gHsub = HSub::UrlWrite;
       } else if (gHsub == HSub::VerbPause) {
@@ -3268,6 +3683,12 @@ void lteCheckinSetLocationHooks(bool (*getStored)(double* lat, double* lon),
   gApplyLoc = apply;
 }
 
+void lteCheckinSetClockHooks(uint32_t (*getNow)(), void (*setNow)(uint32_t epoch), bool (*handSet)()) {
+  gClockGet = getNow;
+  gClockSet = setNow;
+  gClockManual = handSet;
+}
+
 bool lteCheckinWorkerCli() { return gWorkerCli; }
 
 bool lteCheckinIsCli(const char* command) {
@@ -3296,7 +3717,7 @@ void lteCheckinBegin(Adafruit_LittleFS* fs, const char* meshVersion) {
   gGpsNextMs = gGpsOn ? (now + kBootDelayMs + 30000UL) : 0;
   gPhase = Phase::Idle;
   Serial.println("lte: check-in armed");
-  Serial.println("lte: TLS cert check OFF (bench)");
+  Serial.println(gTlsVerify ? "lte: TLS verify" : "lte: TLS off");
   if (!configured()) {
     Serial.println("lte: not configured (set lte.url/id/token); modem stays off");
     gLoggedCfg = true;
@@ -3358,7 +3779,7 @@ static const char kHelp1[] =
     "lte: status test[ scan] gps[ auto] at <c> at! <s> <c> off abort checkin last [n] ver help 2";
 #endif
 static const char kHelp2[] =
-    "set/get lte.url id token apn interval minv mode sms.allow sms.pass gps[.int .move .mesh .grid .last] | timeout <s> | idle <s>";
+    "set/get lte.url id token apn interval minv mode tls sms.allow sms.pass sms.key sms.ctr gps[.int .move .mesh .grid .last] | timeout <s> | idle <s>";
 static_assert(sizeof(kHelp1) <= 160, "kHelp1 must be <=159 chars");
 static_assert(sizeof(kHelp2) <= 160, "kHelp2 must be <=159 chars");
 
@@ -3385,28 +3806,36 @@ static void printLteHelp() {
   Serial.println("  lte gps auto      one auto-location now (300 s, quality filter, apply rules)");
   Serial.println("  lte at <cmd>      raw AT; modem stays on until idle");
   Serial.println("  lte at! <sec> <cmd>  AT with timeout 1..180 s");
-  Serial.println("  lte timeout <sec> default AT timeout (1..180, default 10)");
-  Serial.println("  lte idle <sec>    AT session idle before power-off (10..600, default 120)");
+  Serial.println("  lte timeout <sec> default AT timeout (1..180, default 10); also get/set lte.timeout");
+  Serial.println("  lte idle <sec>    AT session idle before power-off (10..600, default 120); also get/set lte.idle");
   Serial.println("  lte off           power modem off now");
   Serial.println("  lte abort         stop test/check-in/gps/at and power off");
   Serial.println("  lte checkin       queue one HTTPS check-in");
   Serial.println("  lte last [n]      paged result of test/gps/at/user check-in");
-  Serial.println("  lte ver           version, build id, board, ota");
+  Serial.println("  lte ver           name, semver, seq, build id, board, ota");
 #if defined(LTE_OTA) && LTE_OTA
   Serial.println("  lte help [2|3]    short command pages");
-  Serial.println("  lte update check|start|status|abort|clear|local [sha256] [ufs-name]");
+  Serial.println("  lte update check|start [force]|status|auto|abort|clear|local");
   Serial.println("  lte update local      serial only; skips the ed25519 signature");
   Serial.println("  lte ufs put|ls|rm serial only (bench). put: lte ufs put <name> <size>");
-  Serial.println("  get/set lte.ota.url   https manifest (empty clears)");
+  Serial.println("  get/set lte.ota.url   https manifest, max 255 (- or empty = channel default)");
+  Serial.println("  get/set lte.ota.channel  beta (default) or stable");
   Serial.println("  get/set lte.ota.minv  OTA battery gate 3300..4300 (default 3900)");
-  Serial.println("  get/set lte.ota.pubkey  64 hex ed25519; get shows 8; - or none clears");
+  Serial.println("  get/set lte.ota.pubkey  64 hex override; - or default = built-in; none refused");
+  Serial.println("  get/set lte.ota.auto  on|off (default off)");
+  Serial.println("  get/set lte.ota.check hours 1..720 (default 24); lte.ota.auto.hours is the old name");
 #else
   Serial.println("  lte help [2]      short command pages");
 #endif
-  Serial.println("  get/set lte.url|id|token|apn|interval|minv|mode|sms.allow|sms.pass");
+  Serial.println("  get/set lte.url|id|token|apn|interval|minv|mode|tls|sms.allow|sms.pass|sms.key|sms.ctr");
+  Serial.println("  lte.tls verify|off (default verify). off is USB serial only");
+  Serial.println("  lte.sms.key 16..64; get shows set or (none); serial or mesh admin");
+  Serial.println("  lte.sms.ctr 0..4294967295; get prints the number; set is serial or mesh admin");
   Serial.println("  get/set lte.gps on|off (default on); .interval 0..168 h (12); .move 10..20000 m (200)");
   Serial.println("  get/set lte.gps.mesh off|coarse (default coarse); .grid 100..50000 m (1000)");
+  Serial.println("  get/set lte.clock.auto on|off (default on) GPS/network time sets the clock");
   Serial.println("  get lte.gps.last  auto summary (exact on serial/LTE/mesh admin; coarse in adverts)");
+  Serial.println("  set lte.gps.last -  clear that RAM summary; any other value is Err - read only");
   Serial.println("  get lte.token     (none), set, or set ...last4 - never the token");
   Serial.println("  get lte.sms.pass  set or (none)");
 }
@@ -3422,9 +3851,10 @@ static bool replyStatus(char* reply) {
   else copyClip(batt, sizeof(batt), "none");
   char line[256];
   snprintf(line, sizeof(line),
-           "mode=%.16s int=%lu cfg=%.3s modem=%.16s run=%.16s last=%.40s fails=%u csq=%d batt=%.12s",
+           "mode=%.16s int=%lu cfg=%.3s modem=%.16s run=%.16s last=%.28s fails=%u csq=%d batt=%.12s tls=%s",
            modeName(), (unsigned long)gInterval, configured() ? "yes" : "no", modemName(), runName(),
-           gLastResult[0] ? gLastResult : "none", (unsigned)gFailCount, gCsq, batt);
+           gLastResult[0] ? gLastResult : "none", (unsigned)gFailCount, gCsq, batt,
+           gTlsVerify ? "verify" : "off");
   return putReply(reply, line);
 }
 
@@ -3595,7 +4025,7 @@ static void printLteStatus() {
     Serial.print("  fw: ");
     Serial.println(gModemFw);
   }
-  Serial.println("  TLS cert check OFF (bench)");
+  Serial.println(gTlsVerify ? "  TLS: verify" : "  TLS: off");
   Serial.print("  battery: ");
   if (gLastMv) {
     Serial.print((unsigned)gLastMv);
@@ -3661,7 +4091,7 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
   if (!command || !reply) return false;
   AdminAuthGuard auth(adminAuth);
 #if defined(LTE_OTA) && LTE_OTA
-  if (lteOtaHandleCli(command, reply, remote)) return true;
+  if (lteOtaHandleCli(command, reply, remote, adminAuth)) return true;
 #endif
   if (strcmp(command, "lte") == 0 || strcmp(command, "lte help") == 0 || strcmp(command, "lte help 1") == 0) {
     return replyHelp(reply, remote, 1);
@@ -3743,15 +4173,21 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
     beginShutdown();
     return putReply(reply, "OK");
   }
-  if (strncmp(command, "lte timeout ", 12) == 0) {
-    long s = strtol(command + 12, nullptr, 10);
-    if (s < 1 || s > 180) return putReply(reply, "Err - 1..180");
+  if (strncmp(command, "lte timeout", 11) == 0 && (command[11] == 0 || command[11] == ' ')) {
+    const char* v = (command[11] == ' ') ? command + 12 : "";
+    while (*v == ' ') v++;
+    char* end = nullptr;
+    long s = (*v >= '0' && *v <= '9') ? strtol(v, &end, 10) : 0;
+    if (end == v || (end && *end) || s < 1 || s > 180) return putReply(reply, "Err - 1..180");
     gAtTimeoutMs = (uint32_t)s * 1000UL;
     return putReply(reply, "OK");
   }
-  if (strncmp(command, "lte idle ", 9) == 0) {
-    long s = strtol(command + 9, nullptr, 10);
-    if (s < 10 || s > 600) return putReply(reply, "Err - 10..600");
+  if (strncmp(command, "lte idle", 8) == 0 && (command[8] == 0 || command[8] == ' ')) {
+    const char* v = (command[8] == ' ') ? command + 9 : "";
+    while (*v == ' ') v++;
+    char* end = nullptr;
+    long s = (*v >= '0' && *v <= '9') ? strtol(v, &end, 10) : 0;
+    if (end == v || (end && *end) || s < 10 || s > 600) return putReply(reply, "Err - 10..600");
     gAtIdleMs = (uint32_t)s * 1000UL;
     return putReply(reply, "OK");
   }
@@ -3788,7 +4224,8 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
     const char* ota = "0";
 #endif
     char line[160];
-    snprintf(line, sizeof(line), "ver %s build %s board %s ota=%s", gMeshVer, bid, board, ota);
+    snprintf(line, sizeof(line), "%s %s seq %lu build %s board %s ota=%s", FIRMWARE_NAME, FORK_VERSION,
+             (unsigned long)FW_OTA_SEQ, bid, board, ota);
     return putReply(reply, line);
   }
   if (strcmp(command, "lte checkin") == 0) {
@@ -3831,7 +4268,25 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
     }
     if (strcmp(k, "sms.allow") == 0) return putReply(reply, gAllow[0] ? gAllow : "(empty)");
     if (strcmp(k, "sms.pass") == 0) return putReply(reply, secretLabel(gPass));
+    if (strcmp(k, "sms.key") == 0) return putReply(reply, secretLabel(gSmsKey));
+    if (strcmp(k, "sms.ctr") == 0) {
+      char b[16];
+      snprintf(b, sizeof(b), "%lu", (unsigned long)gSmsCtr);
+      return putReply(reply, b);
+    }
+    if (strcmp(k, "tls") == 0) return putReply(reply, gTlsVerify ? "verify" : "off");
+    if (strcmp(k, "timeout") == 0) {
+      char b[16];
+      snprintf(b, sizeof(b), "%lu", (unsigned long)(gAtTimeoutMs / 1000UL));
+      return putReply(reply, b);
+    }
+    if (strcmp(k, "idle") == 0) {
+      char b[16];
+      snprintf(b, sizeof(b), "%lu", (unsigned long)(gAtIdleMs / 1000UL));
+      return putReply(reply, b);
+    }
     if (strcmp(k, "gps") == 0) return putReply(reply, gGpsOn ? "on" : "off");
+    if (strcmp(k, "clock.auto") == 0) return putReply(reply, gClockAuto ? "on" : "off");
     if (strcmp(k, "gps.interval") == 0) {
       char b[16];
       snprintf(b, sizeof(b), "%lu", (unsigned long)gGpsIntHours);
@@ -3942,8 +4397,41 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
     copyClip(gAllow, sizeof(gAllow), tmp);
     gLoggedSmsOff = false;
     ok = true;
-  } else if (strncmp(rest, "gps.last", 8) == 0) {
-    return putReply(reply, "Err - read only");
+  } else if (strncmp(rest, "gps.last", 8) == 0 && (rest[8] == 0 || rest[8] == ' ')) {
+    const char* v = (rest[8] == ' ') ? rest + 9 : "";
+    while (*v == ' ') v++;
+    if (strcmp(v, "-") != 0) return putReply(reply, "Err - read only");
+    // RAM summary only. The stored fix_lat/fix_lon stay.
+    gGpsAutoSummary[0] = 0;
+    gExactSummary[0] = 0;
+    gExactHead[0] = 0;
+    gExactOverlay = false;
+    return putReply(reply, "OK");
+  } else if (strncmp(rest, "timeout", 7) == 0 && (rest[7] == 0 || rest[7] == ' ')) {
+    const char* v = (rest[7] == ' ') ? rest + 8 : "";
+    while (*v == ' ') v++;
+    char* end = nullptr;
+    long s = (*v >= '0' && *v <= '9') ? strtol(v, &end, 10) : 0;
+    if (end == v || (end && *end) || s < 1 || s > 180) return putReply(reply, "Err - 1..180");
+    gAtTimeoutMs = (uint32_t)s * 1000UL;
+    return putReply(reply, "OK");
+  } else if (strncmp(rest, "idle", 4) == 0 && (rest[4] == 0 || rest[4] == ' ')) {
+    const char* v = (rest[4] == ' ') ? rest + 5 : "";
+    while (*v == ' ') v++;
+    char* end = nullptr;
+    long s = (*v >= '0' && *v <= '9') ? strtol(v, &end, 10) : 0;
+    if (end == v || (end && *end) || s < 10 || s > 600) return putReply(reply, "Err - 10..600");
+    gAtIdleMs = (uint32_t)s * 1000UL;
+    return putReply(reply, "OK");
+  } else if (strncmp(rest, "sms.ctr", 7) == 0 && (rest[7] == 0 || rest[7] == ' ')) {
+    if (remote && !adminAuth) return putReply(reply, "Err - serial only");
+    const char* v = (rest[7] == ' ') ? rest + 8 : "";
+    char tmp[16];
+    trimCopy(tmp, sizeof(tmp), v);
+    uint32_t c = 0;
+    if (!parseU32(tmp, &c)) return putReply(reply, "Err - 0..4294967295");
+    gSmsCtr = c;
+    ok = true;
   } else if (strncmp(rest, "gps.interval ", 13) == 0) {
     long h = strtol(rest + 13, nullptr, 10);
     if (h < 0 || h > 168) return putReply(reply, "Err - 0..168");
@@ -3974,6 +4462,13 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
       return putReply(reply, "Err - 100..50000");
     gGpsGridM = (uint32_t)m;
     ok = true;
+  } else if (strncmp(rest, "clock.auto", 10) == 0 && (rest[10] == 0 || rest[10] == ' ')) {
+    char tmp[8];
+    trimCopy(tmp, sizeof(tmp), rest[10] == ' ' ? rest + 11 : "");
+    if (strcmp(tmp, "on") == 0) gClockAuto = true;
+    else if (strcmp(tmp, "off") == 0) gClockAuto = false;
+    else return putReply(reply, "Err - on|off");
+    ok = true;
   } else if (strncmp(rest, "gps ", 4) == 0) {
     char tmp[8];
     trimCopy(tmp, sizeof(tmp), rest + 4);
@@ -3989,6 +4484,28 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
       gGpsOn = false;
       gGpsNextMs = 0;
     } else return putReply(reply, "Err - on|off");
+    ok = true;
+  } else if (strncmp(rest, "tls", 3) == 0 && (rest[3] == 0 || rest[3] == ' ')) {
+    if (remote) return putReply(reply, "Err - serial only");
+    const char* v = (rest[3] == ' ') ? rest + 4 : "";
+    char tmp[12];
+    trimCopy(tmp, sizeof(tmp), v);
+    if (strcmp(tmp, "off") == 0) gTlsVerify = false;
+    else if (strcmp(tmp, "verify") == 0) gTlsVerify = true;
+    else return putReply(reply, "Err - verify|off");
+    ok = true;
+  } else if (strncmp(rest, "sms.key", 7) == 0 && (rest[7] == 0 || rest[7] == ' ')) {
+    if (remote && !adminAuth) return putReply(reply, "Err - serial only");
+    const char* v = (rest[7] == ' ') ? rest + 8 : "";
+    char tmp[68];
+    trimCopy(tmp, sizeof(tmp), v);
+    size_t n = strlen(tmp);
+    if (n != 0 && (n < 16 || n > 64)) return putReply(reply, "Err - 16..64");
+    for (size_t i = 0; i < n; i++) {
+      unsigned char c = (unsigned char)tmp[i];
+      if (c < 33 || c > 126) return putReply(reply, "Err - 16..64");
+    }
+    copyClip(gSmsKey, sizeof(gSmsKey), tmp);
     ok = true;
   } else if (strncmp(rest, "sms.pass", 8) == 0 && (rest[8] == 0 || rest[8] == ' ')) {
     const char* v = (rest[8] == ' ') ? rest + 9 : "";
@@ -4055,6 +4572,18 @@ void lteBridgeHoldModem(uint32_t ms) {
 }
 void lteBridgeClearHold() { gOtaHold = false; }
 bool lteBridgeReply(char* reply, const char* s) { return putReply(reply, s); }
+bool lteBridgeTlsVerify() { return gTlsVerify; }
+bool lteBridgeCaMatch() { return gCaHave && tlsCaMatches(gCaLen, gCaXor); }
+void lteBridgeCaNote(uint32_t len, uint16_t xor16) {
+  gCaLen = len;
+  gCaXor = xor16;
+  gCaHave = true;
+  if (!saveCfg()) Serial.println("lte tls: ca note not saved");
+}
+char* lteBridgeUrlBuf() { return gActiveUrl; }
+size_t lteBridgeUrlCap() { return sizeof(gActiveUrl); }
+uint8_t* lteBridgeCap() { return gCap; }
+size_t lteBridgeCapCap() { return sizeof(gCap); }
 #endif
 
 #endif

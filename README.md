@@ -14,7 +14,7 @@ This repo is only the RAK4631 + RAK5860 repeater. It has no companion, room serv
 - **Admin-only LTE telemetry.** A logged-in mesh admin who requests telemetry also gets LTE signal, modem state, time since the last check-in, failure count, a battery-low flag and the exact GPS fix on fixed channels 110 to 115. Guests and read-only logins get none of it, and a telemetry request never wakes the modem.
 - **Power saving** on by default, with the modem off between sessions and a battery cut-off for LTE work.
 
-Status: this is a bench-stage project. The TLS certificate check on the modem is currently **off** (see the docs), so only use it against a server you control, and don't treat it as a hardened field build yet.
+Status: beta (`1.0.0-beta.1`). TLS certificate check is **on** by default. Signed OTA uses the built-in release public key and the rolling beta manifest. No OTA URL or pubkey has to be set before `lte update check`. There is no stable channel yet.
 
 ## Parts / bill of materials
 
@@ -52,7 +52,7 @@ The default LTE server URL, device id and key in `variants/rak4631/platformio.in
 
 ## Flashing
 
-The easiest way is the web flasher at [flasher.mesh-utility.org](https://flasher.mesh-utility.org) (desktop Chrome or Edge, USB). It does the 1200-baud reset and the serial DFU for you, and can set the name, radio, admin password, APN and OTA signing key afterwards. Manual options:
+The easiest way is the web flasher at [flasher.mesh-utility.org](https://flasher.mesh-utility.org) (desktop Chrome or Edge, USB). It does the 1200-baud reset and the serial DFU for you, and can set the name, radio, admin password, APN and LTE settings afterwards. Manual options:
 
 - **UF2:** double-tap reset to get the `RAK4631` USB drive, then copy the `.uf2` onto it.
 - **DFU over USB serial:** put the board in DFU mode (open the port at 1200 baud, or double-tap reset), then:
@@ -63,7 +63,7 @@ The easiest way is the web flasher at [flasher.mesh-utility.org](https://flasher
 
 The build ships with the upstream default admin password. Change it right after the first flash with \`password <new_password>\`.
 
-Settings are kept across flashes. The USB flash is only needed once (or for recovery). After the first flash, updates go over LTE once you have set an OTA signing key and manifest URL.
+Settings are kept across flashes. The USB flash is only needed once (or for recovery). After the first flash, LTE updates use the built-in public key and the beta manifest URL. `set lte.ota.url` and `set lte.ota.pubkey` are overrides. `set lte.ota.url -` and `set lte.ota.pubkey default` return to those built-ins. `set lte.ota.pubkey none` is refused: verification stays on.
 
 ## Commands
 
@@ -77,10 +77,29 @@ Everything is on the USB serial console, and also over the mesh for a logged-in 
 | `lte gps auto` | Run one auto-location fix now |
 | `get lte.gps.last` | Last fix (exact for serial and admin, coarse otherwise) |
 | `set lte.url`, `set lte.id`, `set lte.token`, `set lte.apn` | Server and SIM settings |
-| `set lte.ota.pubkey`, `set lte.ota.url`, `lte update check` | OTA setup and check |
+| `ver` | `MeshCore RAK LTE Repeater 1.0.0-beta.1 build <sha8> (<YYYY-MM-DD>) based on MeshCore v1.19.0` |
+| `lte ver` | `MeshCore RAK LTE Repeater 1.0.0-beta.1 seq <n> build <sha8> board RAK_4631_repeater_lte ota=1` |
+| `get lte.ota.url` | `(default) https://github.com/just-stuff-tm/MeshCore-RAK-LTE-Repeater/releases/download/beta/rak-lte.manifest` until overridden |
+| `lte update check` | Fetch the beta manifest and compare it. No pubkey or URL setup |
 | `lte last` | Output of the last test, GPS or AT command |
 
-The full command list, check-in JSON, location privacy rules, telemetry channel map, pin map and OTA signing flow are in [docs/rak-lte/README.md](docs/rak-lte/README.md).
+## Version and beta updates
+
+The LTE image is **MeshCore RAK LTE Repeater** `1.0.0-beta.1`, based on MeshCore v1.19.0. `FORK_VERSION` in `variants/rak4631/platformio.ini` is the semver. `FW_OTA_SEQ` (`git rev-list --count HEAD`) is the downgrade counter. The phone-app protocol level (`FIRMWARE_VER_LEVEL`) is unchanged.
+
+`lte.ota.channel` is `beta` (default) or `stable`. Beta fetches:
+
+`https://github.com/just-stuff-tm/MeshCore-RAK-LTE-Repeater/releases/download/beta/rak-lte.manifest`
+
+That rolling prerelease tag holds only `rak-lte.manifest`. The manifest `url=` points at the image on an immutable tag such as `v1.0.0-beta.1` (`RAK4631_repeater_lte-1.0.0-beta.1.bin`). GitHub `releases/latest` is not used, because it skips prereleases. A future stable channel uses tag `stable` and `set lte.ota.channel stable`.
+
+The built-in ed25519 public key is `2f25da45e0c184d1e6540f9386d87bfea9515612e05ba493276385072bbc9f47`. `get lte.ota.pubkey` prints `default ed25519 2f25da45...`. The signing seed stays offline and is not in this repo.
+
+`lte.ota.auto` is `on` or `off` (default `off`). `lte.ota.check` is the hours between those checks (1..720, default 24). `get`/`set lte.ota.auto.hours` is the old name. An old `/lte.cfg` line `ota_auto_h` still loads.
+
+A RAK4631 already running stock MeshCore repeater v1.19.x (or an older 1.1x image that still has `/com_prefs`) keeps its identity, name, passwords, radio settings, ACL, and regions when this firmware is flashed over USB DFU. LTE settings live only in `/lte.cfg`. Flashing back to stock leaves the identity in place and ignores `/lte.cfg`. Details are under "Upgrading from stock MeshCore" in [docs/rak-lte/README.md](docs/rak-lte/README.md).
+
+The full preference table, command table, check-in JSON, location privacy rules, telemetry channel map, pin map and the release recipe are in [docs/rak-lte/README.md](docs/rak-lte/README.md).
 
 ## Tests
 

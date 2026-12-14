@@ -289,6 +289,37 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
       bool s = _callbacks->formatFileSystem();
       sprintf(reply, "File system erase: %s", s ? "OK" : "Err");
     } else if (memcmp(command, "ver", 3) == 0) {
+#if defined(FIRMWARE_NAME) && defined(FORK_VERSION)
+      {
+        // LTE image. Reply cap is 159 characters. Drop "based on ..." if a
+        // long dirty build id would overflow.
+        const char* id =
+#ifdef FORK_BUILD_ID
+            FORK_BUILD_ID;
+#else
+            "unknown";
+#endif
+        const char* date =
+#ifdef FORK_BUILD_DATE
+            FORK_BUILD_DATE;
+#else
+            "unknown";
+#endif
+        const char* upstream =
+#ifdef MESHCORE_UPSTREAM
+            MESHCORE_UPSTREAM;
+#else
+            "v1.19.0";
+#endif
+        int n = snprintf(reply, 160, "%s %s build %s (%s) based on MeshCore %s",
+                         FIRMWARE_NAME, FORK_VERSION, id ? id : "unknown",
+                         date ? date : "unknown", upstream);
+        if (n < 0 || n >= 160) {
+          snprintf(reply, 160, "%s %s build %s (%s)", FIRMWARE_NAME, FORK_VERSION,
+                   id ? id : "unknown", date ? date : "unknown");
+        }
+      }
+#else
       sprintf(reply, "%s (Build: %s)", _callbacks->getFirmwareVer(), _callbacks->getBuildDate());
 #ifdef FORK_BUILD_ID
       {
@@ -299,6 +330,7 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
         size_t idn = id ? strlen(id) : 0;
         if (idn && n + 7 + idn < 160) snprintf(reply + n, 160 - n, " build %s", id);
       }
+#endif
 #endif
     } else if (memcmp(command, "board", 5) == 0) {
       sprintf(reply, "%s", _board->getManufacturerName());

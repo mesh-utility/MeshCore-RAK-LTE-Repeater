@@ -96,6 +96,113 @@ else
   say "PASS unsigned has no sig"
 fi
 
+if ! grep -q '^seq=' "$TD/m.txt"; then
+  say "FAIL default manifest has no seq"
+  fail=1
+else
+  say "PASS default manifest has seq"
+fi
+
+python3 "$HERE/make-ota-manifest.py" "$TD/fw.bin" \
+  --version 1.2.3 --build abcdef01 \
+  --url https://example.com/fw.bin \
+  --board RAK_4631_repeater_lte \
+  --no-seq \
+  --key "$TD/ota.key" \
+  -o "$TD/noseq.txt" || { say "FAIL no-seq manifest"; exit 1; }
+if grep -q '^seq=' "$TD/noseq.txt"; then
+  say "FAIL no-seq still has seq"
+  fail=1
+fi
+if ! python3 "$HERE/make-ota-manifest.py" "$TD/noseq.txt" --verify "$TD/ota.pub" >"$TD/noseq.out"; then
+  say "FAIL no-seq verify"
+  fail=1
+else
+  say "PASS no-seq verify"
+fi
+if ! "$TD/test_ota" "$TD/noseq.txt" "$TD/ota.pub"; then
+  say "FAIL no-seq c++"
+  fail=1
+fi
+
+# Tamper seq on the default signed manifest. Python and the C++ verifier must reject it.
+python3 - "$TD/m.txt" "$TD/badseq.txt" << 'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+out = []
+for line in open(src):
+    if line.startswith("seq="):
+        n = int(line.split("=", 1)[1])
+        line = "seq=%d\n" % (n + 1)
+    out.append(line)
+open(dst, "w").writelines(out)
+PY
+if python3 "$HERE/make-ota-manifest.py" "$TD/badseq.txt" --verify "$TD/ota.pub" >"$TD/badseq.out"; then
+  say "FAIL seq tamper still verified"
+  fail=1
+else
+  say "PASS seq tamper rejected"
+fi
+
+python3 "$HERE/make-ota-manifest.py" "$TD/fw.bin" \
+  --build abcdef01 \
+  --url https://example.com/fw.bin \
+  --no-seq \
+  -o "$TD/defver.txt" || { say "FAIL default version"; exit 1; }
+if grep -q '^version=1.0.0-beta.1$' "$TD/defver.txt"; then
+  say "PASS default version 1.0.0-beta.1"
+else
+  say "FAIL default version"
+  fail=1
+fi
+
+NP=$(python3 -c 'print("ab"*32)')
+python3 "$HERE/make-ota-manifest.py" "$TD/fw.bin" \
+  --version 1.2.3 --build abcdef01 \
+  --url https://example.com/fw.bin \
+  --board RAK_4631_repeater_lte \
+  --seq 9 \
+  --next-pub "$NP" \
+  --key "$TD/ota.key" \
+  -o "$TD/next.txt" || { say "FAIL next_pub manifest"; exit 1; }
+if ! python3 "$HERE/make-ota-manifest.py" "$TD/next.txt" --verify "$TD/ota.pub" >"$TD/next.out"; then
+  say "FAIL next_pub verify"
+  fail=1
+else
+  say "PASS next_pub verify"
+fi
+if ! "$TD/test_ota" "$TD/next.txt" "$TD/ota.pub"; then
+  say "FAIL next_pub c++"
+  fail=1
+fi
+python3 - "$TD/next.txt" "$TD/badnp.txt" << 'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+out = []
+for line in open(src):
+    if line.startswith("next_pub="):
+        line = "next_pub=" + ("cd" * 32) + "\n"
+    out.append(line)
+open(dst, "w").writelines(out)
+PY
+if python3 "$HERE/make-ota-manifest.py" "$TD/badnp.txt" --verify "$TD/ota.pub" >"$TD/badnp.out"; then
+  say "FAIL next_pub tamper still verified"
+  fail=1
+else
+  say "PASS next_pub tamper rejected"
+fi
+
+PUB=2f25da45e0c184d1e6540f9386d87bfea9515612e05ba493276385072bbc9f47
+if grep -q "$PUB" "$ROOT/examples/simple_repeater/lte/LteOta.cpp" \
+  && grep -q 'releases/download/beta/rak-lte.manifest' "$ROOT/examples/simple_repeater/lte/LteOta.cpp" \
+  && grep -q 'releases/download/stable/rak-lte.manifest' "$ROOT/examples/simple_repeater/lte/LteOta.cpp" \
+  && grep -q 'FORK_VERSION' "$ROOT/variants/rak4631/platformio.ini"; then
+  say "PASS built-in pubkey and channel urls"
+else
+  say "FAIL built-in pubkey or channel url missing"
+  fail=1
+fi
+
 if [ "$fail" -ne 0 ]; then
   say "FAIL test-ota-sign"
   exit 1

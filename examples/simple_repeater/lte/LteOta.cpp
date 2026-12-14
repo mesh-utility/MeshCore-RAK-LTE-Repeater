@@ -2,8 +2,15 @@
 
 #if defined(LTE_OTA) && LTE_OTA
 
+#include "HttpRedirect.h"
 #include "OtaFlasher.h"
 #include "OtaManifest.h"
+#include "TlsSetup.h"
+#include "LteCheckin.h"
+
+#ifndef FW_OTA_SEQ
+#define FW_OTA_SEQ 0
+#endif
 
 #include <Arduino.h>
 #include <helpers/nrf52/BG77Modem.h>
@@ -29,15 +36,36 @@ extern void lteBridgeShutdown();
 extern bool lteBridgeReply(char* reply, const char* s);
 extern void lteBridgeHoldModem(uint32_t ms);
 extern void lteBridgeClearHold();
+extern bool lteBridgeTlsVerify();
+extern bool lteBridgeCaMatch();
+extern void lteBridgeCaNote(uint32_t len, uint16_t xor16);
+extern char* lteBridgeUrlBuf();
+extern size_t lteBridgeUrlCap();
+extern uint8_t* lteBridgeCap();
+extern size_t lteBridgeCapCap();
 
 static const uint32_t kSessionMs = 900000UL;
-static const int kUrlMax = 120;
+static const int kUrlMax = 255;
+
+// Public release key. The private seed stays offline and is never named here.
+static const char kBuiltInPubHex[] = "2f25da45e0c184d1e6540f9386d87bfea9515612e05ba493276385072bbc9f47";
+// Rolling channel tags. An explicit lte.ota.url wins over the channel.
+static const char kBetaUrl[] =
+    "https://github.com/just-stuff-tm/MeshCore-RAK-LTE-Repeater/releases/download/beta/rak-lte.manifest";
+static const char kStableUrl[] =
+    "https://github.com/just-stuff-tm/MeshCore-RAK-LTE-Repeater/releases/download/stable/rak-lte.manifest";
+static_assert(sizeof(kBetaUrl) - 1 <= 255, "beta manifest url");
+static_assert(sizeof(kStableUrl) - 1 <= 255, "stable manifest url");
+static_assert(sizeof("(default) ") - 1 + sizeof(kStableUrl) - 1 < 160, "default url reply");
 
 static mesh::MainBoard* gBoard = nullptr;
 static char gUrl[kUrlMax + 1];
 static uint16_t gMinV = 3900;
 static uint8_t gPub[32];
-static bool gHavePub = false;
+static uint8_t gBuiltInPub[32];
+static bool gBuiltInReady = false;
+static bool gOverride = false;
+static bool gStable = false;
 static OtaManifest gMan;
 
 static bool gBusy = false;
@@ -45,10 +73,12 @@ static bool gAbort = false;
 static bool gPendingDelete = false;
 
 enum class Job : uint8_t { None, Check, Start, Local, Clear, Ls, Rm };
-enum class Ph : uint8_t { Power, At, Del, Net, Man, Hash, Dl, Local, Ver, Clean };
+enum class Ph : uint8_t { Power, At, Del, Net, Tls, Man, Hash, Dl, Local, Ver, Clean };
+enum class Pol : uint8_t { Manual, Force, Sms, Auto };
 
 static Job gJob = Job::None;
 static Ph gPh = Ph::Power;
+static Pol gPol = Pol::Manual;
 static int gStep = 0;
 static bool gWait = false;
 static uint32_t gWaitUntil = 0;
@@ -63,9 +93,17 @@ static char gPhaseWord[24] = "idle";
 static char gResult[96] = "none";
 static char gVer[32];
 static char gBuild[20];
-static char gBinUrl[200];
-static char gFetchUrl[kUrlMax + 1];
 static char gFile[44];
+static int gHops = 0;
+static int gRedirCode = 0;
+static bool gAutoOn = false;
+static uint16_t gAutoHours = 24;
+static uint32_t gAutoAt = 0;
+static bool gAutoHave = false;
+static char gAutoLast[48] = "none";
+static TlsDrive gTls;
+static bool gTlsSaw = false;
+static int gHttpCfg = 0;
 static char gShaHex[65];
 static uint8_t gExpect[32];
 static bool gHaveSha = false;
@@ -83,7 +121,6 @@ static bool gDelBin = false;
 static char gFailWhy[64];
 static int gLastTenth = -1;
 static char gCmd[200];
-static char gManBuf[1025];
 
 struct Sha256 {
   uint32_t s[8];
@@ -277,6 +314,7 @@ static bool parseSha(const char* s, uint8_t out[32], char hex[65]) {
 
 static void stopJob(const char* phase, const char* result) {
   if (result) setResult(result);
+  if (gPol == Pol::Auto) copyClip(gAutoLast, sizeof(gAutoLast), gResult);
   setWord(phase);
   lteBridgeLastBegin("update", gResult);
   Serial.print("lte ota: ");
@@ -291,11 +329,19 @@ static void stopJob(const char* phase, const char* result) {
 }
 
 static void fail(const char* why) {
+  gDelBin = false;
+  if (why && strncmp(why, "Err - ", 6) == 0) {
+    stopJob("err", why);
+    return;
+  }
   char line[96];
   snprintf(line, sizeof(line), "update: err %s", why ? why : "fail");
-  gDelBin = false;
   stopJob("err", line);
 }
+
+static char* urlBuf() { return lteBridgeUrlBuf(); }
+
+static size_t urlCap() { return lteBridgeUrlCap(); }
 
 static void succeed() { stopJob("done", nullptr); }
 
@@ -317,12 +363,11 @@ static bool issueRaw(const uint8_t* data, size_t len, uint32_t ms) {
   return true;
 }
 
-// Snapshot of the modem text taken before takeStatus(). The listing job adds
-// this after stopJob(), which clears lte last.
-static char gTaken[1900];
-
+// Snapshot of the modem text taken before the next AT command clears it.
+// httpStageBuf is also the redirect scratch; followRedirect runs only after
+// this snapshot has already been parsed.
 static void snapResp() {
-  copyClip(gTaken, sizeof(gTaken), lteBridgeModem().response());
+  copyClip(httpStageBuf(), httpStageCap(), lteBridgeModem().response());
 }
 
 static bool take(BG77Modem::Status* st) {
@@ -438,7 +483,6 @@ static bool parseManifest(const char* text, char* err, size_t errCap) {
   const char* why = nullptr;
   gVer[0] = 0;
   gBuild[0] = 0;
-  gBinUrl[0] = 0;
   gSize = 0;
   gHaveMan = false;
   gHaveSha = false;
@@ -453,7 +497,6 @@ static bool parseManifest(const char* text, char* err, size_t errCap) {
   }
   copyClip(gVer, sizeof(gVer), gMan.version);
   copyClip(gBuild, sizeof(gBuild), gMan.build);
-  copyClip(gBinUrl, sizeof(gBinUrl), gMan.url);
   gSize = gMan.size;
   memcpy(gExpect, gMan.sha256, 32);
   memcpy(gShaHex, gMan.sha_hex, 65);
@@ -463,15 +506,54 @@ static bool parseManifest(const char* text, char* err, size_t errCap) {
   return true;
 }
 
+static void ensureBuiltIn() {
+  if (gBuiltInReady) return;
+  if (!otaHexToBytes(kBuiltInPubHex, gBuiltInPub, 32)) memset(gBuiltInPub, 0, sizeof(gBuiltInPub));
+  gBuiltInReady = true;
+}
+
+static const uint8_t* activePub() {
+  ensureBuiltIn();
+  return gOverride ? gPub : gBuiltInPub;
+}
+
+static const char* manifestUrl() {
+  if (gUrl[0]) return gUrl;
+  return gStable ? kStableUrl : kBetaUrl;
+}
+
 // ed25519_verify uses a few KB of stack. Call only from the main loop.
 static bool sigOkNow() {
-  if (!gHavePub || !gMan.have_sig) return false;
+  if (!gMan.have_sig) return false;
   feedWdt();
   yield();
-  bool ok = otaManifestVerify(&gMan, gPub);
+  bool ok = otaManifestVerify(&gMan, activePub());
   feedWdt();
   yield();
   return ok;
+}
+
+// Store next_pub only when a verified image is about to be flashed.
+// A failed flash leaves the override; `set lte.ota.pubkey default` restores
+// the built-in key. next_pub equal to the built-in key clears an override.
+static void applyNextPub() {
+  if (gJob == Job::Local || !gHaveMan || !gMan.have_next_pub) return;
+  uint8_t key[32];
+  if (!otaHexToBytes(gMan.next_pub, key, 32)) return;
+  ensureBuiltIn();
+  bool toDefault = memcmp(key, gBuiltInPub, 32) == 0;
+  if (toDefault) {
+    if (!gOverride) return;
+    gOverride = false;
+    memset(gPub, 0, sizeof(gPub));
+  } else if (gOverride && memcmp(key, gPub, 32) == 0) {
+    return;
+  } else {
+    memcpy(gPub, key, 32);
+    gOverride = true;
+  }
+  if (!lteBridgeSaveCfg()) Serial.println("lte ota: next_pub not saved");
+  else Serial.println("lte ota: next_pub stored");
 }
 
 static bool battHard(char* why, size_t cap) {
@@ -516,16 +598,11 @@ static void noteProgress() {
   }
 }
 
-static const char* kSsl[] = {
+static const char* kHttpCfg[] = {
     "AT+QHTTPCFG=\"contextid\",1",
     "AT+QHTTPCFG=\"sslctxid\",1",
     "AT+QHTTPCFG=\"requestheader\",0",
-    "AT+QHTTPCFG=\"responseheader\",0",
-    "AT+QSSLCFG=\"sslversion\",1,3",
-    "AT+QSSLCFG=\"ciphersuite\",1,0xFFFF",
-    "AT+QSSLCFG=\"seclevel\",1,0",
-    "AT+QSSLCFG=\"sni\",1,1",
-    "AT+QSSLCFG=\"ignoreretime\",1,1",
+    "AT+QHTTPCFG=\"responseheader\",1",
 };
 
 static void pumpPower() {
@@ -626,14 +703,7 @@ static bool issueNet() {
       return issue(gCmd, 8000);
     case 12: return issue("AT+QIACT=1", 60000);
     case 13: return issue("AT+CGPADDR=1", 8000);
-    case 23:
-      // Check-in leaves requestheader 1. A bare QHTTPGET would then wait for
-      // a header body. Force 0, and responseheader 0 so the UFS file is raw.
-      return issue("AT+QHTTPCFG=\"requestheader\",0", t);
-    case 24: return issue("AT+QHTTPCFG=\"responseheader\",0", t);
-    default:
-      if (gStep >= 14 && gStep < 23) return issue(kSsl[gStep - 14], t);
-      return issue("AT", 2000);
+    default: return issue("AT", 2000);
   }
 }
 
@@ -644,16 +714,16 @@ static void pumpNet() {
   if (gWait) {
     if (!take(&st)) return;
     if (gStep == 1) {
-      if (simMissing(gTaken)) {
+      if (simMissing(httpStageBuf())) {
         fail("sim missing");
         return;
       }
-      if (st != BG77Modem::Status::Ok || !strstr(gTaken, "READY")) {
+      if (st != BG77Modem::Status::Ok || !strstr(httpStageBuf(), "READY")) {
         fail("sim not ready");
         return;
       }
     } else if (gStep == 5) {
-      int reg = (st == BG77Modem::Status::Ok) ? ceregStat(gTaken) : -1;
+      int reg = (st == BG77Modem::Status::Ok) ? ceregStat(httpStageBuf()) : -1;
       if (reg == 1 || reg == 5) {
         gStep = 6;
         return;
@@ -668,38 +738,103 @@ static void pumpNet() {
       fail("qicsgp");
       return;
     } else if (gStep == 13) {
-      if (st != BG77Modem::Status::Ok || !haveIp(gTaken)) {
+      if (st != BG77Modem::Status::Ok || !haveIp(httpStageBuf())) {
         fail("no ip");
         return;
       }
-    } else if ((gStep == 23 || gStep == 24) && st != BG77Modem::Status::Ok) {
-      fail("httpcfg");
+      gPh = Ph::Tls;
+      gStep = 0;
+      gTlsSaw = false;
+      gHttpCfg = 0;
       return;
     } else if (st != BG77Modem::Status::Ok) {
       bool optional = (gStep == 2 || gStep == 3 || gStep == 4 || gStep == 6 || gStep == 7 || gStep == 8 ||
-                       gStep == 9 || gStep == 10 || gStep == 12 || (gStep >= 14 && gStep < 23));
-      if (!optional && gStep != 0) {
-        // CFUN must succeed. ATE-equivalent optional steps are listed above.
-        if (gStep == 0) {
-          fail("cfun");
-          return;
-        }
-      }
+                       gStep == 9 || gStep == 10 || gStep == 12);
       if (gStep == 0 && st != BG77Modem::Status::Ok) {
         fail("cfun");
         return;
       }
+      if (!optional && gStep != 0) {
+        fail("bringup");
+        return;
+      }
     }
     gStep++;
-    if (gStep > 24) {
-      gPh = Ph::Man;
-      gStep = 0;
-      gHttpSecs = 80;
-      gHttpFellBack = false;
-    }
     return;
   }
   if (!issueNet()) fail("bringup");
+}
+
+static TlsRes tlsResOf(BG77Modem::Status st) {
+  if (st == BG77Modem::Status::Ok) return TLS_RES_OK;
+  if (st == BG77Modem::Status::Connect) return TLS_RES_CONNECT;
+  return TLS_RES_ERR;
+}
+
+static void enterMan() {
+  gPh = Ph::Man;
+  gStep = 0;
+  gHops = 0;
+  gHttpSecs = 80;
+  gHttpFellBack = false;
+  gWait = false;
+}
+
+static void pumpTls() {
+  BG77Modem::Status st;
+  if (gWaitUntil && !gWait && (int32_t)(millis() - gWaitUntil) < 0) return;
+  if (!gWait) gWaitUntil = 0;
+  if (!gTlsSaw) {
+    tlsDriveInit(&gTls, lteBridgeTlsVerify(), lteBridgeCaMatch());
+    gTlsSaw = true;
+  }
+  if (gWait) {
+    if (!take(&st)) return;
+    if (gStep == 1) {
+      if (st != BG77Modem::Status::Ok) {
+        fail("httpcfg");
+        return;
+      }
+      gHttpCfg++;
+      if (gHttpCfg >= 4) {
+        enterMan();
+        return;
+      }
+      if (!issue(kHttpCfg[gHttpCfg], 8000)) fail("httpcfg");
+      return;
+    }
+    if (st == BG77Modem::Status::Ok) lteCheckinOfferNetTime(httpStageBuf());
+    if (!tlsDriveResult(&gTls, tlsResOf(st), httpStageBuf())) {
+      fail(gTls.err[0] ? gTls.err : "tls: sslcfg");
+      return;
+    }
+    if (gTls.did_upload) {
+      lteBridgeCaNote((uint32_t)tlsCaLen(), tlsCaXor());
+      gTls.did_upload = false;
+    }
+    if (gTls.wait_ms > 0) {
+      gWaitUntil = millis() + (uint32_t)gTls.wait_ms;
+      gTls.wait_ms = 0;
+      return;
+    }
+  }
+  if (!tlsDriveNext(&gTls)) {
+    if (gTls.failed) {
+      fail(gTls.err[0] ? gTls.err : "tls: sslcfg");
+      return;
+    }
+    gStep = 1;
+    gHttpCfg = 0;
+    if (!issue(kHttpCfg[0], 8000)) fail("httpcfg");
+    return;
+  }
+  if (gTls.send == TLS_SEND_PEM) {
+    const char* pem = tlsCaPem();
+    size_t n = tlsCaLen();
+    if (!pem || !n || !issueRaw((const uint8_t*)pem, n, 30000)) fail("tls: cacert");
+    return;
+  }
+  if (!gTls.cmd[0] || !issue(gTls.cmd, 8000)) fail("tls: sslcfg");
 }
 
 static void beginHash() {
@@ -742,6 +877,8 @@ static void finishHash() {
     fail(gate.err);
     return;
   }
+  copyClip(urlBuf(), urlCap(), gMan.url);
+  gHops = 0;
   gPh = Ph::Dl;
   gStep = 0;
   gWait = false;
@@ -762,6 +899,49 @@ static void pumpHash() {
   gOff += n;
 }
 
+static void failUrl(BG77Modem::Status st) {
+  const char* u = urlBuf();
+  if (st == BG77Modem::Status::Error && u && strlen(u) > 255) {
+    fail("Err - redirect url too long");
+    return;
+  }
+  fail("url");
+}
+
+static bool issueCap(const char* cmd, uint32_t ms) {
+  uint8_t* b = lteBridgeCap();
+  size_t cap = lteBridgeCapCap();
+  if (!b || cap < 2) return false;
+  memset(b, 0, cap);
+  if (!lteBridgeModem().startCapture(cmd, b, (uint16_t)(cap - 1), ms)) return false;
+  gWait = true;
+  return true;
+}
+
+// True when the caller should issue the URL again. False when fail() already ran.
+static bool followRedirect(int code) {
+  // Shared with check-in. The two jobs never run together. resolve() uses
+  // httpStageBuf as scratch after this snapshot has already been parsed.
+  HttpParsed* hp = httpParsedScratch();
+  HttpDecision* dec = httpDecisionScratch();
+  const char* body = (const char*)lteBridgeCap();
+  if (!body) body = "";
+  httpParseResponse(body, strlen(body), hp);
+  int status = hp->saw_status ? hp->status : code;
+  httpDecideRedirect(status, hp->location, hp->has_location, urlBuf(), gHops, dec);
+  if (dec->act == HTTP_ACT_FOLLOW) {
+    copyClip(urlBuf(), urlCap(), dec->next);
+    gHops++;
+    return true;
+  }
+  fail(dec->err ? dec->err : "redirect");
+  return false;
+}
+
+static bool isRedirect(int code) {
+  return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
+}
+
 static void pumpMan() {
   BG77Modem::Status st;
   if (gWaitUntil && !gWait && (int32_t)(millis() - gWaitUntil) < 0) return;
@@ -770,7 +950,7 @@ static void pumpMan() {
     if (!take(&st)) return;
     if (gStep == 0) {
       if (st != BG77Modem::Status::Connect) {
-        fail("url");
+        failUrl(st);
         return;
       }
       gWaitUntil = millis() + 30;
@@ -788,12 +968,31 @@ static void pumpMan() {
     }
     if (gStep == 3) {
       int err = -1, code = 0;
-      if (st != BG77Modem::Status::Urc || !httpPair(gTaken, "+QHTTPGET:", &err, &code) || err || code != 200) {
+      if (st != BG77Modem::Status::Urc || !httpPair(httpStageBuf(), "+QHTTPGET:", &err, &code) || err) {
         fail("manifest http");
         return;
       }
-      if (!issue("AT+QHTTPREAD=80", 20000)) fail("read");
-      gStep = 4;
+      if (code == 200) {
+        if (!issue("AT+QHTTPREAD=80", 20000)) fail("read");
+        gStep = 4;
+        return;
+      }
+      if (isRedirect(code)) {
+        gRedirCode = code;
+        if (!issueCap("AT+QHTTPREAD=80", 20000)) fail("redirect");
+        gStep = 7;
+        return;
+      }
+      fail("manifest http");
+      return;
+    }
+    if (gStep == 7) {
+      if (st != BG77Modem::Status::Ok) {
+        fail("redirect");
+        return;
+      }
+      if (!followRedirect(gRedirCode)) return;
+      gStep = 0;
       return;
     }
     if (gStep == 4) {
@@ -811,12 +1010,19 @@ static void pumpMan() {
         fail("manifest read");
         return;
       }
-      if (!extractBody(gTaken, gManBuf, sizeof(gManBuf))) {
+      // Manifest text goes in the shared Location buffer (free during parse).
+      // Cap stays 1025, the old gManBuf size. Source is the AT snapshot.
+      char* man = httpParsedScratch()->location;
+      if (!extractBody(httpStageBuf(), man, 1025)) {
+        fail("manifest");
+        return;
+      }
+      if (!httpPayloadBody(man, strlen(man), man, 1025)) {
         fail("manifest");
         return;
       }
       char why[32];
-      if (!parseManifest(gManBuf, why, sizeof(why))) {
+      if (!parseManifest(man, why, sizeof(why))) {
         fail(why);
         return;
       }
@@ -829,18 +1035,33 @@ static void pumpMan() {
         fail(gate.err);
         return;
       }
+      OtaSeqKind sk = otaSeqClassify(gMan.have_seq, gMan.seq, (uint32_t)FW_OTA_SEQ);
+      bool automatic = (gPol == Pol::Auto || gPol == Pol::Sms);
+      bool force = (gPol == Pol::Force);
+      if (sk == OTA_SEQ_SAME) {
+        const char* b = gBuild[0] ? gBuild : "-";
+        snprintf(gResult, sizeof(gResult), "update: current %s (%s)", gVer, b);
+        succeed();
+        return;
+      }
+      if (!otaSeqAllowsApply(sk, force, automatic)) {
+        fail(sk == OTA_SEQ_ABSENT ? "no seq" : "downgrade");
+        return;
+      }
       lteBridgeLastAdd(gVer);
       beginHash();
       return;
     }
   }
   if (gStep == 0) {
-    snprintf(gCmd, sizeof(gCmd), "AT+QHTTPURL=%u,80", (unsigned)strlen(gFetchUrl));
+    const char* u = urlBuf();
+    snprintf(gCmd, sizeof(gCmd), "AT+QHTTPURL=%u,80", (unsigned)(u ? strlen(u) : 0));
     if (!issue(gCmd, 20000)) fail("url");
     return;
   }
   if (gStep == 1) {
-    if (!issueRaw((const uint8_t*)gFetchUrl, strlen(gFetchUrl), 20000)) {
+    const char* u = urlBuf();
+    if (!u || !issueRaw((const uint8_t*)u, strlen(u), 20000)) {
       fail("url");
       return;
     }
@@ -860,7 +1081,7 @@ static void pumpDl() {
     }
     if (gStep == 1) {
       if (st != BG77Modem::Status::Connect) {
-        fail("url");
+        failUrl(st);
         return;
       }
       gWaitUntil = millis() + 30;
@@ -889,7 +1110,17 @@ static void pumpDl() {
         if (!issueUrc(gCmd, (uint32_t)gHttpSecs * 1000UL + 20000UL, "+QHTTPGET:")) fail("get");
         return;
       }
-      if (st != BG77Modem::Status::Urc || !httpPair(gTaken, "+QHTTPGET:", &err, &code) || err || code != 200) {
+      if (st != BG77Modem::Status::Urc || !httpPair(httpStageBuf(), "+QHTTPGET:", &err, &code) || err) {
+        fail("image http");
+        return;
+      }
+      if (isRedirect(code)) {
+        gRedirCode = code;
+        if (!issueCap("AT+QHTTPREAD=80", 20000)) fail("redirect");
+        gStep = 7;
+        return;
+      }
+      if (code != 200) {
         fail("image http");
         return;
       }
@@ -910,7 +1141,7 @@ static void pumpDl() {
         if (!issueUrc(gCmd, 100000, "+QHTTPREADFILE:")) fail("readfile");
         return;
       }
-      if (st != BG77Modem::Status::Urc || !httpPair(gTaken, "+QHTTPREADFILE:", &err, nullptr) || err) {
+      if (st != BG77Modem::Status::Urc || !httpPair(httpStageBuf(), "+QHTTPREADFILE:", &err, nullptr) || err) {
         fail("readfile");
         return;
       }
@@ -921,7 +1152,7 @@ static void pumpDl() {
     }
     if (gStep == 6) {
       uint32_t sz = 0;
-      if (st != BG77Modem::Status::Ok || !qflstSize(gTaken, &sz) || sz != gSize) {
+      if (st != BG77Modem::Status::Ok || !qflstSize(httpStageBuf(), &sz) || sz != gSize) {
         gDelBin = true;
         copyClip(gFailWhy, sizeof(gFailWhy), "size mismatch");
         gPh = Ph::Clean;
@@ -932,6 +1163,15 @@ static void pumpDl() {
       beginVerify();
       return;
     }
+    if (gStep == 7) {
+      if (st != BG77Modem::Status::Ok) {
+        fail("redirect");
+        return;
+      }
+      if (!followRedirect(gRedirCode)) return;
+      gStep = 1;
+      return;
+    }
   }
   if (gStep == 0) {
     snprintf(gCmd, sizeof(gCmd), "AT+QFDEL=\"UFS:%s\"", gFile);
@@ -939,12 +1179,14 @@ static void pumpDl() {
     return;
   }
   if (gStep == 1) {
-    snprintf(gCmd, sizeof(gCmd), "AT+QHTTPURL=%u,80", (unsigned)strlen(gBinUrl));
+    const char* u = urlBuf();
+    snprintf(gCmd, sizeof(gCmd), "AT+QHTTPURL=%u,80", (unsigned)(u ? strlen(u) : 0));
     if (!issue(gCmd, 20000)) fail("url");
     return;
   }
   if (gStep == 2) {
-    if (!issueRaw((const uint8_t*)gBinUrl, strlen(gBinUrl), 20000)) {
+    const char* u = urlBuf();
+    if (!u || !issueRaw((const uint8_t*)u, strlen(u), 20000)) {
       fail("url");
       return;
     }
@@ -1008,6 +1250,7 @@ static void finishVerify() {
       goClean("sig", true);
       return;
     }
+    applyNextPub();
   }
   OtaFlashArgs args;
   memset(&args, 0, sizeof(args));
@@ -1031,7 +1274,7 @@ static void pumpVer() {
   if (gWait) {
     if (!take(&st)) return;
     if (gStep == 0) {
-      if (st != BG77Modem::Status::Ok || !qfopenHandle(gTaken, &gHandle)) {
+      if (st != BG77Modem::Status::Ok || !qfopenHandle(httpStageBuf(), &gHandle)) {
         fail("qfopen");
         return;
       }
@@ -1130,7 +1373,7 @@ static void pumpLocal() {
         setResult("ufs: listed");
         succeed();
       }
-      addQflstBody(gTaken);
+      addQflstBody(httpStageBuf());
       return;
     }
     if (gJob == Job::Rm) {
@@ -1152,7 +1395,7 @@ static void pumpLocal() {
     // local flash
     if (gStep == 0) {
       uint32_t sz = 0;
-      if (st != BG77Modem::Status::Ok || !qflstSize(gTaken, &sz)) {
+      if (st != BG77Modem::Status::Ok || !qflstSize(httpStageBuf(), &sz)) {
         fail("no file");
         return;
       }
@@ -1176,7 +1419,7 @@ static void pumpLocal() {
       return;
     }
     if (gStep == 1) {
-      if (st != BG77Modem::Status::Ok || !qfopenHandle(gTaken, &gHandle)) {
+      if (st != BG77Modem::Status::Ok || !qfopenHandle(httpStageBuf(), &gHandle)) {
         fail("no sha");
         return;
       }
@@ -1328,8 +1571,14 @@ void lteOtaRequestAbort() { gAbort = true; }
 void lteOtaApplyDefaults() {
   gUrl[0] = 0;
   gMinV = 3900;
-  gHavePub = false;
+  gOverride = false;
   memset(gPub, 0, sizeof(gPub));
+  gStable = false;
+  gAutoOn = false;
+  gAutoHours = 24;
+  gAutoAt = 0;
+  gAutoHave = false;
+  copyClip(gAutoLast, sizeof(gAutoLast), "none");
 }
 
 bool lteOtaLoadKey(const char* key, const char* val) {
@@ -1356,18 +1605,33 @@ bool lteOtaLoadKey(const char* key, const char* val) {
     const char* p = tmp;
     while (*p == ' ' || *p == '\t') p++;
     if (!p[0]) {
-      gHavePub = false;
+      gOverride = false;
       memset(gPub, 0, sizeof(gPub));
       return true;
     }
     uint8_t keyb[32];
     if (!otaHexToBytes(p, keyb, 32)) {
-      gHavePub = false;
+      gOverride = false;
       memset(gPub, 0, sizeof(gPub));
       return true;
     }
     memcpy(gPub, keyb, 32);
-    gHavePub = true;
+    gOverride = true;
+    return true;
+  }
+  if (strcmp(key, "ota_channel") == 0) {
+    gStable = (strcmp(val, "stable") == 0);
+    return true;
+  }
+  if (strcmp(key, "ota_auto") == 0) {
+    gAutoOn = (strcmp(val, "on") == 0);
+    return true;
+  }
+  // ota_check is the current key. ota_auto_h is the old name; both set the
+  // same hours. If a file has both, the later line wins.
+  if (strcmp(key, "ota_check") == 0 || strcmp(key, "ota_auto_h") == 0) {
+    long h = strtol(val, nullptr, 10);
+    gAutoHours = (h >= 1 && h <= 720) ? (uint16_t)h : 24;
     return true;
   }
   return false;
@@ -1379,10 +1643,12 @@ void lteOtaCfgAppend(char* buf, size_t cap) {
   if (n >= cap) return;
   char pub[65];
   pub[0] = 0;
-  if (gHavePub) {
+  if (gOverride) {
     for (int i = 0; i < 32; i++) snprintf(pub + i * 2, 3, "%02x", gPub[i]);
   }
-  snprintf(buf + n, cap - n, "ota_url=%s\nota_minv=%u\nota_pub=%s\n", gUrl, (unsigned)gMinV, pub);
+  snprintf(buf + n, cap - n,
+           "ota_url=%s\nota_minv=%u\nota_pub=%s\nota_auto=%s\nota_check=%u\nota_channel=%s\n", gUrl,
+           (unsigned)gMinV, pub, gAutoOn ? "on" : "off", (unsigned)gAutoHours, gStable ? "stable" : "beta");
 }
 
 void lteOtaLoop() {
@@ -1402,6 +1668,7 @@ void lteOtaLoop() {
     case Ph::At: pumpAt(); break;
     case Ph::Del: pumpDel(); break;
     case Ph::Net: pumpNet(); break;
+    case Ph::Tls: pumpTls(); break;
     case Ph::Man: pumpMan(); break;
     case Ph::Hash: pumpHash(); break;
     case Ph::Dl: pumpDl(); break;
@@ -1412,35 +1679,43 @@ void lteOtaLoop() {
 }
 
 static bool replyStatus(char* reply) {
-  // Widths keep " | pub=none" inside the 159-char reply even at max field sizes.
-  char line[200];
-  const char* pub = gHavePub ? "set" : "none";
+  // Widths keep the line inside the 159-char reply. `lte update auto` has the last result.
+  char line[220];
+  const char* pub = gOverride ? "override" : "default";
+  const char* au = gAutoOn ? "on" : "off";
   if (gHaveMan && gVer[0]) {
-    snprintf(line, sizeof(line), "%s | %.48s | %.16s %lu | last flash: %.24s | pub=%s", gPhaseWord, gResult, gVer,
-             (unsigned long)gSize, otaPersistText(), pub);
+    snprintf(line, sizeof(line), "%s | %.32s | %.12s %lu | flash %.16s | pub=%s | auto=%s", gPhaseWord, gResult, gVer,
+             (unsigned long)gSize, otaPersistText(), pub, au);
   } else {
-    snprintf(line, sizeof(line), "%s | %.64s | last flash: %.40s | pub=%s", gPhaseWord, gResult, otaPersistText(), pub);
+    snprintf(line, sizeof(line), "%s | %.40s | flash %.24s | pub=%s | auto=%s", gPhaseWord, gResult, otaPersistText(),
+             pub, au);
   }
   return lteBridgeReply(reply, line);
 }
 
 static void printHelp3() {
   Serial.println("  lte update check   GET manifest, compare sha256 of this image");
-  Serial.println("  lte update start   check, download, verify, flash if newer");
+  Serial.println("  lte update start [force]  download if newer; force allows older or no seq");
   Serial.println("  lte update status  phase, result, last reboot's flash result");
+  Serial.println("  lte update auto    auto-update on/off, hours, last result");
   Serial.println("  lte update abort   stop before the flasher (not during flash)");
   Serial.println("  lte update clear   delete UFS:ota.bin and UFS:ota.sha");
   Serial.println("  lte update local [sha256] [ufs-name]  serial only, no signature");
   Serial.println("  lte ufs put <name> <size>   serial only, bench upload");
   Serial.println("  lte ufs ls                  serial only");
   Serial.println("  lte ufs rm <name>           serial only");
-  Serial.println("  get/set lte.ota.url        https manifest URL");
+  Serial.println("  get/set lte.ota.url        https manifest, max 255; - or empty uses the channel");
+  Serial.println("  get/set lte.ota.channel    beta (default) or stable");
   Serial.println("  get/set lte.ota.minv       battery gate 3300..4300 (default 3900)");
-  Serial.println("  get/set lte.ota.pubkey     64 hex; get shows 8; - or none clears");
+  Serial.println("  get/set lte.ota.pubkey     64 hex override; - or default = built-in; none refused");
+  Serial.println("  get/set lte.ota.auto       on|off (default off), piggyback on check-in");
+  Serial.println("  get/set lte.ota.check      hours between auto checks, 1..720 (default 24)");
+  Serial.println("  get/set lte.ota.auto.hours same as lte.ota.check (old name)");
 }
 
 static const char kHelp3[] =
-    "update check|start|status|abort|clear|local [sha] [name] | ufs put <n> <sz>|ls|rm | get/set lte.ota.url minv pubkey";
+    "update check|start[ force]|status|auto|abort|clear|local [sha] [name] | ufs put|ls|rm | ota.url channel minv pubkey check auto";
+static_assert(sizeof(kHelp3) <= 160, "kHelp3 must be <=159 chars");
 
 static bool needIdle(char* reply) {
   lteBridgeReleaseIdle();
@@ -1642,7 +1917,64 @@ static bool cmdUfsPut(char* args, char* reply) {
   return lteBridgeReply(reply, "OK");
 }
 
-bool lteOtaHandleCli(char* command, char* reply, bool remote) {
+static void armFetch() {
+  copyClip(urlBuf(), urlCap(), manifestUrl());
+  gHops = 0;
+  copyClip(gFile, sizeof(gFile), "ota.bin");
+}
+
+bool lteOtaAutoEnabled() { return gAutoOn; }
+
+uint16_t lteOtaAutoHours() { return gAutoHours; }
+
+bool lteOtaAutoDue(uint32_t nowMs) {
+  if (!gAutoOn) return false;
+  if (!gAutoHave) return true;
+  uint32_t iv = (uint32_t)gAutoHours * 3600000UL;
+  return (uint32_t)(nowMs - gAutoAt) >= iv;
+}
+
+void lteOtaAutoStamp(uint32_t nowMs) {
+  gAutoAt = nowMs;
+  gAutoHave = true;
+}
+
+void lteOtaSetAuto(bool on) {
+  gAutoOn = on;
+  lteBridgeSaveCfg();
+}
+
+bool lteOtaSetAutoHours(unsigned hours) {
+  if (hours < 1 || hours > 720) return false;
+  gAutoHours = (uint16_t)hours;
+  lteBridgeSaveCfg();
+  return true;
+}
+
+bool lteOtaBegin(int kind) {
+  if (gBusy) return false;
+  Job job = Job::Check;
+  gPol = Pol::Manual;
+  if (kind == 1) {
+    job = Job::Start;
+  } else if (kind == 2) {
+    job = Job::Start;
+    gPol = Pol::Force;
+  } else if (kind == 3) {
+    gPol = Pol::Sms;
+  } else if (kind == 4) {
+    job = Job::Start;
+    gPol = Pol::Sms;
+  } else if (kind == 5) {
+    job = Job::Start;
+    gPol = Pol::Auto;
+  }
+  armFetch();
+  startJob(job);
+  return true;
+}
+
+bool lteOtaHandleCli(char* command, char* reply, bool remote, bool adminAuth) {
   if (!command || !reply) return false;
   if (strcmp(command, "lte help 3") == 0) {
     if (!remote) printHelp3();
@@ -1650,18 +1982,37 @@ bool lteOtaHandleCli(char* command, char* reply, bool remote) {
   }
   if (strncmp(command, "get lte.ota.", 12) == 0) {
     const char* k = command + 12;
-    if (strcmp(k, "url") == 0) return lteBridgeReply(reply, gUrl[0] ? gUrl : "(empty)");
+    if (strcmp(k, "url") == 0) {
+      char b[160];
+      if (!gUrl[0]) {
+        snprintf(b, sizeof(b), "(default) %s", manifestUrl());
+        if (!remote) Serial.println(b);
+        return lteBridgeReply(reply, b);
+      }
+      if (!remote) Serial.println(gUrl);
+      if (strlen(gUrl) > 159) {
+        snprintf(b, sizeof(b), "url %u chars", (unsigned)strlen(gUrl));
+        return lteBridgeReply(reply, b);
+      }
+      return lteBridgeReply(reply, gUrl);
+    }
+    if (strcmp(k, "channel") == 0) return lteBridgeReply(reply, gStable ? "stable" : "beta");
+    if (strcmp(k, "auto") == 0) return lteBridgeReply(reply, gAutoOn ? "on" : "off");
+    if (strcmp(k, "check") == 0 || strcmp(k, "auto.hours") == 0) {
+      char b[16];
+      snprintf(b, sizeof(b), "%u", (unsigned)gAutoHours);
+      return lteBridgeReply(reply, b);
+    }
     if (strcmp(k, "minv") == 0) {
       char b[16];
       snprintf(b, sizeof(b), "%u", (unsigned)gMinV);
       return lteBridgeReply(reply, b);
     }
     if (strcmp(k, "pubkey") == 0) {
-      if (!gHavePub) return lteBridgeReply(reply, "(none)");
-      char hex8[9];
-      snprintf(hex8, sizeof(hex8), "%02x%02x%02x%02x", gPub[0], gPub[1], gPub[2], gPub[3]);
-      char b[32];
-      snprintf(b, sizeof(b), "ed25519 %.8s...", hex8);
+      const uint8_t* p = activePub();
+      char b[40];
+      snprintf(b, sizeof(b), "%s ed25519 %02x%02x%02x%02x...", gOverride ? "override" : "default", p[0], p[1],
+               p[2], p[3]);
       return lteBridgeReply(reply, b);
     }
     return lteBridgeReply(reply, "Err - unknown lte key");
@@ -1671,7 +2022,7 @@ bool lteOtaHandleCli(char* command, char* reply, bool remote) {
     if (strncmp(rest, "url", 3) == 0 && (rest[3] == 0 || rest[3] == ' ')) {
       const char* v = (rest[3] == ' ') ? rest + 4 : "";
       while (*v == ' ') v++;
-      if (*v == 0) gUrl[0] = 0;
+      if (*v == 0 || strcmp(v, "-") == 0) gUrl[0] = 0;
       else if (!validOtaUrl(v)) return lteBridgeReply(reply, "Err - https only");
       else copyClip(gUrl, sizeof(gUrl), v);
       if (!lteBridgeSaveCfg()) return lteBridgeReply(reply, "Err - prefs");
@@ -1687,8 +2038,10 @@ bool lteOtaHandleCli(char* command, char* reply, bool remote) {
     if (strncmp(rest, "pubkey", 6) == 0 && (rest[6] == 0 || rest[6] == ' ')) {
       const char* v = (rest[6] == ' ') ? rest + 7 : "";
       while (*v == ' ') v++;
-      if (strcmp(v, "-") == 0 || strcmp(v, "none") == 0) {
-        gHavePub = false;
+      // `none` must not turn verification off. `-` and `default` drop the override.
+      if (strcmp(v, "none") == 0) return lteBridgeReply(reply, "Err - key required");
+      if (strcmp(v, "-") == 0 || strcmp(v, "default") == 0) {
+        gOverride = false;
         memset(gPub, 0, sizeof(gPub));
         if (!lteBridgeSaveCfg()) return lteBridgeReply(reply, "Err - prefs");
         return lteBridgeReply(reply, "OK");
@@ -1696,7 +2049,37 @@ bool lteOtaHandleCli(char* command, char* reply, bool remote) {
       uint8_t key[32];
       if (!otaHexToBytes(v, key, 32)) return lteBridgeReply(reply, "Err - 64 hex chars");
       memcpy(gPub, key, 32);
-      gHavePub = true;
+      gOverride = true;
+      if (!lteBridgeSaveCfg()) return lteBridgeReply(reply, "Err - prefs");
+      return lteBridgeReply(reply, "OK");
+    }
+    if (strncmp(rest, "channel", 7) == 0 && (rest[7] == 0 || rest[7] == ' ')) {
+      const char* v = (rest[7] == ' ') ? rest + 8 : "";
+      while (*v == ' ') v++;
+      if (strcmp(v, "beta") == 0) gStable = false;
+      else if (strcmp(v, "stable") == 0) gStable = true;
+      else return lteBridgeReply(reply, "Err - beta|stable");
+      if (!lteBridgeSaveCfg()) return lteBridgeReply(reply, "Err - prefs");
+      return lteBridgeReply(reply, "OK");
+    }
+    if ((strncmp(rest, "check", 5) == 0 && (rest[5] == 0 || rest[5] == ' ')) ||
+        (strncmp(rest, "auto.hours", 10) == 0 && (rest[10] == 0 || rest[10] == ' '))) {
+      const char* v = (rest[0] == 'c') ? (rest[5] == ' ' ? rest + 6 : "") : (rest[10] == ' ' ? rest + 11 : "");
+      while (*v == ' ') v++;
+      if (*v < '0' || *v > '9') return lteBridgeReply(reply, "Err - 1..720");
+      char* end = nullptr;
+      long h = strtol(v, &end, 10);
+      if (end == v || (end && *end) || h < 1 || h > 720) return lteBridgeReply(reply, "Err - 1..720");
+      gAutoHours = (uint16_t)h;
+      if (!lteBridgeSaveCfg()) return lteBridgeReply(reply, "Err - prefs");
+      return lteBridgeReply(reply, "OK");
+    }
+    if (strncmp(rest, "auto", 4) == 0 && (rest[4] == 0 || rest[4] == ' ')) {
+      const char* v = (rest[4] == ' ') ? rest + 5 : "";
+      while (*v == ' ') v++;
+      if (strcmp(v, "on") == 0) gAutoOn = true;
+      else if (strcmp(v, "off") == 0) gAutoOn = false;
+      else return lteBridgeReply(reply, "Err - on|off");
       if (!lteBridgeSaveCfg()) return lteBridgeReply(reply, "Err - prefs");
       return lteBridgeReply(reply, "OK");
     }
@@ -1709,6 +2092,7 @@ bool lteOtaHandleCli(char* command, char* reply, bool remote) {
     if (strcmp(rest, "ls") == 0) {
       if (needIdle(reply)) return true;
       copyClip(gFile, sizeof(gFile), "*");
+      gPol = Pol::Manual;
       startJob(Job::Ls);
       return lteBridgeReply(reply, "OK - read: lte last");
     }
@@ -1718,6 +2102,7 @@ bool lteOtaHandleCli(char* command, char* reply, bool remote) {
       if (!validName(name)) return lteBridgeReply(reply, "Err - bad name");
       if (needIdle(reply)) return true;
       copyClip(gFile, sizeof(gFile), name);
+      gPol = Pol::Manual;
       startJob(Job::Rm);
       return lteBridgeReply(reply, "OK - read: lte update status");
     }
@@ -1727,8 +2112,13 @@ bool lteOtaHandleCli(char* command, char* reply, bool remote) {
   if (!isWord(command, "lte update")) return false;
   const char* rest = command + 10;
   while (*rest == ' ') rest++;
-  if (*rest == 0) return lteBridgeReply(reply, "Err - update check|start|status|abort|clear|local");
+  if (*rest == 0) return lteBridgeReply(reply, "Err - update check|start|status|auto|abort|clear|local");
   if (strcmp(rest, "status") == 0) return replyStatus(reply);
+  if (strcmp(rest, "auto") == 0) {
+    char b[96];
+    snprintf(b, sizeof(b), "auto=%s check=%u last=%.48s", gAutoOn ? "on" : "off", (unsigned)gAutoHours, gAutoLast);
+    return lteBridgeReply(reply, b);
+  }
   if (strcmp(rest, "abort") == 0) {
     if (!gBusy) return lteBridgeReply(reply, "Err - nothing running");
     if (strcmp(gPhaseWord, "flashing") == 0) return lteBridgeReply(reply, "Err - flashing");
@@ -1736,29 +2126,34 @@ bool lteOtaHandleCli(char* command, char* reply, bool remote) {
     return lteBridgeReply(reply, "OK - aborting");
   }
   if (strcmp(rest, "check") == 0) {
-    if (!gHavePub) return lteBridgeReply(reply, "Err - set lte.ota.pubkey");
-    if (!gUrl[0]) return lteBridgeReply(reply, "Err - set lte.ota.url first");
     if (needIdle(reply)) return true;
     if (gateNow(reply)) return true;
-    copyClip(gFetchUrl, sizeof(gFetchUrl), gUrl);
-    copyClip(gFile, sizeof(gFile), "ota.bin");
+    gPol = Pol::Manual;
+    armFetch();
     startJob(Job::Check);
     return lteBridgeReply(reply, "OK checking - read: lte update status");
   }
-  if (strcmp(rest, "start") == 0) {
-    if (!gHavePub) return lteBridgeReply(reply, "Err - set lte.ota.pubkey");
-    if (!gUrl[0]) return lteBridgeReply(reply, "Err - set lte.ota.url first");
+  if (strcmp(rest, "start") == 0 || strncmp(rest, "start ", 6) == 0) {
+    bool force = false;
+    if (rest[5] != 0) {
+      const char* a = rest + 5;
+      while (*a == ' ') a++;
+      if (strcmp(a, "force") != 0) return lteBridgeReply(reply, "Err - update start [force]");
+      if (remote && !adminAuth) return lteBridgeReply(reply, "Err - serial only");
+      force = true;
+    }
     if (needIdle(reply)) return true;
     if (battNow(reply)) return true;
     if (gateNow(reply)) return true;
-    copyClip(gFetchUrl, sizeof(gFetchUrl), gUrl);
-    copyClip(gFile, sizeof(gFile), "ota.bin");
+    gPol = force ? Pol::Force : Pol::Manual;
+    armFetch();
     startJob(Job::Start);
     return lteBridgeReply(reply, "OK started - read: lte update status");
   }
   if (strcmp(rest, "clear") == 0) {
     if (needIdle(reply)) return true;
     copyClip(gFile, sizeof(gFile), "ota.bin");
+    gPol = Pol::Manual;
     startJob(Job::Clear);
     return lteBridgeReply(reply, "OK - read: lte update status");
   }
@@ -1788,10 +2183,11 @@ bool lteOtaHandleCli(char* command, char* reply, bool remote) {
     if (needIdle(reply)) return true;
     if (battNow(reply)) return true;
     if (gateNow(reply)) return true;
+    gPol = Pol::Manual;
     startJob(Job::Local);
     return lteBridgeReply(reply, "OK started - read: lte update status");
   }
-  return lteBridgeReply(reply, "Err - update check|start|status|abort|clear|local");
+  return lteBridgeReply(reply, "Err - update check|start|status|auto|abort|clear|local");
 }
 
 #endif

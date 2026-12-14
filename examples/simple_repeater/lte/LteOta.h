@@ -14,7 +14,23 @@ void lteOtaNoteBoard(mesh::MainBoard* board);
 void lteOtaLoop();
 bool lteOtaBusy();
 // True when the line is an OTA command (handled here).
-bool lteOtaHandleCli(char* command, char* reply, bool remote);
+// adminAuth is true only for an authenticated mesh admin. USB serial passes
+// remote false. A dashboard cli job is remote and not adminAuth.
+bool lteOtaHandleCli(char* command, char* reply, bool remote, bool adminAuth = false);
+
+// 0 manual check, 1 manual start, 2 force start, 3 SMS check, 4 SMS start, 5 auto.
+// Does not check idle or the battery. False only if a job is already running.
+// The built-in pubkey and the channel manifest URL are used when unset.
+bool lteOtaBegin(int kind);
+bool lteOtaAutoEnabled();
+uint16_t lteOtaAutoHours();
+// True when auto is on and the RAM interval has elapsed. Lost on reboot, so
+// the first successful check-in after boot is due. Does not power the modem.
+bool lteOtaAutoDue(uint32_t nowMs);
+void lteOtaAutoStamp(uint32_t nowMs);
+void lteOtaSetAuto(bool on);
+bool lteOtaSetAutoHours(unsigned hours);
+
 void lteOtaRequestAbort();
 void lteOtaApplyDefaults();
 bool lteOtaLoadKey(const char* key, const char* val);

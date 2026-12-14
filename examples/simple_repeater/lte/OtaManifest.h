@@ -13,10 +13,31 @@ struct OtaManifest {
   uint32_t size;
   uint8_t sha256[32];
   char sha_hex[65];
-  char url[200];
+  char url[256];
   uint8_t sig[64];
   bool have_sig;
+  bool have_seq;
+  uint32_t seq;
+  // Optional. When set, the lowercase 64-hex key is part of the signed message.
+  // Applied as the pubkey override only when this manifest is flashed.
+  bool have_next_pub;
+  char next_pub[65];
 };
+
+// seq against the running image's FW_OTA_SEQ.
+enum OtaSeqKind : uint8_t {
+  OTA_SEQ_NEWER = 0,  // seq > running: may be offered
+  OTA_SEQ_SAME,       // seq == running: up to date
+  OTA_SEQ_OLDER,      // seq < running: downgrade
+  OTA_SEQ_ABSENT      // no seq field
+};
+
+OtaSeqKind otaSeqClassify(bool haveSeq, uint32_t seq, uint32_t running);
+
+// automatic (auto-update and SMS) applies only a newer seq.
+// force (USB serial or authenticated mesh admin on `lte update start force`)
+// also allows a missing or older seq. Same seq is never an apply.
+bool otaSeqAllowsApply(OtaSeqKind kind, bool force, bool automatic);
 
 // key=value lines, '#' comments, LF or CRLF. Unknown keys are ignored.
 // sig=<128 hex> is optional. On failure *why is a short static token
@@ -31,7 +52,11 @@ bool otaManifestParse(const char* text, size_t len, OtaManifest* out, const char
 //   size=<decimal>\n
 //   sha256=<64 lowercase hex>\n
 //   url=<url>\n
+//   seq=<decimal>\n       only when have_seq is set
+//   next_pub=<64 hex>\n   only when have_next_pub is set, after seq
 // Returns the byte count, or 0 if it does not fit (out is then empty).
+// A manifest with no seq and no next_pub signs the same bytes as before those
+// fields existed. seq still comes before next_pub when both are present.
 size_t otaManifestCanonical(const OtaManifest* m, char* out, size_t cap);
 
 // have_sig and ed25519_verify over the canonical message. 1 from the library

@@ -57,7 +57,7 @@ static bool hexLower(const char* s, size_t n, char* dst, size_t dstCap) {
 static bool urlOk(const char* u) {
   if (!u || strncmp(u, "https://", 8) != 0) return false;
   size_t n = strlen(u);
-  if (n < 12 || n >= 200) return false;
+  if (n < 12 || n > 255) return false;
   for (size_t i = 0; i < n; i++) {
     unsigned char c = (unsigned char)u[i];
     if (c <= 32 || c >= 127 || c == '"') return false;
@@ -93,7 +93,7 @@ bool otaManifestParse(const char* text, size_t len, OtaManifest* out, const char
     key[keyEnd - start] = 0;
     const char* vs = text + val;
     size_t vn = end - val;
-    char tmp[220];
+    char tmp[300];
     if (vn >= sizeof(tmp)) {
       if (strcmp(key, "url") == 0) {
         setWhy(why, "url");
@@ -104,7 +104,7 @@ bool otaManifestParse(const char* text, size_t len, OtaManifest* out, const char
         return false;
       }
       if (strcmp(key, "board") == 0 || strcmp(key, "version") == 0 || strcmp(key, "build") == 0 ||
-          strcmp(key, "sha256") == 0) {
+          strcmp(key, "sha256") == 0 || strcmp(key, "seq") == 0 || strcmp(key, "next_pub") == 0) {
         setWhy(why, strcmp(key, "sha256") == 0 ? "sha" : key);
         return false;
       }
@@ -153,6 +153,38 @@ bool otaManifestParse(const char* text, size_t len, OtaManifest* out, const char
         return false;
       }
       gotU = true;
+    } else if (strcmp(key, "seq") == 0) {
+      if (tmp[0] == 0) {
+        setWhy(why, "seq");
+        return false;
+      }
+      uint32_t v = 0;
+      for (const char* c = tmp; *c; c++) {
+        if (*c < '0' || *c > '9') {
+          setWhy(why, "seq");
+          return false;
+        }
+        uint32_t d = (uint32_t)(*c - '0');
+        if (v > 429496729u || (v == 429496729u && d > 5)) {
+          setWhy(why, "seq");
+          return false;
+        }
+        v = v * 10u + d;
+      }
+      out->seq = v;
+      out->have_seq = true;
+    } else if (strcmp(key, "next_pub") == 0) {
+      char hex[65];
+      if (!hexLower(tmp, strlen(tmp), hex, sizeof(hex)) || strlen(hex) != 64) {
+        setWhy(why, "next_pub");
+        return false;
+      }
+      uint8_t raw[32];
+      if (!otaHexToBytes(hex, raw, 32) || !copyTok(out->next_pub, sizeof(out->next_pub), hex, 64)) {
+        setWhy(why, "next_pub");
+        return false;
+      }
+      out->have_next_pub = true;
     } else if (strcmp(key, "sig") == 0) {
       uint8_t sig[64];
       if (strlen(tmp) != 128 || !otaHexToBytes(tmp, sig, 64)) {
@@ -191,12 +223,42 @@ size_t otaManifestCanonical(const OtaManifest* m, char* out, size_t cap) {
     out[0] = 0;
     return 0;
   }
+  if (m->have_seq) {
+    int mseq = snprintf(out + n, cap - (size_t)n, "seq=%lu\n", (unsigned long)m->seq);
+    if (mseq < 0 || (size_t)mseq >= cap - (size_t)n) {
+      out[0] = 0;
+      return 0;
+    }
+    n += mseq;
+  }
+  if (m->have_next_pub) {
+    int mp = snprintf(out + n, cap - (size_t)n, "next_pub=%s\n", m->next_pub);
+    if (mp < 0 || (size_t)mp >= cap - (size_t)n) {
+      out[0] = 0;
+      return 0;
+    }
+    n += mp;
+  }
   return (size_t)n;
+}
+
+OtaSeqKind otaSeqClassify(bool haveSeq, uint32_t seq, uint32_t running) {
+  if (!haveSeq) return OTA_SEQ_ABSENT;
+  if (seq > running) return OTA_SEQ_NEWER;
+  if (seq < running) return OTA_SEQ_OLDER;
+  return OTA_SEQ_SAME;
+}
+
+bool otaSeqAllowsApply(OtaSeqKind kind, bool force, bool automatic) {
+  if (kind == OTA_SEQ_NEWER) return true;
+  if (kind == OTA_SEQ_SAME) return false;
+  if (automatic || !force) return false;
+  return kind == OTA_SEQ_OLDER || kind == OTA_SEQ_ABSENT;
 }
 
 bool otaManifestVerify(const OtaManifest* m, const uint8_t pub[32]) {
   if (!m || !pub || !m->have_sig) return false;
-  char msg[512];
+  char msg[640];
   size_t n = otaManifestCanonical(m, msg, sizeof(msg));
   if (n == 0) return false;
   return ed25519_verify(m->sig, (const unsigned char*)msg, n, pub) == 1;

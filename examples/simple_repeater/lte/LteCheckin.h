@@ -30,6 +30,10 @@ void lteCheckinSetExecutor(void (*fn)(char* cmd, char* reply));
 // passes a coarse cell center here, never an exact GNSS fix.
 void lteCheckinSetLocationHooks(bool (*getStored)(double* lat, double* lon),
                                bool (*apply)(double lat, double lon));
+// Mesh clock access for lte.clock.auto. handSet: clock set by hand this boot (may be null).
+void lteCheckinSetClockHooks(uint32_t (*getNow)(), void (*setNow)(uint32_t epoch), bool (*handSet)());
+// Feed a modem reply; +QLTS / +CCLK with a valid time sets an unset clock.
+void lteCheckinOfferNetTime(const char* resp);
 // Blocking modem power-off for SYSTEMOFF. Bounded. Already-off is a no-pulse.
 void lteCheckinShutdownModem();
 // Cached LTE/GNSS readings for the admin telemetry block. RAM only.

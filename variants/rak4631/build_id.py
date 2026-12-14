@@ -1,9 +1,13 @@
 # PlatformIO pre-script for the LTE repeater env.
 # -D FORK_BUILD_ID="<git short sha>[-dirty]"  (or "unknown")
+# -D FW_OTA_SEQ=<git rev-list --count HEAD>  (or 0)
+# -D FORK_BUILD_DATE="<UTC YYYY-MM-DD>"
+# -D FIRMWARE_BUILD_DATE="<same date>"  replaces the hard-coded "3 Dec 2026"
 
 Import("env")
 
 import subprocess
+from datetime import datetime, timezone
 
 
 def _git(args):
@@ -36,6 +40,25 @@ def build_id():
     return sha
 
 
+def ota_seq():
+    raw = _git(["rev-list", "--count", "HEAD"])
+    n = (raw or "").strip()
+    if n.isdigit():
+        return int(n)
+    return 0
+
+
+def build_date():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
 _bid = build_id()
-print("build_id: FORK_BUILD_ID=%s" % _bid)
-env.Append(CPPDEFINES=[("FORK_BUILD_ID", '\\"%s\\"' % _bid)])
+_seq = ota_seq()
+_date = build_date()
+print("build_id: FORK_BUILD_ID=%s FW_OTA_SEQ=%s FORK_BUILD_DATE=%s" % (_bid, _seq, _date))
+env.Append(CPPDEFINES=[
+    ("FORK_BUILD_ID", '\\"%s\\"' % _bid),
+    ("FW_OTA_SEQ", str(_seq)),
+    ("FORK_BUILD_DATE", '\\"%s\\"' % _date),
+    ("FIRMWARE_BUILD_DATE", '\\"%s\\"' % _date),
+])

@@ -130,6 +130,11 @@ void setup() {
         the_mesh.sendSelfAdvertisement(1500, true);
         return true;
       });
+  // lte.clock.auto: no RTC battery, so GNSS / network time sets the mesh clock.
+  lteCheckinSetClockHooks(
+      []() -> uint32_t { return rtc_clock.getCurrentTime(); },
+      [](uint32_t epoch) { rtc_clock.setCurrentTime(epoch); },
+      []() -> bool { return CommonGpsPrefs::clockSetManuallySinceBoot(); });
 #endif
 
 #ifdef DISPLAY_CLASS

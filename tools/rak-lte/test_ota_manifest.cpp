@@ -88,7 +88,7 @@ static int drop_sig(const char* text, char* out, size_t cap) {
 }
 
 static int reorder_crlf_comment(const char* text, char* out, size_t cap) {
-  const char* keys[] = {"url", "sha256", "build", "board", "version", "size", "sig"};
+  const char* keys[] = {"url", "sha256", "build", "board", "version", "size", "seq", "next_pub", "sig"};
   size_t n = 0;
   const char* c1 = "# still signed\r\n";
   if (n + strlen(c1) >= cap) return 0;
@@ -236,6 +236,97 @@ int main(int argc, char** argv) {
   uint16_t zxr = 1;
   expect("f qfupl rejects junk", !otaParseQfupl("+QFUPL: 12", &zsz, &zxr) && zsz == 1 && zxr == 1);
   expect("f qfupl rejects empty", !otaParseQfupl("", &zsz, &zxr));
+
+  expect("h seq newer", otaSeqClassify(true, 10, 4) == OTA_SEQ_NEWER &&
+                            otaSeqAllowsApply(OTA_SEQ_NEWER, false, true));
+  expect("h seq same refused", otaSeqClassify(true, 4, 4) == OTA_SEQ_SAME &&
+                                   !otaSeqAllowsApply(OTA_SEQ_SAME, true, false));
+  expect("h seq older needs force", otaSeqClassify(true, 3, 4) == OTA_SEQ_OLDER &&
+                                        !otaSeqAllowsApply(OTA_SEQ_OLDER, false, false) &&
+                                        otaSeqAllowsApply(OTA_SEQ_OLDER, true, false) &&
+                                        !otaSeqAllowsApply(OTA_SEQ_OLDER, true, true));
+  expect("h seq absent", otaSeqClassify(false, 0, 4) == OTA_SEQ_ABSENT &&
+                             !otaSeqAllowsApply(OTA_SEQ_ABSENT, false, false) &&
+                             !otaSeqAllowsApply(OTA_SEQ_ABSENT, false, true) &&
+                             otaSeqAllowsApply(OTA_SEQ_ABSENT, true, false));
+
+  int seq_in_canon = (strstr(canon, "seq=") != 0);
+  expect("h loaded manifest seq flag", m.have_seq ? seq_in_canon : !seq_in_canon);
+  if (m.have_seq) {
+    char edited[2048];
+    char neu[32];
+    snprintf(neu, sizeof(neu), "%lu", (unsigned long)(m.seq + 1));
+    expect("h seq tamper", replace_val(text, "seq", neu, edited, sizeof(edited)) && !verify_text(edited, pub));
+  }
+  if (m.have_next_pub) {
+    char edited[2048];
+    char neu[80];
+    snprintf(neu, sizeof(neu), "%s", m.next_pub);
+    neu[0] = (neu[0] == 'a') ? 'b' : 'a';
+    expect("h next_pub tamper",
+           replace_val(text, "next_pub", neu, edited, sizeof(edited)) && !verify_text(edited, pub));
+    expect("h next_pub in canonical", strstr(canon, "next_pub=") != 0);
+  } else {
+    expect("h next_pub absent from canonical", strstr(canon, "next_pub=") == 0);
+  }
+
+  const char* noseq =
+      "board=RAK_4631_repeater_lte\n"
+      "version=1\n"
+      "build=abcdef01\n"
+      "size=8192\n"
+      "sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+      "url=https://example.com/fw.bin\n";
+  OtaManifest bare;
+  const char* why2 = 0;
+  int bare_ok = otaManifestParse(noseq, strlen(noseq), &bare, &why2);
+  char bare_can[640];
+  size_t bn = bare_ok ? otaManifestCanonical(&bare, bare_can, sizeof(bare_can)) : 0;
+  expect("h no seq parses and canonical omits seq",
+         bare_ok && !bare.have_seq && !bare.have_next_pub && bn > 0 && strstr(bare_can, "seq=") == 0 &&
+             strstr(bare_can, "next_pub=") == 0 &&
+             strstr(bare_can, "url=https://example.com/fw.bin\n") != 0);
+
+  char with_np[800];
+  {
+    char np[65];
+    memset(np, 0, sizeof(np));
+    for (int i = 0; i < 64; i++) np[i] = (i & 1) ? 'b' : 'a';
+    snprintf(with_np, sizeof(with_np),
+             "board=RAK_4631_repeater_lte\nversion=1\nbuild=abcdef01\nsize=8192\n"
+             "sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+             "url=https://example.com/fw.bin\nnext_pub=%s\n",
+             np);
+    OtaManifest npm;
+    const char* why_np = 0;
+    int np_ok = otaManifestParse(with_np, strlen(with_np), &npm, &why_np);
+    char np_can[640];
+    size_t nn = np_ok ? otaManifestCanonical(&npm, np_can, sizeof(np_can)) : 0;
+    int order = 0;
+    if (nn) {
+      const char* u = strstr(np_can, "url=");
+      const char* p = strstr(np_can, "next_pub=");
+      order = u && p && u < p && !npm.have_seq;
+    }
+    expect("h next_pub parses after url", np_ok && npm.have_next_pub && order && strstr(np_can, np) != 0);
+  }
+  const char* badnp =
+      "board=RAK_4631_repeater_lte\nversion=1\nbuild=abcdef01\nsize=8192\n"
+      "sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+      "url=https://example.com/fw.bin\nnext_pub=zz\n";
+  OtaManifest badnp_m;
+  const char* why_np2 = 0;
+  expect("h next_pub rejected",
+         !otaManifestParse(badnp, strlen(badnp), &badnp_m, &why_np2) && why_np2 &&
+             strcmp(why_np2, "next_pub") == 0);
+
+  const char* badseq =
+      "board=RAK_4631_repeater_lte\nversion=1\nbuild=abcdef01\nsize=8192\n"
+      "sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+      "url=https://example.com/fw.bin\nseq=4294967296\n";
+  OtaManifest bad;
+  const char* why3 = 0;
+  expect("h seq overflow", !otaManifestParse(badseq, strlen(badseq), &bad, &why3) && why3 && strcmp(why3, "seq") == 0);
 
   return gFail ? 1 : 0;
 }

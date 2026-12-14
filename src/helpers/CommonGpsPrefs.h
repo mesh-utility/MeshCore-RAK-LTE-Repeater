@@ -28,6 +28,8 @@ public:
   bool setGpsEnabled(SensorManager& sensors, bool enabled);
   void applyGuardReference(SensorManager& sensors) const;
   static void onClockSetManually(SensorManager& sensors);
+  // True once the clock was set by hand (clock sync / time) since boot.
+  static bool clockSetManuallySinceBoot();
   bool setGpsPeriod(SensorManager& sensors, uint32_t seconds);
   bool apply(SensorManager& sensors) const;
   bool handleCommand(const char* command, SensorManager& sensors, char* reply);

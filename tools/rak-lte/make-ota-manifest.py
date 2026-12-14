@@ -14,15 +14,21 @@ signature is over the canonical message (not the raw file bytes):
     size=<decimal>\\n
     sha256=<64 lowercase hex>\\n
     url=<url>\\n
+    seq=<decimal>\\n         only when a seq is present
+    next_pub=<64 hex>\\n     only when --next-pub is set, after seq
 
-Without --key the output is unsigned, same as before. --verify checks a
-manifest file and never prints a seed.
+Without --key the output is unsigned. --verify checks a manifest and never
+prints a seed. --seq defaults to `git rev-list --count HEAD` (0 if git
+fails). --no-seq omits the field so an older verifier still accepts it.
+--version defaults to FORK_VERSION in variants/rak4631/platformio.ini.
 """
 
 import argparse
 import hashlib
 import os
+import re
 import struct
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -55,8 +61,8 @@ def check_image(blob):
         die("reset vector 0x%08x is outside the image" % reset)
 
 
-def canonical(board, version, build, size, sha_hex, url):
-    return (
+def canonical(board, version, build, size, sha_hex, url, seq=None, next_pub=None):
+    text = (
         "rak-lte-ota-v1\n"
         "board=%s\n"
         "version=%s\n"
@@ -65,6 +71,61 @@ def canonical(board, version, build, size, sha_hex, url):
         "sha256=%s\n"
         "url=%s\n"
     ) % (board, version, build, int(size), sha_hex, url)
+    if seq is not None:
+        text += "seq=%d\n" % int(seq)
+    if next_pub:
+        text += "next_pub=%s\n" % next_pub
+    return text
+
+
+def repo_root():
+    return os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+
+
+def fork_version():
+    path = os.path.join(repo_root(), "variants", "rak4631", "platformio.ini")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        die("cannot read variants/rak4631/platformio.ini")
+    match = re.search(r"FORK_VERSION\s*=\s*'\"([^\"]+)\"'", text)
+    if not match:
+        match = re.search(r'FORK_VERSION\s*=\s*\\"([^"\\]+)\\"', text)
+    if not match or not match.group(1) or len(match.group(1)) > 31:
+        die("FORK_VERSION missing in platformio.ini")
+    return match.group(1)
+
+
+def parse_next_pub(spec):
+    raw = "".join(spec.split()).lower()
+    if len(raw) != 64:
+        die("next_pub must be 64 hex characters")
+    try:
+        bytes.fromhex(raw)
+    except ValueError:
+        die("next_pub must be 64 hex characters")
+    return raw
+
+
+def git_seq():
+    try:
+        proc = subprocess.run(
+            ["git", "rev-list", "--count", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        proc = None
+    raw = ""
+    if proc is not None and proc.returncode == 0:
+        raw = (proc.stdout or "").strip()
+    if raw.isdigit():
+        return int(raw)
+    print("make-ota-manifest: git rev-list failed, seq=0", file=sys.stderr)
+    return 0
 
 
 def read_seed(path):
@@ -157,8 +218,29 @@ def verify_manifest(path, pub_spec):
     except ValueError:
         print("FAIL")
         return 1
+    seq = None
+    if "seq" in fields:
+        if not fields["seq"].isdigit() or len(fields["seq"]) > 10:
+            print("FAIL")
+            return 1
+        seq = int(fields["seq"], 10)
+        if seq > 0xFFFFFFFF:
+            print("FAIL")
+            return 1
+    next_pub = None
+    if "next_pub" in fields:
+        raw = "".join(fields["next_pub"].split()).lower()
+        if len(raw) != 64:
+            print("FAIL")
+            return 1
+        try:
+            bytes.fromhex(raw)
+        except ValueError:
+            print("FAIL")
+            return 1
+        next_pub = raw
     pub = read_pub(pub_spec)
-    msg = canonical(fields["board"], fields["version"], fields["build"], size, sha, fields["url"])
+    msg = canonical(fields["board"], fields["version"], fields["build"], size, sha, fields["url"], seq, next_pub)
     if ota_ed25519.verify(pub, sig_b, msg.encode("ascii")):
         print("ok")
         return 0
@@ -176,24 +258,36 @@ def main():
 
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("firmware", help="app firmware.bin (vector table at offset 0)")
-    p.add_argument("--version", required=True, help="version string, at most 31 chars")
+    p.add_argument("--version", default=None, help="version string, at most 31 chars (default: FORK_VERSION)")
     p.add_argument("--build", required=True, help="git short sha")
-    p.add_argument("--url", required=True, help="https URL of the raw .bin")
+    p.add_argument("--url", required=True, help="https URL of the raw .bin (max 255)")
     p.add_argument("--board", default="RAK_4631_repeater_lte")
+    p.add_argument("--seq", type=int, default=None, help="monotonic seq (default: git rev-list --count HEAD)")
+    p.add_argument("--no-seq", action="store_true", help="omit seq so the signature matches a pre-seq manifest")
+    p.add_argument("--next-pub", default=None, help="optional 64 hex pubkey to install when this image is flashed")
     p.add_argument("-o", dest="out", help="write this path instead of stdout")
     p.add_argument("--key", help="seed file (64 hex chars). Appends sig= over the canonical message.")
     args = p.parse_args()
 
-    if not args.version or len(args.version) > 31:
+    if args.no_seq and args.seq is not None:
+        die("--seq and --no-seq together")
+    version = args.version if args.version else fork_version()
+    if not version or len(version) > 31:
         die("version must be 1..31 characters")
+    next_pub = parse_next_pub(args.next_pub) if args.next_pub else None
     if not args.build or len(args.build) > 16:
         die("build sha must be 1..16 characters")
-    if not args.url.startswith("https://") or len(args.url) < 12:
-        die("url must be https")
+    if not args.url.startswith("https://") or len(args.url) < 12 or len(args.url) > 255:
+        die("url must be https and at most 255 characters")
     if any(c <= " " or ord(c) >= 127 for c in args.url):
         die("url has whitespace or non-ascii")
     if len(args.board) < 1 or len(args.board) > 39:
         die("board must be 1..39 characters")
+    seq = None
+    if not args.no_seq:
+        seq = git_seq() if args.seq is None else args.seq
+        if seq < 0 or seq > 0xFFFFFFFF:
+            die("seq out of range")
 
     with open(args.firmware, "rb") as f:
         blob = f.read()
@@ -206,12 +300,29 @@ def main():
         "size=%d\n"
         "sha256=%s\n"
         "url=%s\n"
-    ) % (args.board, args.version, args.build, len(blob), digest, args.url)
+    ) % (args.board, version, args.build, len(blob), digest, args.url)
+    if seq is not None:
+        text += "seq=%d\n" % seq
+    if next_pub:
+        text += "next_pub=%s\n" % next_pub
     if args.key:
         seed = read_seed(args.key)
-        msg = canonical(args.board, args.version, args.build, len(blob), digest, args.url)
+        msg = canonical(args.board, version, args.build, len(blob), digest, args.url, seq, next_pub)
         sig = ota_ed25519.sign(seed, msg.encode("ascii"))
         text += "sig=%s\n" % sig.hex()
+    image = os.path.basename(args.firmware)
+    beta = "https://github.com/just-stuff-tm/MeshCore-RAK-LTE-Repeater/releases/download/beta/rak-lte.manifest"
+    print("release recipe:", file=sys.stderr)
+    print("  1. Prerelease tag v%s assets: %s, the .zip, and the .uf2." % (version, image), file=sys.stderr)
+    print("     Manifest url= points at that immutable .bin.", file=sys.stderr)
+    print("  2. Rolling prerelease tag beta holds only rak-lte.manifest (replace it).", file=sys.stderr)
+    print("     Default when lte.ota.url is empty and lte.ota.channel is beta:", file=sys.stderr)
+    print("     %s" % beta, file=sys.stderr)
+    print("  3. seq=%s must be greater than the running FW_OTA_SEQ." % (
+        "omitted (refused unless force)" if seq is None else str(seq)), file=sys.stderr)
+    print("  Future stable: tag stable and lte.ota.channel stable. No releases/latest.", file=sys.stderr)
+    print("  Fallback if the modem rejects a long redirect: host both files on", file=sys.stderr)
+    print("  raw.githubusercontent.com or GitHub Pages (no redirect, ISRG chain).", file=sys.stderr)
     if args.out:
         with open(args.out, "w", encoding="ascii", newline="\n") as f:
             f.write(text)

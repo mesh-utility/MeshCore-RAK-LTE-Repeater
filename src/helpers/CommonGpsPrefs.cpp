@@ -33,8 +33,12 @@ void CommonGpsPrefs::applyGuardReference(SensorManager& sensors) const {
 #endif
 }
 
+static bool s_clock_hand_set = false;
+bool CommonGpsPrefs::clockSetManuallySinceBoot() { return s_clock_hand_set; }
+
 // The clock was set by hand: the guard drops its GPS time anchor and any alert.
 void CommonGpsPrefs::onClockSetManually(SensorManager& sensors) {
+  s_clock_hand_set = true;
 #ifdef GPS_GUARD
   LocationProvider* location = sensors.getLocationProvider();
   GpsGuard* guard = location != nullptr ? location->getGuard() : nullptr;
