@@ -69,7 +69,7 @@ Settings are kept across flashes. The USB flash is only needed once (or for reco
 
 Use this on a phone, in Firefox or Safari, or on any computer where the [web flasher](https://flasher.mesh-utility.org) cannot open the USB port.
 
-1. **Put the firmware on the board.** Plug the repeater into a computer by USB and press its reset button twice quickly. A USB drive named `RAK4631` appears. Download the [`.uf2` file](https://flasher.mesh-utility.org/firmware/rak4631-rak5860-lte/v1.0.0-beta.1-89ebde36/MeshCore-RAK-LTE-Repeater-RAK4631-v1.0.0-beta.1-89ebde36.uf2) and drag it onto that drive (or the latest from the [releases page](https://github.com/just-stuff-tm/MeshCore-RAK-LTE-Repeater/releases) once published). The board restarts by itself when the copy finishes.
+1. **Put the firmware on the board.** Plug the repeater into a computer by USB and press its reset button twice quickly. A USB drive named `RAK4631` appears. Download the [`.uf2` file](https://flasher.mesh-utility.org/firmware/rak4631-rak5860-lte/v1.0.0-beta.1-89ebde36/MeshCore-RAK-LTE-Repeater-RAK4631-v1.0.0-beta.1-89ebde36.uf2) and drag it onto that drive (or the latest from the [releases page](https://github.com/mesh-utility/MeshCore-RAK-LTE-Repeater/releases) once published). The board restarts by itself when the copy finishes.
 2. **Get an enrollment key.** Sign up or sign in at the [LTE Portal](https://lte-portal.mesh-utility.org), click **Add a repeater**, then **Create key**, and copy the key. Treat it like a password.
 3. **Type the setup commands.** Use any serial terminal at 115200 baud, the MeshCore web console, or the MeshCore app's remote admin (log in as admin). Send these one line at a time, using your own key and password:
 
@@ -103,7 +103,7 @@ Everything is on the USB serial console, and also over the mesh for a logged-in 
 | `set lte.url`, `set lte.id`, `set lte.token`, `set lte.apn` | Server and SIM settings |
 | `ver` | `MeshCore RAK LTE Repeater 1.0.0-beta.1 build <sha8> (<YYYY-MM-DD>) based on MeshCore v1.19.0` |
 | `lte ver` | `MeshCore RAK LTE Repeater 1.0.0-beta.1 seq <n> build <sha8> board RAK_4631_repeater_lte ota=1` |
-| `get lte.ota.url` | `(default) https://github.com/just-stuff-tm/MeshCore-RAK-LTE-Repeater/releases/download/beta/rak-lte.manifest` until overridden |
+| `get lte.ota.url` | `(default) https://github.com/mesh-utility/MeshCore-RAK-LTE-Repeater/releases/download/beta/rak-lte.manifest` until overridden |
 | `lte update check` | Fetch the beta manifest and compare it. No pubkey or URL setup |
 | `lte last` | Output of the last test, GPS or AT command |
 
@@ -113,7 +113,7 @@ The LTE image is **MeshCore RAK LTE Repeater** `1.0.0-beta.1`, based on MeshCore
 
 `lte.ota.channel` is `beta` (default) or `stable`. Beta fetches:
 
-`https://github.com/just-stuff-tm/MeshCore-RAK-LTE-Repeater/releases/download/beta/rak-lte.manifest`
+`https://github.com/mesh-utility/MeshCore-RAK-LTE-Repeater/releases/download/beta/rak-lte.manifest`
 
 That rolling prerelease tag holds only `rak-lte.manifest`. The manifest `url=` points at the image on an immutable tag such as `v1.0.0-beta.1` (`RAK4631_repeater_lte-1.0.0-beta.1.bin`). GitHub `releases/latest` is not used, because it skips prereleases. A future stable channel uses tag `stable` and `set lte.ota.channel stable`.
 

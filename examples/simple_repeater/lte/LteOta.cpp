@@ -51,9 +51,9 @@ static const int kUrlMax = 255;
 static const char kBuiltInPubHex[] = "2f25da45e0c184d1e6540f9386d87bfea9515612e05ba493276385072bbc9f47";
 // Rolling channel tags. An explicit lte.ota.url wins over the channel.
 static const char kBetaUrl[] =
-    "https://github.com/just-stuff-tm/MeshCore-RAK-LTE-Repeater/releases/download/beta/rak-lte.manifest";
+    "https://github.com/mesh-utility/MeshCore-RAK-LTE-Repeater/releases/download/beta/rak-lte.manifest";
 static const char kStableUrl[] =
-    "https://github.com/just-stuff-tm/MeshCore-RAK-LTE-Repeater/releases/download/stable/rak-lte.manifest";
+    "https://github.com/mesh-utility/MeshCore-RAK-LTE-Repeater/releases/download/stable/rak-lte.manifest";
 static_assert(sizeof(kBetaUrl) - 1 <= 255, "beta manifest url");
 static_assert(sizeof(kStableUrl) - 1 <= 255, "stable manifest url");
 static_assert(sizeof("(default) ") - 1 + sizeof(kStableUrl) - 1 < 160, "default url reply");

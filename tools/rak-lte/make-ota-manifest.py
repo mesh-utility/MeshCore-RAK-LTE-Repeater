@@ -311,7 +311,7 @@ def main():
         sig = ota_ed25519.sign(seed, msg.encode("ascii"))
         text += "sig=%s\n" % sig.hex()
     image = os.path.basename(args.firmware)
-    beta = "https://github.com/just-stuff-tm/MeshCore-RAK-LTE-Repeater/releases/download/beta/rak-lte.manifest"
+    beta = "https://github.com/mesh-utility/MeshCore-RAK-LTE-Repeater/releases/download/beta/rak-lte.manifest"
     print("release recipe:", file=sys.stderr)
     print("  1. Prerelease tag v%s assets: %s, the .zip, and the .uf2." % (version, image), file=sys.stderr)
     print("     Manifest url= points at that immutable .bin.", file=sys.stderr)

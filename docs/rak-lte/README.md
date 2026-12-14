@@ -14,7 +14,7 @@ UF2: build env `RAK_4631_repeater_lte` and convert `firmware.hex` (see the root 
 
 Use this on a phone, in Firefox or Safari, or on any computer where the [web flasher](https://flasher.mesh-utility.org) cannot open the USB port.
 
-1. **Put the firmware on the board.** Plug the repeater into a computer by USB and press its reset button twice quickly. A USB drive named `RAK4631` appears. Download the [`.uf2` file](https://flasher.mesh-utility.org/firmware/rak4631-rak5860-lte/v1.0.0-beta.1-89ebde36/MeshCore-RAK-LTE-Repeater-RAK4631-v1.0.0-beta.1-89ebde36.uf2) and drag it onto that drive (or the latest from the [releases page](https://github.com/just-stuff-tm/MeshCore-RAK-LTE-Repeater/releases) once published). The board restarts by itself when the copy finishes.
+1. **Put the firmware on the board.** Plug the repeater into a computer by USB and press its reset button twice quickly. A USB drive named `RAK4631` appears. Download the [`.uf2` file](https://flasher.mesh-utility.org/firmware/rak4631-rak5860-lte/v1.0.0-beta.1-89ebde36/MeshCore-RAK-LTE-Repeater-RAK4631-v1.0.0-beta.1-89ebde36.uf2) and drag it onto that drive (or the latest from the [releases page](https://github.com/mesh-utility/MeshCore-RAK-LTE-Repeater/releases) once published). The board restarts by itself when the copy finishes.
 2. **Get an enrollment key.** Sign up or sign in at the [LTE Portal](https://lte-portal.mesh-utility.org), click **Add a repeater**, then **Create key**, and copy the key. Treat it like a password.
 3. **Type the setup commands.** Use any serial terminal at 115200 baud, the MeshCore web console, or the MeshCore app's remote admin (log in as admin). Send these one line at a time, using your own key and password:
 
@@ -300,7 +300,7 @@ Admin text over the mesh, and a dashboard `cli` job, both get a single-line repl
 | `lte help 2` | `set/get lte.url id token enroll loc apn interval minv mode tls gps[.int .move .mesh .grid .last] \| timeout <s> \| idle <s>` |
 | `lte status` | `mode=periodic int=3600 cfg=no modem=off run=- last=none fails=0 csq=99 batt=4012mV tls=verify` (`cfg` is `yes`, `enr`, or `no`. `run` is `-`, `test`, `gps`, `at`, `checkin`, `ota`, `hold`, or `shutdown`) |
 | `get lte.ota.pubkey` | `default ed25519 2f25da45...` or `override ed25519` plus the first 8 hex digits and `...`. The full key is never in a reply |
-| `get lte.ota.url` | `(default) https://github.com/just-stuff-tm/MeshCore-RAK-LTE-Repeater/releases/download/beta/rak-lte.manifest` until an override is set. Channel `stable` swaps `beta` for `stable` in that path |
+| `get lte.ota.url` | `(default) https://github.com/mesh-utility/MeshCore-RAK-LTE-Repeater/releases/download/beta/rak-lte.manifest` until an override is set. Channel `stable` swaps `beta` for `stable` in that path |
 | `lte test` / `lte test scan` | `OK started - read result: lte last`, or `Err - lte busy` |
 | `lte gps` | `OK started (up to 5 min) - read: lte last` |
 | `lte gps auto` | `OK started (up to 5 min) - read: lte last`, or `Err - lte busy` / `Err - low battery` |
@@ -588,7 +588,7 @@ The LTE image compiles this path (`-D LTE_OTA=1`, board name `RAK_4631_repeater_
 No OTA setup is required. The image embeds the release public key `2f25da45e0c184d1e6540f9386d87bfea9515612e05ba493276385072bbc9f47` and, when `lte.ota.url` is empty, fetches the rolling beta manifest:
 
 ```
-https://github.com/just-stuff-tm/MeshCore-RAK-LTE-Repeater/releases/download/beta/rak-lte.manifest
+https://github.com/mesh-utility/MeshCore-RAK-LTE-Repeater/releases/download/beta/rak-lte.manifest
 ```
 
 `get lte.ota.url` prints `(default)` plus that URL. `lte.ota.channel` is `beta` or `stable` (default `beta`). `stable` uses the same path with `stable` in place of `beta`. An explicit `set lte.ota.url` wins over the channel. `set lte.ota.url -` (or an empty set) returns to the channel default. GitHub's `releases/latest` skips prereleases, so this firmware does not use it. There is no stable channel yet. Everything published so far is beta.
@@ -631,7 +631,7 @@ The production signing seed stays offline. This repo does not name a key path an
 ```sh
 python3 tools/rak-lte/make-ota-manifest.py firmware.bin \
   --build abcdef01 \
-  --url https://github.com/just-stuff-tm/MeshCore-RAK-LTE-Repeater/releases/download/v1.0.0-beta.1/RAK4631_repeater_lte-1.0.0-beta.1.bin \
+  --url https://github.com/mesh-utility/MeshCore-RAK-LTE-Repeater/releases/download/v1.0.0-beta.1/RAK4631_repeater_lte-1.0.0-beta.1.bin \
   --key <seed-file-on-the-signing-machine> \
   -o rak-lte.manifest
 
