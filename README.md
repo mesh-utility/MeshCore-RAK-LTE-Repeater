@@ -11,7 +11,7 @@ This repo is only the RAK4631 + RAK5860 repeater. It has no companion, room serv
 - **LTE check-ins.** The modem stays powered and registered (about 20 mA idle). On a timer (default every hour) it posts a status JSON to a server you run over HTTPS. The server can reply with remote CLI commands. The repeater only talks to the server at its own check-in; there is no command polling. PSM, eDRX, and modem sleep come in a later release.
 - **Signed OTA over LTE.** New firmware is fetched by the modem and flashed in place after an ed25519 signature check. There is no extra flash chip needed.
 - **GPS auto-location.** The BG77's GNSS gets a fix at boot and every 12 hours, and updates the position only if the node moved more than 200 m. The exact position goes over LTE and to authenticated mesh admins only. Mesh adverts carry the centre of a coarse grid cell (1 km by default), or nothing.
-- **Admin-only LTE telemetry.** A logged-in mesh admin who requests telemetry also gets LTE signal, modem state (Registered, Searching, No SIM, or Error), time since the last check-in, failure count, and the exact GPS fix on fixed channels 110 to 115. Channel 114 is still sent and is always 0 (the battery gate is gone). Guests and read-only logins get none of it, and a telemetry request does not send AT.
+- **Admin-only LTE telemetry.** A logged-in mesh admin who requests telemetry also gets LTE signal, modem state (Registered, Searching, No SIM, or Error), time since the last check-in, failure count, and the exact GPS fix on fixed channels 110, 111, 112, 113, and 115. Channel 114 is not sent (the battery gate is gone). Guests and read-only logins get none of it, and a telemetry request does not send AT.
 - **Power.** Beta.1 uses stock MeshCore power behaviour. The powersaving preference defaults off. The BG77 is not powered down between check-ins and is not put into PSM, eDRX, or `AT+QSCLK`. `FORK_POWER_SAVING=1` only restores the old "powersaving on" default for the nRF. `FORK_MODEM_LIGHT_SLEEP=1` may send `AT+QSCLK=1` later; beta.1 leaves it at 0. `lte.minv` and `lte.ota.minv` are stored and ignored.
 
 Status: beta (`1.0.0-beta.1`). TLS certificate check is **on** by default. Signed OTA uses the built-in release public key and the rolling beta manifest. No OTA URL or pubkey has to be set before `lte update check`. There is no stable channel yet.
@@ -88,7 +88,7 @@ Use this on a phone, in Firefox or Safari, or on any computer where the [web fla
    - `lte.interval` is the heartbeat, in seconds (60 to 604800, default 86400 = 24 h). The modem stays registered. With `lte.push` on (the default), an update or check started from the portal arrives right away through the SIM.
    - `lte.loc` is optional: `hidden` (the default, keeps the location off the portal), `coarse` or `precise`.
    - The key is write-only. `get lte.enroll` only prints `set` or `(none)`.
-   - `lte.url` and `lte.tls` can only be changed over USB serial, and you do not need either of them for this.
+   - `lte.url` is the built-in portal and is read-only (`get lte.url`). `lte.tls` can only be changed over USB serial. You do not need either of them for this.
 4. **Check the portal.** After the reboot the repeater checks in, uses the key once to sign itself up, and then appears under **Repeaters** in the portal.
 
 ## Commands
@@ -103,7 +103,7 @@ Everything is on the USB serial console, and also over the mesh for a logged-in 
 | `get` / `set lte.push` | UDP cloud-message listen while registered (default on). Serial or mesh admin. `lte.push.port` is 1024..65535, default 4010 |
 | `lte gps auto` | Run one auto-location fix now |
 | `get lte.gps.last` | Last fix (exact for serial and admin, coarse otherwise) |
-| `set lte.url`, `set lte.id`, `set lte.token`, `set lte.apn` | Server and SIM settings |
+| `get lte.url`, `set lte.id`, `set lte.token`, `set lte.apn` | Built-in check-in server (read-only) and SIM settings |
 | `ver` | `MeshCore RAK LTE Repeater 1.0.0-beta.1 build <sha8> (<YYYY-MM-DD>) based on MeshCore v1.19.0` |
 | `lte ver` | `MeshCore RAK LTE Repeater 1.0.0-beta.1 seq <n> build <sha8> board RAK_4631_repeater_lte ota=1` |
 | `get lte.ota.url` | `(default) https://github.com/mesh-utility/MeshCore-RAK-LTE-Repeater/releases/download/beta/rak-lte.manifest` until overridden |

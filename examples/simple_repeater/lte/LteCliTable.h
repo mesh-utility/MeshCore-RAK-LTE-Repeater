@@ -46,8 +46,6 @@ inline const LteCliRow* lteCliRows(int* n) {
        (uint8_t)(LTE_ACC_SERIAL | LTE_ACC_ADMIN | LTE_ACC_MESH), 1},
       {"lte modem reset", "", "lte modem reset  AT+CFUN=1,1, then one power cycle if it does not answer",
        (uint8_t)(LTE_ACC_SERIAL | LTE_ACC_ADMIN), 1},
-      {"lte off", "", "lte off  alias of lte modem reset. The modem is not left off",
-       (uint8_t)(LTE_ACC_SERIAL | LTE_ACC_ADMIN), 1},
       {"lte abort", "", "lte abort  stop the running job. The modem stays on",
        (uint8_t)(LTE_ACC_SERIAL | LTE_ACC_ADMIN | LTE_ACC_MESH), 1},
       {"lte checkin", "", "lte checkin  queue one check-in. OK if one is already running",
@@ -69,8 +67,8 @@ inline const LteCliRow* lteCliRows(int* n) {
 
       {"get lte", "", "get lte  mode, interval, minv, id, and modem",
        (uint8_t)(LTE_ACC_SERIAL | LTE_ACC_ADMIN | LTE_ACC_MESH | LTE_ACC_REMOTE), 2},
-      {"lte.url", "<https origin>", "get/set lte.url <https origin>  USB serial only",
-       LTE_ACC_SERIAL, 2},
+      {"lte.url", "", "get lte.url  built-in check-in server. Read-only",
+       (uint8_t)(LTE_ACC_SERIAL | LTE_ACC_ADMIN | LTE_ACC_MESH), 2},
       {"lte.id", "<id>", "get/set lte.id <id>  not a dashboard command",
        (uint8_t)(LTE_ACC_SERIAL | LTE_ACC_ADMIN), 2},
       {"lte.token", "<token>", "get/set lte.token <token>  get never prints the token",
@@ -152,6 +150,25 @@ inline const LteCliRow* lteCliRows(int* n) {
   if (n) *n = (int)(sizeof(kRows) / sizeof(kRows[0]));
   return kRows;
 }
+
+// Compact mesh pages. USB serial prints the table. Each is at most 159 chars.
+inline const char* lteCliHelpPage1(int ota) {
+  return ota ? "lte: status test[ scan] gps[ auto] at <c> at! <s> <c> reset abort checkin unenroll last [n] ver help 2|3"
+             : "lte: status test[ scan] gps[ auto] at <c> at! <s> <c> reset abort checkin unenroll last [n] ver help 2";
+}
+
+inline const char* lteCliHelpPage2() {
+  return "get lte.url  set/get id token enroll loc apn interval minv mode tls gps* push clock timeout idle simdet";
+}
+
+inline const char* lteCliUrlFixedReply() { return "Err - lte.url is fixed in firmware"; }
+
+inline const char* lteCliOffRemovedReply() { return "Err - LTE stays on (lte off removed)"; }
+
+static_assert(sizeof("lte: status test[ scan] gps[ auto] at <c> at! <s> <c> reset abort checkin unenroll last [n] ver help 2|3") <= 160,
+              "lte help page 1 must be <=159 chars");
+static_assert(sizeof("get lte.url  set/get id token enroll loc apn interval minv mode tls gps* push clock timeout idle simdet") <= 160,
+              "lte help page 2 must be <=159 chars");
 
 inline int lteCliCount() {
   int n = 0;

@@ -26,7 +26,6 @@ int main() {
   expect("zero batt no block", lteBatteryBlocksSession(0, 3400) == 0);
   expect("high batt no block", lteBatteryBlocksSession(4200, 3900) == 0);
   expect("mode off keeps modem", lteModeOffPowersModem() == 0);
-  expect("lte off alias", std::strcmp(lteOffAliasReply(), "OK - lte off is modem reset") == 0);
 
   expect("registered home",
          modemReportState(0, 1, MODEM_CPIN_READY, 1, 0, 0) == MODEM_REPORT_REGISTERED);
@@ -93,6 +92,36 @@ int main() {
   expect("backoff caps at 1h", lteNextBackoffMs(86400u, 4) == 3600000u && lteNextBackoffMs(86400u, 9) == 3600000u);
   expect("short interval clamps", lteNextBackoffMs(60u, 0) == 60000u);
   expect("enroll fail stays 1h", lteEnrollFailWaitMs(86400u) == 3600000u && lteEnrollFailWaitMs(60u) == 3600000u);
+
+  // Registration poll: CEREG 3 is transient until the deadline.
+  expect("reg 5 ok", lteRegPollVerdict(5, 1000u, 165000u) == LTE_REG_OK);
+  expect("reg 1 ok", lteRegPollVerdict(1, 1000u, 165000u) == LTE_REG_OK);
+  expect("reg 3 keeps waiting", lteRegPollVerdict(3, 2000u, 165000u) == LTE_REG_WAIT);
+  expect("reg 3 then 5 ok", lteRegPollVerdict(3, 2000u, 165000u) == LTE_REG_WAIT &&
+                               lteRegPollVerdict(5, 4000u, 165000u) == LTE_REG_OK);
+  expect("reg 2 keeps waiting", lteRegPollVerdict(2, 60000u, 165000u) == LTE_REG_WAIT);
+  expect("reg 3 at deadline denied", lteRegPollVerdict(3, 165001u, 165000u) == LTE_REG_FAIL_DENIED);
+  expect("reg 2 at deadline none", lteRegPollVerdict(2, 165001u, 165000u) == LTE_REG_FAIL_NONE);
+  expect("reg 5 at deadline ok", lteRegPollVerdict(5, 170000u, 165000u) == LTE_REG_OK);
+  // Boot GPS after the boot check-in.
+  expect("boot gps after ok", lteBootGpsAfterCheckin(true, 0));
+  expect("boot gps waits after 1 fail", !lteBootGpsAfterCheckin(false, 1));
+  expect("boot gps waits after 2 fails", !lteBootGpsAfterCheckin(false, 2));
+  expect("boot gps after 3 fails", lteBootGpsAfterCheckin(false, 3));
+  // User check-in stops only an automatic GPS run.
+  expect("checkin stops auto gps", lteCheckinStopsGps(true, true));
+  expect("checkin keeps user gps", !lteCheckinStopsGps(true, false));
+  expect("checkin no gps", !lteCheckinStopsGps(false, false));
+
+  {
+    char b[48];
+    lteHttpFailText(b, sizeof(b), "status post failed", "http404");
+    expect("fail text http code", std::strcmp(b, "status post failed http404") == 0);
+    lteHttpFailText(b, sizeof(b), "status post failed", "");
+    expect("fail text no cause", std::strcmp(b, "status post failed") == 0);
+    lteHttpFailText(b, sizeof(b), "enroll http", "url connect failed");
+    expect("fail text connect", std::strcmp(b, "enroll http url connect failed") == 0);
+  }
 
   if (gFail) {
     std::printf("FAIL test_modem_policy %d\n", gFail);

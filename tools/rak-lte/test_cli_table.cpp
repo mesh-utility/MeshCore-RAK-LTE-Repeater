@@ -52,7 +52,6 @@ int main() {
       "get lte.mode",
       "set lte.mode periodic",
       "get lte.url",
-      "set lte.url https://lte-portal.mesh-utility.org",
       "get lte.id",
       "set lte.id repeater-1",
       "get lte.token",
@@ -83,7 +82,6 @@ int main() {
       "lte status",
       "lte last",
       "lte test",
-      "lte off",
       "lte modem reset",
       "lte at AT+CSQ",
       "lte at! 10 AT+CSQ",
@@ -144,6 +142,29 @@ int main() {
     if (*p == '\n') lines++;
   }
   expect("one help line each", lines == documented && documented > 0);
+
+  const LteCliRow* url = lteCliByName("lte.url");
+  expect("url get only", url && url->help && std::strstr(url->help, "get lte.url") &&
+                             std::strstr(url->help, "get/set") == nullptr &&
+                             std::strstr(url->help, "Read-only"));
+  expect("url set still classified so dispatcher can refuse",
+         lteCliFind("set lte.url https://example.com") == url);
+  expect("url set refused text",
+         std::strcmp(lteCliUrlFixedReply(), "Err - lte.url is fixed in firmware") == 0);
+  expect("url not remote", url && (url->access & LTE_ACC_REMOTE) == 0);
+  expect("url set remote refused",
+         !remoteCmdAllowed("cli set lte.url https://lte-portal.mesh-utility.org") &&
+             !remoteCmdAllowed("cli get lte.url"));
+  expect("lte off gone from table", lteCliByName("lte off") == nullptr &&
+                                        lteCliFind("lte off") == nullptr);
+  expect("lte off not in help", std::strstr(blob, "lte off") == nullptr);
+  expect("lte off refused text",
+         std::strcmp(lteCliOffRemovedReply(), "Err - LTE stays on (lte off removed)") == 0);
+  expect("help page 1 has no off", std::strstr(lteCliHelpPage1(1), " off") == nullptr &&
+                                       std::strstr(lteCliHelpPage1(0), " off") == nullptr &&
+                                       std::strstr(lteCliHelpPage1(1), "reset abort") != nullptr);
+  expect("help page 2 get url", std::strstr(lteCliHelpPage2(), "get lte.url") != nullptr &&
+                                    std::strstr(lteCliHelpPage2(), "set/get lte.url") == nullptr);
 
   if (gFail) {
     std::printf("FAIL test_cli_table %d\n", gFail);

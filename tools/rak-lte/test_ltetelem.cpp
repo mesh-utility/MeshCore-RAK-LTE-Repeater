@@ -89,7 +89,7 @@ static void expectChannels(const char* name, const uint8_t* buf, size_t n, bool 
     fail(name, "lpp parse");
     return;
   }
-  int want = 3 + (rssi ? 1 : 0) + (age ? 1 : 0) + (gps ? 1 : 0);
+  int want = 2 + (rssi ? 1 : 0) + (age ? 1 : 0) + (gps ? 1 : 0);
   if (k != want) {
     char b[64];
     std::snprintf(b, sizeof(b), "records %d want %d", k, want);
@@ -101,7 +101,7 @@ static void expectChannels(const char* name, const uint8_t* buf, size_t n, bool 
   if (findCh(rec, k, LTE_TELEM_CH_MODEM) == nullptr) ok = false;
   if ((findCh(rec, k, LTE_TELEM_CH_AGE) != nullptr) != age) ok = false;
   if (findCh(rec, k, LTE_TELEM_CH_FAILS) == nullptr) ok = false;
-  if (findCh(rec, k, LTE_TELEM_CH_BATTLOW) == nullptr) ok = false;
+  if (findCh(rec, k, LTE_TELEM_CH_BATTLOW) != nullptr) ok = false;
   if ((findCh(rec, k, LTE_TELEM_CH_GPS) != nullptr) != gps) ok = false;
   if (ok) pass(name);
   else fail(name, "channel set");
@@ -147,8 +147,8 @@ int main() {
   else fail("room limited by lpp buffer", "cap");
 
   LteTelemSnapshot snap = fullSnap();
-  if (lteTelemBlockSize(&snap) == kLteTelemMaxBytes && kLteTelemMaxBytes == 30) pass("full block 30");
-  else fail("full block 30", "size");
+  if (lteTelemBlockSize(&snap) == kLteTelemMaxBytes && kLteTelemMaxBytes == 27) pass("full block 27");
+  else fail("full block 27", "size");
 
   uint8_t buf[64];
   std::memset(buf, 0xA5, sizeof(buf));
@@ -179,14 +179,14 @@ int main() {
   std::memcpy(buf, prefix, 4);
   size_t room = lteTelemRoom(167, 161, 180, 4);
   n = lteTelemEncode(true, &snap, buf + 4, room);
-  if (n == 30 && std::memcmp(buf, prefix, 4) == 0 && buf[4 + n] == 0xA5) pass("admin keeps prefix and fits");
+  if (n == 27 && std::memcmp(buf, prefix, 4) == 0 && buf[4 + n] == 0xA5) pass("admin keeps prefix and fits");
   else fail("admin keeps prefix and fits", "layout");
 
   expectChannels("admin full channels", buf + 4, n, true, true, true);
 
   Rec rec[8];
   int k = parseLpp(buf + 4, n, rec, 8);
-  if (k == 6) {
+  if (k == 5) {
     const Rec* rssi = findCh(rec, k, LTE_TELEM_CH_RSSI);
     const Rec* modem = findCh(rec, k, LTE_TELEM_CH_MODEM);
     const Rec* age = findCh(rec, k, LTE_TELEM_CH_AGE);
@@ -197,7 +197,7 @@ int main() {
     values = values && modem && modem->type == kLppDigitalInput && modem->raw[0] == LTE_TELEM_MODEM_RUNNING;
     values = values && age && age->type == kLppGenericSensor && be32(age->raw) == 3600;
     values = values && fails && fails->type == kLppDigitalInput && fails->raw[0] == 7;
-    values = values && batt && batt->type == kLppDigitalInput && batt->raw[0] == 1;
+    values = values && batt == nullptr;
     values = values && gps && gps->type == kLppGps;
     if (values) {
       double lat = sx24(gps->raw) / 10000.0;
@@ -224,12 +224,12 @@ int main() {
   snap.csq = 99;
   std::memset(buf, 0xA5, sizeof(buf));
   n = lteTelemEncode(true, &snap, buf, sizeof(buf));
-  if (n == 26) expectChannels("csq 99 skips rssi", buf, n, false, true, true);
+  if (n == 23) expectChannels("csq 99 skips rssi", buf, n, false, true, true);
   else fail("csq 99 skips rssi", "size");
 
   snap.csq = 32;
   n = lteTelemEncode(true, &snap, buf, sizeof(buf));
-  if (n == 26 && parseLpp(buf, n, rec, 8) > 0 && findCh(rec, parseLpp(buf, n, rec, 8), LTE_TELEM_CH_RSSI) == nullptr)
+  if (n == 23 && parseLpp(buf, n, rec, 8) > 0 && findCh(rec, parseLpp(buf, n, rec, 8), LTE_TELEM_CH_RSSI) == nullptr)
     pass("csq 32 skips rssi");
   else fail("csq 32 skips rssi", "present");
 
@@ -237,7 +237,7 @@ int main() {
   snap.have_checkin = false;
   snap.checkin_age_s = 999;
   n = lteTelemEncode(true, &snap, buf, sizeof(buf));
-  if (n == 24) expectChannels("no check-in skips age", buf, n, true, false, true);
+  if (n == 21) expectChannels("no check-in skips age", buf, n, true, false, true);
   else fail("no check-in skips age", "size");
 
   snap = fullSnap();
@@ -245,7 +245,7 @@ int main() {
   snap.gps_lat = 37.75;
   snap.gps_lon = -122.25;
   n = lteTelemEncode(true, &snap, buf, sizeof(buf));
-  if (n == 19) expectChannels("invalid gps skipped", buf, n, true, true, false);
+  if (n == 16) expectChannels("invalid gps skipped", buf, n, true, true, false);
   else fail("invalid gps skipped", "size");
 
   snap = fullSnap();
@@ -256,25 +256,25 @@ int main() {
   snap.fails = 0;
   snap.batt_low = false;
   n = lteTelemEncode(true, &snap, buf, sizeof(buf));
-  if (n == 9) {
+  if (n == 6) {
     expectChannels("minimum block", buf, n, false, false, false);
     k = parseLpp(buf, n, rec, 8);
     const Rec* modem = findCh(rec, k, LTE_TELEM_CH_MODEM);
     const Rec* fails = findCh(rec, k, LTE_TELEM_CH_FAILS);
     const Rec* batt = findCh(rec, k, LTE_TELEM_CH_BATTLOW);
-    if (modem && modem->raw[0] == 0 && fails && fails->raw[0] == 0 && batt && batt->raw[0] == 0)
-      pass("minimum values off/0/0");
-    else fail("minimum values off/0/0", "bytes");
+    if (modem && modem->raw[0] == 0 && fails && fails->raw[0] == 0 && batt == nullptr)
+      pass("minimum values off/0 no ch114");
+    else fail("minimum values off/0 no ch114", "bytes");
   } else {
     fail("minimum block", "size");
   }
 
-  // 7 bytes of packet room cannot hold the 9-byte minimum. Prefix stays.
+  // 5 bytes of packet room cannot hold the 6-byte minimum. Prefix stays.
   std::memset(buf, 0xA5, sizeof(buf));
   std::memcpy(buf, prefix, 4);
-  room = lteTelemRoom(167, 161, 180, 150);  // 7
+  room = lteTelemRoom(167, 161, 180, 152);  // 5
   n = lteTelemEncode(true, &snap, buf + 4, room);
-  untouched = (n == 0 && room == 7);
+  untouched = (n == 0 && room == 5);
   for (size_t i = 4; i < sizeof(buf); i++) {
     if (buf[i] != 0xA5) untouched = false;
   }
@@ -293,6 +293,37 @@ int main() {
   else fail("null snap", "wrote");
   if (lteTelemEncode(true, &snap, nullptr, sizeof(buf)) == 0) pass("null dest");
   else fail("null dest", "wrote");
+
+  int cache = LTE_TELEM_CSQ_UNKNOWN;
+  if (!lteCsqApplyRaw(&cache, 99) && cache == 99) pass("csq 99 stays unknown");
+  else fail("csq 99 stays unknown", "wrote");
+  if (lteCsqApplyRaw(&cache, 16) && cache == 16 && lteTelemRssiDbm(cache) == -81)
+    pass("csq 16 is -81 dBm");
+  else fail("csq 16 is -81 dBm", "map");
+  if (!lteCsqApplyRaw(&cache, 99) && cache == 16) pass("unknown does not wipe valid csq");
+  else fail("unknown does not wipe valid csq", "wiped");
+  if (!lteCsqApplyRaw(&cache, 32) && cache == 16) pass("csq 32 ignored");
+  else fail("csq 32 ignored", "wrote");
+  cache = LTE_TELEM_CSQ_UNKNOWN;
+  if (lteCsqApplyRssi(&cache, 16) && cache == 16) pass("qcsq rssi 0..31 is csq");
+  else fail("qcsq rssi 0..31 is csq", "map");
+  cache = LTE_TELEM_CSQ_UNKNOWN;
+  if (lteCsqApplyRssi(&cache, -81) && cache == 16 && lteTelemRssiDbm(cache) == -81)
+    pass("qcsq rssi dBm maps to same csq");
+  else fail("qcsq rssi dBm maps to same csq", "map");
+  if (!lteCsqApplyRssi(&cache, 99) && cache == 16) pass("qcsq unknown keeps cache");
+  else fail("qcsq unknown keeps cache", "wiped");
+  if (!lteCsqApplyRaw(nullptr, 10) && !lteCsqApplyRssi(nullptr, -80)) pass("csq cache null");
+  else fail("csq cache null", "wrote");
+
+  snap = fullSnap();
+  snap.csq = 16;
+  n = lteTelemEncode(true, &snap, buf, sizeof(buf));
+  k = parseLpp(buf, n, rec, 8);
+  const Rec* ch110 = (k > 0) ? findCh(rec, k, LTE_TELEM_CH_RSSI) : nullptr;
+  if (ch110 && be16(ch110->raw) == -8100 && findCh(rec, k, LTE_TELEM_CH_BATTLOW) == nullptr)
+    pass("ch110 matches csq cache, ch114 absent");
+  else fail("ch110 matches csq cache, ch114 absent", "bytes");
 
   if (gFail) {
     std::printf("FAIL test-ltetelem\n");

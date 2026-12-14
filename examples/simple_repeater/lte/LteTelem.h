@@ -8,7 +8,7 @@
 // channels from TELEM_CHANNEL_SELF+1 (2) and stops after 16 sensors,
 // so those stay at or below 17. Channel 1 is the node itself (voltage,
 // MCU temperature, and on GPS builds the coarse node fix). Nothing else
-// in this tree uses 110..115.
+// in this tree uses 110..115. Channel 114 is no longer sent.
 //
 // A telemetry request must not wake the modem. The firmware fills
 // LteTelemSnapshot from RAM and this header only encodes it.
@@ -33,7 +33,7 @@ constexpr uint8_t LTE_TELEM_CH_RSSI = 110;
 constexpr uint8_t LTE_TELEM_CH_MODEM = 111;
 constexpr uint8_t LTE_TELEM_CH_AGE = 112;
 constexpr uint8_t LTE_TELEM_CH_FAILS = 113;
-constexpr uint8_t LTE_TELEM_CH_BATTLOW = 114;
+constexpr uint8_t LTE_TELEM_CH_BATTLOW = 114; // retired; encoder no longer writes this channel
 constexpr uint8_t LTE_TELEM_CH_GPS = 115;
 
 // Modem state on channel 111 (digital input, one byte).
@@ -54,16 +54,16 @@ constexpr uint8_t LTE_TELEM_MODEM_RUNNING = 2;
 // RSSI dBm = -113 + 2*csq. Omitted from the block when unknown.
 constexpr int LTE_TELEM_CSQ_UNKNOWN = 99;
 
-// Worst case: RSSI 4 + modem 3 + age 6 + fails 3 + battery 3 + GPS 11.
-constexpr size_t kLteTelemMaxBytes = 4 + 3 + 6 + 3 + 3 + 11;
+// Worst case: RSSI 4 + modem 3 + age 6 + fails 3 + GPS 11. Channel 114 is not sent.
+constexpr size_t kLteTelemMaxBytes = 4 + 3 + 6 + 3 + 11;
 
 struct LteTelemSnapshot {
-  int csq;                  // last session CSQ; 99 if none
+  int csq;                  // last valid CSQ; 99 until a 0..31 reading this boot
   uint8_t modem;            // firmware: 3 Registered, 4 Searching, 5 No SIM, 6 Error
   bool have_checkin;        // a check-in has succeeded since boot
   uint32_t checkin_age_s;   // seconds since that success (uint32 millis delta)
   uint8_t fails;            // consecutive check-in failures, saturates at 250
-  bool batt_low;            // channel 114. Firmware always writes false (gate removed)
+  bool batt_low;            // unused. Channel 114 is not encoded
   bool gps_valid;           // cached exact fix is valid
   double gps_lat;
   double gps_lon;
@@ -77,6 +77,32 @@ inline bool lteTelemAllowed(bool isAdmin) { return isAdmin; }
 inline bool lteTelemCsqKnown(int csq) { return csq >= 0 && csq <= 31; }
 
 inline int lteTelemRssiDbm(int csq) { return -113 + 2 * csq; }
+
+// Shared CSQ cache for `lte status` and telemetry ch110. A valid 0..31
+// overwrites the cache. 99 / failed / out of range leave a previous valid
+// value in place. QCSQ RSSI is 0..31 on this BG77, or a dBm in [-113,-51].
+inline bool lteCsqApplyRaw(int* cache, int csq) {
+  if (!cache) return false;
+  if (!lteTelemCsqKnown(csq)) return false;
+  *cache = csq;
+  return true;
+}
+
+inline bool lteCsqApplyRssi(int* cache, int rssi) {
+  if (!cache) return false;
+  if (lteTelemCsqKnown(rssi)) {
+    *cache = rssi;
+    return true;
+  }
+  if (rssi >= -113 && rssi <= -51) {
+    int csq = (rssi + 113) / 2;
+    if (csq < 0) csq = 0;
+    if (csq > 31) csq = 31;
+    *cache = csq;
+    return true;
+  }
+  return false;
+}
 
 // busyWord() values from LteCheckin. "-" and "hold" are not a running session.
 inline bool lteTelemSessionActive(const char* busyWord) {
@@ -120,7 +146,7 @@ inline size_t lteTelemRoom(size_t plainMax, size_t pathReturnExtraMax, size_t lp
 
 inline size_t lteTelemBlockSize(const LteTelemSnapshot* snap) {
   if (snap == nullptr) return 0;
-  size_t n = 3 + 3 + 3;  // modem, failures, battery-low
+  size_t n = 3 + 3;  // modem, failures. Channel 114 is not sent.
   if (lteTelemCsqKnown(snap->csq)) n += 4;
   if (snap->have_checkin) n += 6;
   if (snap->gps_valid) n += 11;
@@ -203,7 +229,6 @@ inline size_t lteTelemEncode(bool isAdmin, const LteTelemSnapshot* snap, uint8_t
   p = lteTelemPutDigital(p, LTE_TELEM_CH_MODEM, snap->modem);
   if (snap->have_checkin) p = lteTelemPutGeneric(p, LTE_TELEM_CH_AGE, (float)snap->checkin_age_s);
   p = lteTelemPutDigital(p, LTE_TELEM_CH_FAILS, snap->fails);
-  p = lteTelemPutDigital(p, LTE_TELEM_CH_BATTLOW, snap->batt_low ? 1 : 0);
   if (snap->gps_valid) p = lteTelemPutGps(p, LTE_TELEM_CH_GPS, snap->gps_lat, snap->gps_lon, snap->gps_alt);
   size_t n = (size_t)(p - tmp);
   if (n != need) return 0;

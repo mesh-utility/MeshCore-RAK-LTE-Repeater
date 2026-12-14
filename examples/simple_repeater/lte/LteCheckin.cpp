@@ -102,6 +102,8 @@ static const int kMaxPending = 4;
 static const int kMaxAcks = 6;
 static const char* kCfgTmp = "/lte.cfg.tmp";
 
+// Compile-time override is for dev builds only. Shipping firmware always
+// checks in at this origin. A stored url= line is discarded on load.
 #ifndef LTE_DEFAULT_URL
 #define LTE_DEFAULT_URL "https://lte-portal.mesh-utility.org"
 #endif
@@ -235,6 +237,8 @@ static char gIp[48];
 static char gModemFw[40];
 static char gImei[20];
 static char gLastResult[48];
+// Short cause of the last failed HTTP step ("http404", "url connect failed").
+static char gHttpWhy[24];
 static uint32_t gLastDoneMs = 0;
 static bool gHaveCheckin = false;
 static uint32_t gLastOkMs = 0;
@@ -298,6 +302,7 @@ static GpsRunKind gGpsRunKind = GpsRunKind::Boot;
 static GpsRunKind gGpsSchedKind = GpsRunKind::Boot;
 static uint32_t gGpsNextMs = 0;
 static bool gGpsWaitBoot = true;
+static bool gGpsCutShort = false;  // user check-in asked an automatic GPS run to stop
 static uint8_t gGpsRetryLeft = 3;
 static char gGpsAutoSummary[96];
 static LocRes gLocRes = LocRes::None;
@@ -461,7 +466,6 @@ static void noteLteSettingChanged();
 static bool configured() {
   if (!tokenReady()) return false;
   if (!validUrl(gUrl) || !validId(gId)) return false;
-  if (strstr(gUrl, "worker.example")) return false;
   if (strcmp(gId, "device-id") == 0) return false;
   return true;
 }
@@ -477,7 +481,7 @@ static const char* enrollStateWord() {
 }
 
 static bool urlUsable() {
-  return gUrl[0] && validUrl(gUrl) && strstr(gUrl, "worker.example") == nullptr;
+  return validUrl(gUrl);
 }
 
 // Periodic check-in, or the first enroll, when mode is not off.
@@ -830,8 +834,9 @@ static void snapFromSession() {
     gSnapReady = true;
   }
   if (gSawReg) gSnap.cereg = gReg;
+  // Same cache as telemetry ch110. Unknown (99) only until a valid CSQ/QCSQ.
+  gSnap.csq = gCsq;
   if (gSawCsq) {
-    gSnap.csq = gCsq;
     gSnap.haveRf = gHaveRf ? 1 : 0;
     if (gHaveRf) {
       gSnap.rsrp = gRsrp;
@@ -1119,17 +1124,18 @@ static bool writeWhole(const char* path, const char* buf) {
 static bool saveCfg() {
   if (!gFs) return false;
   // Text key=value. No packed layout. Legacy sms_* and cmdpoll keys are not
-  // written. mode is only off or periodic. An old mode=sms line loads as
+  // written. url= is not written: the check-in origin is LTE_DEFAULT_URL.
+  // mode is only off or periodic. An old mode=sms line loads as
   // periodic. enroll= is omitted when empty so a cleared key does not linger
   // as a blank.
   const char* mode = lteCfgModeName(gMode == Mode::Off ? LteCfgMode::Off : LteCfgMode::Periodic);
   char buf[1920];
   int n = snprintf(buf, sizeof(buf),
-                   "url=%s\nid=%s\ntoken=%s\napn=%s\ninterval=%lu\nminv=%u\nmode=%s\n"
+                   "id=%s\ntoken=%s\napn=%s\ninterval=%lu\nminv=%u\nmode=%s\n"
                    "tls=%s\nca_len=%lu\nca_xor=%u\n"
                    "gps=%s\ngps_int=%lu\ngps_move=%lu\ngps_mesh=%s\ngps_grid=%lu\nclock_auto=%s\n"
                    "loc=%s\nsimdet=%s\n",
-                   gUrl, gId, gToken, gApn, (unsigned long)gInterval, (unsigned)gMinV, mode,
+                   gId, gToken, gApn, (unsigned long)gInterval, (unsigned)gMinV, mode,
                    gTlsVerify ? "verify" : "off",
                    (unsigned long)(gCaHave ? gCaLen : 0), (unsigned)(gCaHave ? gCaXor : 0),
                    gGpsOn ? "on" : "off", (unsigned long)gGpsIntHours, (unsigned long)gGpsMoveM,
@@ -1278,8 +1284,9 @@ static void loadCfg() {
     if (!eq) continue;
     *eq = 0;
     const char* v = eq + 1;
-    if (strcmp(line, "url") == 0) copyClip(gUrl, sizeof(gUrl), v);
-    else if (strcmp(line, "id") == 0) copyClip(gId, sizeof(gId), v);
+    if (strcmp(line, "url") == 0) {
+      // Parsed and discarded. gUrl stays LTE_DEFAULT_URL from applyDefaults().
+    } else if (strcmp(line, "id") == 0) copyClip(gId, sizeof(gId), v);
     else if (strcmp(line, "token") == 0) copyClip(gToken, sizeof(gToken), v);
     else if (strcmp(line, "enroll") == 0) {
       copyClip(gEnroll, sizeof(gEnroll), v);
@@ -1387,9 +1394,6 @@ static void loadCfg() {
   if (gInterval > (uint32_t)kMaxInterval) gInterval = kMaxInterval;
   if (gMinV < 3000 || gMinV > 4300) gMinV = LTE_MIN_BATT_MV;
   gCaHave = sawCaLen && sawCaXor && tlsCaMatches(gCaLen, gCaXor);
-  // Placeholder or empty url becomes the built-in portal. A real stored url stays.
-  // The next save writes the substituted value. The scanner does not rewrite urls.
-  if (!gUrl[0] || strstr(gUrl, "worker.example")) copyClip(gUrl, sizeof(gUrl), LTE_DEFAULT_URL);
 }
 
 static void savePending() {
@@ -1611,7 +1615,8 @@ static void failSession(const char* why) {
   bool maintain = (gGoal == Goal::Maintain);
   if (checkin) {
     noteAttemptDone(false);
-    if (gGpsWaitBoot) {
+    // Retry the check-in on the backoff first. Boot GPS only after 3 failures.
+    if (gGpsWaitBoot && lteBootGpsAfterCheckin(false, gFailCount)) {
       gGpsWaitBoot = false;
       gGpsNextMs = millis();
     }
@@ -1645,7 +1650,6 @@ static void sessionCommon(Goal goal) {
   gGoal = goal;
   gDoEnroll = (goal == Goal::Checkin) && enrollPending() && urlUsable();
   gSessionT0 = millis();
-  gCsq = 99;
   gHaveRf = false;
   gReg = -1;
   gOp[0] = 0;
@@ -2132,8 +2136,7 @@ static void noteSignal(const char* buf) {
   if (p) {
     int a = 99, b = 99;
     if (sscanf(p, "+CSQ: %d,%d", &a, &b) == 2) {
-      gCsq = a;
-      gSawCsq = true;
+      if (lteCsqApplyRaw(&gCsq, a)) gSawCsq = true;
     }
   }
   p = strstr(buf, "+QCSQ:");
@@ -2144,7 +2147,7 @@ static void noteSignal(const char* buf) {
       gRsrp = rsrp;
       gRsrq = rsrq;
       gHaveRf = true;
-      gSawCsq = true;
+      if (lteCsqApplyRssi(&gCsq, rssi)) gSawCsq = true;
     }
   }
   p = strstr(buf, "+COPS:");
@@ -2216,13 +2219,13 @@ static void httpFinished() {
 
 static void finishCheckin(bool ok) {
   gBootWake = false;
-  if (gGpsWaitBoot) {
-    gGpsWaitBoot = false;
-    gGpsNextMs = millis();
-  }
   resultSet(ok ? "ok" : gLastResult);
   if (ok) maybeWipeEnroll();
   noteAttemptDone(ok);
+  if (gGpsWaitBoot && lteBootGpsAfterCheckin(ok, gFailCount)) {
+    gGpsWaitBoot = false;
+    gGpsNextMs = millis();
+  }
   Serial.println(ok ? "lte: check-in done" : "lte: check-in finished with error");
   if (maybeOtaAfter(ok)) return;
   gGoal = Goal::None;
@@ -2246,6 +2249,7 @@ static void failHttp(const char* why) {
 }
 
 static bool prepHttp() {
+  gHttpWhy[0] = 0;
   char path[80];
   bool isGet = false;
   if (gHttpPhase == 0 && gHttpIndex >= gPendN) {
@@ -2315,8 +2319,12 @@ static bool prepHttp() {
 }
 
 static void advanceHttpJob(bool ok) {
+  char why[48];
   if (gHttpPhase == 5) {
-    if (!ok) failEnroll("enroll http", false);
+    if (!ok) {
+      lteHttpFailText(why, sizeof(why), "enroll http", gHttpWhy);
+      failEnroll(why, false);
+    }
     return;
   }
   if (gHttpPhase == 0) {
@@ -2324,7 +2332,10 @@ static void advanceHttpJob(bool ok) {
     else gHttpIndex++;
   } else if (gHttpPhase == 1) {
     gHttpOk = ok;
-    if (!ok) resultSet("status post failed");
+    if (!ok) {
+      lteHttpFailText(why, sizeof(why), "status post failed", gHttpWhy);
+      resultSet(why);
+    }
     gHttpPhase = 2;
   } else if (gHttpPhase == 2) {
     gHttpPhase = 3;
@@ -2368,6 +2379,7 @@ static void httpOnResult(BG77Modem::Status st) {
         return;
       }
       Serial.println("lte http: url connect failed");
+      copyClip(gHttpWhy, sizeof(gHttpWhy), "url connect failed");
       advanceHttpJob(false);
       return;
     }
@@ -2430,11 +2442,15 @@ static void httpOnResult(BG77Modem::Status st) {
       return;
     }
     if (code != 200) {
+      snprintf(gHttpWhy, sizeof(gHttpWhy), "http%d", code);
       if (gHttpPhase == 5) {
-        failEnroll("enroll denied", true);
+        char why[40];
+        lteHttpFailText(why, sizeof(why), "enroll denied", gHttpWhy);
+        failEnroll(why, true);
         return;
       }
-      Serial.println("lte http: bad status");
+      Serial.print("lte http: bad status ");
+      Serial.println(code);
       advanceHttpJob(false);
       return;
     }
@@ -2792,13 +2808,18 @@ static void onBringup(BG77Modem::Status st) {
       gAtTries = 0;
       return;
     }
-    if (gReg == 3) {
-      failSession("registration denied");
-      return;
-    }
-    if ((uint32_t)(millis() - gSessionT0) > kSessionMs - 15000UL) {
-      failSession("no registration");
-      return;
+    // CEREG 3 is transient on a roaming SIM (a visited PLMN rejects while the
+    // modem hunts, often right after GNSS). Keep polling; only the deadline fails.
+    {
+      int v = lteRegPollVerdict(gReg, (uint32_t)(millis() - gSessionT0), kSessionMs - 15000UL);
+      if (v == LTE_REG_FAIL_DENIED) {
+        failSession("registration denied");
+        return;
+      }
+      if (v == LTE_REG_FAIL_NONE) {
+        failSession("no registration");
+        return;
+      }
     }
     gWaitUntil = millis() + 2000;
     return;
@@ -3018,7 +3039,6 @@ static void onCheckin(BG77Modem::Status st) {
     failSession("checkin at");
     return;
   }
-  if (gStep == 1 && st != BG77Modem::Status::Ok) gCsq = 99;
   gStep++;
   if (gStep == 9) {
     // Open the UDP listener before TLS and the status POST when it is not
@@ -3512,6 +3532,7 @@ static void gpsAutoOnDone() {
 }
 
 static bool startGpsAuto(GpsRunKind kind) {
+  gGpsCutShort = false;
   gGpsAuto = true;
   gGpsRunKind = kind;
   gGpsTimeoutMs = (kind == GpsRunKind::Periodic) ? 120000UL : 300000UL;
@@ -3886,6 +3907,12 @@ static void benchGpsAdvanceFrom(int step, BG77Modem::Status st) {
   }
   if (step == 6) {
     (void)st;
+    gBenchStep = 7;
+    return;
+  }
+  if (step == 7) {
+    (void)st;
+    gGpsCutShort = false;
     gModem.setGnssBias(false);
     endSessionStay();
   }
@@ -4154,6 +4181,13 @@ static void benchPump(bool have, BG77Modem::Status st) {
         return;
       }
       if (gBenchStep == 5) {
+        if (gGpsCutShort && gGpsAuto) {
+          gGpsCutShort = false;
+          if (!gGpsFix) gpsAutoNote(LocRes::Aborted, "gps: stopped for check-in");
+          benchPrint("lte gps: stopped for check-in");
+          gBenchStep = 6;
+          return;
+        }
         if (gGpsDeadline && (int32_t)(millis() - gGpsDeadline) >= 0) {
           if (gGpsAuto) gpsNoteNoFix();
           else lastSetHead("gps: no fix after %lus", (unsigned long)(gGpsTimeoutMs / 1000UL));
@@ -4166,6 +4200,11 @@ static void benchPump(bool have, BG77Modem::Status st) {
       }
       if (gBenchStep == 6) {
         benchSend("AT+QGPSEND", 8000);
+        return;
+      }
+      if (gBenchStep == 7) {
+        // Give the RF back to LTE (step 3 set GNSS priority).
+        benchSend("AT+QGPSCFG=\"priority\",1", 8000);
         return;
       }
       return;
@@ -4475,7 +4514,6 @@ bool lteCheckinTelemSnapshot(LteTelemSnapshot* out) {
   out->have_checkin = gHaveCheckin;
   if (gHaveCheckin) out->checkin_age_s = (uint32_t)((millis() - gLastOkMs) / 1000UL);
   out->fails = gFailCount;
-  // Channel 114 stays in the block. The battery gate is gone, so this is always 0.
   out->batt_low = false;
   out->gps_valid = gExactValid && gpsCoordValid(gExactLat, gExactLon);
   out->gps_lat = gExactLat;
@@ -4600,16 +4638,10 @@ static bool putReply(char* reply, const char* s) {
 }
 
 #if defined(LTE_OTA) && LTE_OTA
-static const char kHelp1[] =
-    "lte: status test[ scan] gps[ auto] at <c> at! <s> <c> reset off abort checkin unenroll last [n] ver help 2|3";
+static const int kHelpOta = 1;
 #else
-static const char kHelp1[] =
-    "lte: status test[ scan] gps[ auto] at <c> at! <s> <c> reset off abort checkin unenroll last [n] ver help 2";
+static const int kHelpOta = 0;
 #endif
-static const char kHelp2[] =
-    "set/get lte.url id token enroll loc apn interval minv mode tls gps* push clock timeout idle simdet";
-static_assert(sizeof(kHelp1) <= 160, "kHelp1 must be <=159 chars");
-static_assert(sizeof(kHelp2) <= 160, "kHelp2 must be <=159 chars");
 
 static const char* modeName() {
   if (gMode == Mode::Off) return "off";
@@ -4638,7 +4670,7 @@ static void printLteHelp() {
 
 static bool replyHelp(char* reply, bool remote, int page) {
   if (!remote) printLteHelp();
-  return putReply(reply, page == 2 ? kHelp2 : kHelp1);
+  return putReply(reply, page == 2 ? lteCliHelpPage2() : lteCliHelpPage1(kHelpOta));
 }
 
 static bool replyStatus(char* reply) {
@@ -4663,7 +4695,7 @@ static bool replyStatus(char* reply) {
   snprintf(line, sizeof(line),
            "mode=%.9s int=%lu cfg=%.3s modem=%.10s run=%.8s enroll=%.8s last=%.12s fails=%u next=%ld csq=%d sim=%.4s cme=%s icc=%.4s reg=%s",
            modeName(), (unsigned long)gInterval, cfg, modemName(), runName(), enrollStateWord(),
-           gLastResult[0] ? gLastResult : "none", (unsigned)gFailCount, nextSec, gSnap.csq,
+           gLastResult[0] ? gLastResult : "none", (unsigned)gFailCount, nextSec, gCsq,
            simSnapShort(&gSnap), cme, icc, reg);
   char joined[160];
   simStatusJoin(line, &gTrack, millis(), joined, sizeof(joined));
@@ -4836,7 +4868,7 @@ static void printLteStatus() {
   Serial.println(runName());
   snapFromSession();
   Serial.print("  csq: ");
-  Serial.print(gSnap.csq);
+  Serial.print(gCsq);
   Serial.print("  imei: ");
   Serial.println(gImei[0] ? gImei : "(none)");
   {
@@ -5077,16 +5109,7 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
     return putReply(reply, "OK - aborting");
   }
   if (strcmp(command, "lte off") == 0) {
-    // Alias of lte modem reset. Same guards. The reply says so.
-    if (gWorkerCli || (remote && !gAdminAuth)) return putReply(reply, "Err - not allowed remotely");
-#if defined(LTE_OTA) && LTE_OTA
-    if (lteOtaBusy()) return putReply(reply, "Err - ota busy");
-#endif
-    if (lteBusy() && !atIdle()) return putReply(reply, "Err - lte busy");
-    startModemReset(reply);
-    if (reply && strncmp(reply, "OK", 2) == 0 && strncmp(reply, lteOffAliasReply(), 8) != 0)
-      return putReply(reply, lteOffAliasReply());
-    return true;
+    return putReply(reply, lteCliOffRemovedReply());
   }
   if (strcmp(command, "lte modem reset") == 0) {
     if (gWorkerCli || (remote && !gAdminAuth)) return putReply(reply, "Err - not allowed remotely");
@@ -5174,6 +5197,15 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
         gUserCheckin = true;
         lastBegin("checkin", "checkin: running");
         return putReply(reply, "OK");
+      }
+      if (lteCheckinStopsGps(strcmp(busyWord(), "gps") == 0, gGpsAuto)) {
+        // GNSS and LTE data cannot run together on the BG77. Stop the automatic
+        // search; the check-in runs next and the GPS rerun is rescheduled.
+        gGpsCutShort = true;
+        gForceCheckin = true;
+        gUserCheckin = true;
+        lastBegin("checkin", "checkin: running (gps stopped)");
+        return putReply(reply, "OK - stopping auto GPS, check-in next");
       }
       return putReply(reply, "Err - lte busy");
     }
@@ -5276,16 +5308,8 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
   const char* rest = command + 8;
   bool ok = false;
   bool kickEnroll = false;
-  if (strncmp(rest, "url ", 4) == 0) {
-    if (remote) return putReply(reply, "Err - serial only");
-    char tmp[120];
-    trimCopy(tmp, sizeof(tmp), rest + 4);
-    size_t n = strlen(tmp);
-    if (n && tmp[n - 1] == '/') tmp[n - 1] = 0;
-    if (!validUrl(tmp)) return putReply(reply, "Err - https origin only");
-    copyClip(gUrl, sizeof(gUrl), tmp);
-    gLoggedCfg = false;
-    ok = true;
+  if (strncmp(rest, "url", 3) == 0 && (rest[3] == 0 || rest[3] == ' ')) {
+    return putReply(reply, lteCliUrlFixedReply());
   } else if (strncmp(rest, "id ", 3) == 0) {
     if (gWorkerCli) return putReply(reply, "Err - not allowed remotely");
     char tmp[40];
@@ -5318,6 +5342,11 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
       return putReply(reply, "Err - bad enroll key");
     } else {
       copyClip(gEnroll, sizeof(gEnroll), tmp);
+      // A new key always wins: drop a stale id and token (e.g. after a
+      // no-erase reflash) so enrollPending() is true.
+      copyClip(gId, sizeof(gId), LTE_DEFAULT_ID);
+      copyClip(gToken, sizeof(gToken), LTE_DEFAULT_TOKEN);
+      gLoggedToken = false;
       kickEnroll = true;
     }
     gLoggedCfg = false;

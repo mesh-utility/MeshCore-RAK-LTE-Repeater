@@ -12,6 +12,10 @@
 // new lines. A missing interval= is 86400 (24 h heartbeat), not a stored 0.
 // A saved interval= wins. The modem stays registered either way.
 //
+// url= is parsed and discarded. The check-in origin is compile-time
+// LTE_DEFAULT_URL. Format and saveCfg do not write url=, so a stale
+// value is cleaned on the next save.
+//
 // loadCfg() in LteCheckin.cpp calls lteCfgLegacySmsKey,
 // lteCfgLegacyCmdPollKey, and lteCfgModeFromText, then applies GPS, TLS,
 // and OTA keys and reads LittleFS. That function is not host-compiled
@@ -146,7 +150,9 @@ inline bool lteCfgScan(const char* text, LteCfgScan* out) {
         out->mode = lteCfgModeFromText(tmp);
         out->saw_mode = true;
       } else if (strcmp(key, "url") == 0) {
-        lteCfgCopyN(out->url, sizeof(out->url), val, vn);
+        // Parsed and ignored. Firmware always uses LTE_DEFAULT_URL.
+        (void)val;
+        (void)vn;
       } else if (strcmp(key, "id") == 0) {
         lteCfgCopyN(out->id, sizeof(out->id), val, vn);
       } else if (strcmp(key, "token") == 0) {
@@ -216,11 +222,6 @@ inline int lteCfgFormat(const LteCfgScan* in, char* dst, size_t cap) {
   int m = snprintf(dst, cap, "mode=%s\n", lteCfgModeName(in->mode));
   if (m < 0 || (size_t)m >= cap) return -1;
   n = m;
-  if (in->url[0]) {
-    m = snprintf(dst + n, cap - (size_t)n, "url=%s\n", in->url);
-    if (m < 0 || (size_t)n + (size_t)m >= cap) return -1;
-    n += m;
-  }
   if (in->id[0]) {
     m = snprintf(dst + n, cap - (size_t)n, "id=%s\n", in->id);
     if (m < 0 || (size_t)n + (size_t)m >= cap) return -1;
@@ -278,7 +279,8 @@ inline int lteCfgFormat(const LteCfgScan* in, char* dst, size_t cap) {
 // (or append them when the file had neither). Every other line is copied,
 // including unknown keys. Returns the length, or -1 if it does not fit.
 // Firmware unenroll assigns the same three fields and saveCfg rewrites
-// /lte.cfg from RAM, so apn, gps, ota, url, interval, loc, and the rest stay.
+// /lte.cfg from RAM, so apn, gps, ota, interval, loc, and the rest stay.
+// url= is dropped here so a stale check-in origin is not kept.
 inline int lteCfgUnenrollText(const char* in, char* dst, size_t cap) {
   if (!in || !dst || cap == 0) return -1;
   size_t n = 0;
@@ -300,7 +302,7 @@ inline int lteCfgUnenrollText(const char* in, char* dst, size_t cap) {
     if (eq) {
       char key[32];
       lteCfgCopyN(key, sizeof(key), p, (size_t)(eq - p));
-      if (strcmp(key, "enroll") == 0) kind = 1;
+      if (strcmp(key, "enroll") == 0 || strcmp(key, "url") == 0) kind = 1;
       else if (strcmp(key, "id") == 0) kind = 2;
       else if (strcmp(key, "token") == 0) kind = 3;
     }

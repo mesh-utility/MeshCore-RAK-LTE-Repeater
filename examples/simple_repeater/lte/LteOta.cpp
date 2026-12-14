@@ -72,6 +72,7 @@ static OtaManifest gMan;
 
 static bool gBusy = false;
 static bool gAbort = false;
+static bool gRegDeniedSeen = false;  // CEREG 3 seen this job (reported only at the deadline)
 static bool gPendingDelete = false;
 
 enum class Job : uint8_t { None, Check, Start, Local, Clear, Ls, Rm };
@@ -764,10 +765,9 @@ static void pumpNet() {
         gStep = 6;
         return;
       }
-      if (reg == 3) {
-        fail("registration denied");
-        return;
-      }
+      // CEREG 3 can be a transient visited-PLMN reject while the modem hunts.
+      // Keep polling; the OTA job deadline still ends a real failure.
+      if (reg == 3) gRegDeniedSeen = true;
       gWaitUntil = millis() + 2000;
       return;
     } else if (gStep == 11 && st != BG77Modem::Status::Ok) {
@@ -1575,6 +1575,7 @@ static void startJob(Job job) {
   gWait = false;
   gWaitUntil = 0;
   gT0 = millis();
+  gRegDeniedSeen = false;
   gAtTries = 0;
   gPw = false;
   gAbort = false;
@@ -1700,7 +1701,7 @@ void lteOtaLoop() {
     return;
   }
   if ((uint32_t)(millis() - gT0) > kSessionMs) {
-    fail("timeout");
+    fail(gRegDeniedSeen ? "registration denied" : "timeout");
     return;
   }
   switch (gPh) {

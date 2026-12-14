@@ -57,7 +57,7 @@ int main() {
   expect("scan old", lteCfgScan(kOld, &s));
   expect("old mode periodic", s.saw_mode && s.mode == LteCfgMode::Periodic &&
                                   strcmp(lteCfgModeName(s.mode), "periodic") == 0);
-  expect("old url", strcmp(s.url, "https://worker.example") == 0);
+  expect("old url ignored", s.url[0] == 0);
   expect("old id", strcmp(s.id, "repeater-1") == 0);
   expect("old token kept", strcmp(s.token, "tok-example") == 0);
   expect("old interval", s.saw_interval && s.interval == 3600u);
@@ -69,7 +69,7 @@ int main() {
 
   const char* offFirst = "mode=off\nsms_key=0123456789abcdef\nsms_ctr=3\nurl=https://a.example\n";
   expect("off stays off", lteCfgScan(offFirst, &s) && s.mode == LteCfgMode::Off && s.legacy_sms == 2 &&
-                              strcmp(s.url, "https://a.example") == 0);
+                              s.url[0] == 0);
 
   const char* lastWins = "mode=sms\nmode=off\n";
   expect("later off wins", lteCfgScan(lastWins, &s) && s.mode == LteCfgMode::Off && s.legacy_sms == 0);
@@ -81,8 +81,7 @@ int main() {
                                s.legacy_sms == 0);
 
   expect("missing mode defaults", lteCfgScan("url=https://b.example\n", &s) && !s.saw_mode &&
-                                      s.mode == LteCfgMode::Periodic &&
-                                      strcmp(s.url, "https://b.example") == 0);
+                                      s.mode == LteCfgMode::Periodic && s.url[0] == 0);
   expect("blank and junk", lteCfgScan("\n# note\nfoo=bar\n", &s) && s.other == 1 && s.legacy_sms == 0 &&
                                s.mode == LteCfgMode::Periodic);
   expect("empty", lteCfgScan("", &s) && s.mode == LteCfgMode::Periodic && s.legacy_sms == 0);
@@ -110,7 +109,7 @@ int main() {
   expect("exact alias is precise", s.saw_loc && strcmp(s.loc, "precise") == 0);
   expect("sms still legacy", s.legacy_sms == 1);
   expect("foo still other", s.other == 1);
-  expect("url not rewritten", strcmp(s.url, "https://lte-portal.mesh-utility.org") == 0);
+  expect("url not stored", s.url[0] == 0);
 
   char roundb[800];
   expect("format", lteCfgFormat(&s, roundb, sizeof(roundb)) > 0);
@@ -120,7 +119,7 @@ int main() {
   LteCfgScan r;
   expect("round trip scan", lteCfgScan(roundb, &r));
   expect("round mode", r.mode == s.mode && r.saw_mode);
-  expect("round url", strcmp(r.url, s.url) == 0);
+  expect("round url omitted", r.url[0] == 0 && strstr(roundb, "url=") == nullptr);
   expect("round id", strcmp(r.id, s.id) == 0);
   expect("round token", strcmp(r.token, s.token) == 0);
   expect("round interval", r.saw_interval && r.interval == s.interval);
@@ -130,7 +129,7 @@ int main() {
 
   expect("old cmdpoll still loads",
          lteCfgScan("cmdpoll=60\nurl=https://worker.example\ninterval=3600\n", &s) &&
-             s.saw_interval && s.interval == 3600u && strcmp(s.url, "https://worker.example") == 0 &&
+             s.saw_interval && s.interval == 3600u && s.url[0] == 0 &&
              s.legacy_sms == 0 && s.other == 0);
   expect("saved cfg has no cmdpoll line",
          lteCfgFormat(&s, roundb, sizeof(roundb)) > 0 && strstr(roundb, "cmdpoll") == nullptr &&
@@ -144,8 +143,7 @@ int main() {
   expect("bad loc is hidden not other", lteCfgScan("loc=nope\nfoo=bar\n", &s) && s.saw_loc &&
                                             strcmp(s.loc, "hidden") == 0 && s.other == 1);
   expect("legacy file still has no enroll", lteCfgScan(kOld, &s) && s.enroll[0] == 0 &&
-                                                strcmp(s.loc, "hidden") == 0 &&
-                                                strcmp(s.url, "https://worker.example") == 0);
+                                                strcmp(s.loc, "hidden") == 0 && s.url[0] == 0);
   expect("empty enroll omitted", lteCfgScan("mode=off\n", &s) && lteCfgFormat(&s, roundb, sizeof(roundb)) > 0 &&
                                      strstr(roundb, "enroll=") == nullptr && strstr(roundb, "cmdpoll") == nullptr &&
                                      strstr(roundb, "loc=hidden\n") != nullptr);
@@ -174,7 +172,7 @@ int main() {
                                         strstr(cleared, "id=ab12-cd") == nullptr);
   expect("unenroll token placeholder", strstr(cleared, "token=" LTE_CFG_DEFAULT_TOKEN "\n") != nullptr &&
                                            strstr(cleared, "token=tok-example") == nullptr);
-  expect("unenroll keeps url", strstr(cleared, "url=https://lte-portal.mesh-utility.org\n") != nullptr);
+  expect("unenroll drops url", strstr(cleared, "url=") == nullptr);
   expect("unenroll keeps apn", strstr(cleared, "apn=hologram\n") != nullptr);
   expect("unenroll keeps interval", strstr(cleared, "interval=3600\n") != nullptr);
   expect("unenroll keeps minv", strstr(cleared, "minv=3400\n") != nullptr);
@@ -191,7 +189,7 @@ int main() {
          lteCfgUnenrollText(noCreds, cleared, sizeof(cleared)) > 0 &&
              strstr(cleared, "id=" LTE_CFG_DEFAULT_ID "\n") != nullptr &&
              strstr(cleared, "token=" LTE_CFG_DEFAULT_TOKEN "\n") != nullptr &&
-             strstr(cleared, "url=https://example.com\n") != nullptr && strstr(cleared, "apn=x\n") != nullptr &&
+             strstr(cleared, "url=") == nullptr && strstr(cleared, "apn=x\n") != nullptr &&
              strstr(cleared, "interval=60\n") != nullptr && strstr(cleared, "enroll=") == nullptr);
 
   const char* dups = "id=aaa\nid=bbb\ntoken=t1\ntoken=t2\nenroll=abcdefghijklmnopqrst\nurl=u\n";
@@ -200,7 +198,7 @@ int main() {
   for (const char* p = cleared; (p = strstr(p, "id=")) != nullptr; p++) idN++;
   for (const char* p = cleared; (p = strstr(p, "token=")) != nullptr; p++) tokN++;
   expect("unenroll drops later id token", idN == 1 && tokN == 1 && strstr(cleared, "id=aaa") == nullptr &&
-                                              strstr(cleared, "url=u\n") != nullptr &&
+                                              strstr(cleared, "url=") == nullptr &&
                                               strstr(cleared, "enroll=") == nullptr);
   expect("simdet off", lteCfgScan("simdet=off\n", &s) && s.saw_simdet && strcmp(s.simdet, "off") == 0);
   expect("simdet on", lteCfgScan("simdet=on\r\n", &s) && s.saw_simdet && strcmp(s.simdet, "on") == 0);
@@ -241,6 +239,17 @@ int main() {
                                         strstr(roundb, "push_port=") == nullptr);
   expect("old cfg still loads", lteCfgScan(kOld, &s) && s.saw_interval && s.interval == 3600u &&
                                     s.push_on == 1 && !s.saw_push);
+
+  expect("stored example url ignored",
+         lteCfgScan("url=https://example.com\nid=repeater-1\n", &s) && s.url[0] == 0 &&
+             strcmp(s.id, "repeater-1") == 0);
+  expect("stored url not re-saved",
+         lteCfgFormat(&s, roundb, sizeof(roundb)) > 0 && strstr(roundb, "url=") == nullptr &&
+             strstr(roundb, "id=repeater-1\n") != nullptr);
+  s.url[0] = 'x';
+  s.url[1] = 0;
+  expect("format never emits url even if scan struct has one",
+         lteCfgFormat(&s, roundb, sizeof(roundb)) > 0 && strstr(roundb, "url=") == nullptr);
 
   if (gFail) {
     printf("FAIL test_lte_cfg %d\n", gFail);

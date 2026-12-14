@@ -23,6 +23,7 @@
 #endif
 
 #include <stddef.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -112,7 +113,7 @@ inline int lteBatteryBlocksSession(int mv, int minv) {
 // lte.mode off stops check-ins. It does not power the modem down.
 inline int lteModeOffPowersModem() { return 0; }
 
-inline const char* lteOffAliasReply() { return "OK - lte off is modem reset"; }
+// lte off is no longer a command. The dispatcher replies lteCliOffRemovedReply().
 
 // Fresh CEREG this session wins. A power fault with no fresh stat must not
 // reuse the last snapshot: that would still say Registered after AT died.
@@ -182,4 +183,29 @@ inline int lteStatusAddPower(char* dst, size_t cap) {
   dst[n] = ' ';
   memcpy(dst + n + 1, p, pn + 1);
   return (int)(n + 1 + pn);
+}
+
+// CEREG poll verdict for a check-in session. 1/5 registered. 0, 2 and 3 keep
+// waiting: 3 (denied) is often a transient visited-PLMN reject on a roaming SIM
+// while the modem hunts, e.g. right after a GNSS run. Only the deadline fails.
+enum { LTE_REG_WAIT = 0, LTE_REG_OK = 1, LTE_REG_FAIL_DENIED = 2, LTE_REG_FAIL_NONE = 3 };
+inline int lteRegPollVerdict(int reg, uint32_t elapsedMs, uint32_t deadlineMs) {
+  if (reg == 1 || reg == 5) return LTE_REG_OK;
+  if (elapsedMs > deadlineMs) return reg == 3 ? LTE_REG_FAIL_DENIED : LTE_REG_FAIL_NONE;
+  return LTE_REG_WAIT;
+}
+
+// Boot GPS waits for the boot/enroll check-in. After a failure the check-in is
+// retried on the backoff; boot GPS runs after a success or after 3 failures.
+inline bool lteBootGpsAfterCheckin(bool ok, unsigned fails) { return ok || fails >= 3; }
+
+// A user check-in (USB, mesh, portal push) stops an automatic GPS search.
+// A user-started 'lte gps' run is not stopped.
+inline bool lteCheckinStopsGps(bool gpsRunning, bool gpsAuto) { return gpsRunning && gpsAuto; }
+
+// "status post failed http404". cause may be empty. Returns the length.
+inline int lteHttpFailText(char* dst, size_t cap, const char* what, const char* cause) {
+  if (!dst || cap == 0) return -1;
+  int n = (cause && cause[0]) ? snprintf(dst, cap, "%s %s", what, cause) : snprintf(dst, cap, "%s", what);
+  return n;
 }

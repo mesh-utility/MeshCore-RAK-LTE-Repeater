@@ -69,7 +69,9 @@ int main() {
                               !remoteCmdAllowed("cli lte status "));
   expect("double space", !remoteCmdAllowed("cli  lte status"));
   expect("newline inject", !remoteCmdAllowed("locate\nreboot") && !remoteCmdAllowed("reboot\npoweroff"));
-  expect("url refused", !remoteCmdAllowed("cli set lte.url https://lte-portal.mesh-utility.org"));
+  expect("url refused", !remoteCmdAllowed("cli set lte.url https://lte-portal.mesh-utility.org") &&
+                            !remoteCmdAllowed("cli get lte.url"));
+  expect("lte off refused", !remoteCmdAllowed("cli lte off") && !remoteCmdAllowed("lte off"));
   expect("ota url refused", !remoteCmdAllowed("cli set lte.ota.url https://example.com/a"));
   expect("pubkey refused", !remoteCmdAllowed("cli set lte.ota.pubkey default"));
   expect("channel refused", !remoteCmdAllowed("cli set lte.ota.channel beta"));

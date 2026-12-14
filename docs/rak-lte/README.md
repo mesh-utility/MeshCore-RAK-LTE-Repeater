@@ -31,7 +31,7 @@ Use this on a phone, in Firefox or Safari, or on any computer where the [web fla
    - `lte.interval` is the heartbeat, in seconds (60 to 604800, default 86400 = 24 h). The modem stays on. With `lte.push` on, a portal update or check reaches the repeater right away through the SIM.
    - `lte.loc` is optional: `hidden` (the default, keeps the location off the portal), `coarse` or `precise`.
    - The key is write-only. `get lte.enroll` only prints `set` or `(none)`.
-   - `lte.url` and `lte.tls` can only be changed over USB serial, and you do not need either of them for this.
+   - `lte.url` is the built-in portal and is read-only (`get lte.url`). `lte.tls` can only be changed over USB serial. You do not need either of them for this.
 4. **Check the portal.** After the reboot the repeater checks in, uses the key once to sign itself up, and then appears under **Repeaters** in the portal.
 
 ## Power
@@ -40,7 +40,7 @@ The LTE env adds `-D NRF52_POWER_MANAGEMENT` (RAK4631 already has `PWRMGT_*`, th
 
 Beta.1 runs with stock MeshCore power behaviour. The BG77 stays powered, at `AT+CFUN=1`, awake, and registered between check-ins (about 20 mA idle). There is no `AT+QPOWD`, no PWRKEY stay-off, no `AT+QSCLK`, no PSM (`AT+CPSMS=0`), no eDRX (`AT+CEDRXS=0`), and no `AT+CFUN=0` or `AT+CFUN=4`. `lte.minv` and `lte.ota.minv` are still stored for old configs and do not gate check-ins, GPS, or OTA. PSM, eDRX, and sleep come in a later release.
 
-`FORK_POWER_SAVING=1` compiles the old fork default that turns the stock `powersaving` preference on before prefs load. It does not power the modem off. `FORK_MODEM_LIGHT_SLEEP=1` may send `AT+QSCLK=1` after `CEREG` 1 or 5 (RI on P0.24, DTR high on P0.25). Beta.1 leaves that flag at 0 and does not send `AT+QSCLK` at all. `lte off` is an alias of `lte modem reset` and answers `OK - lte off is modem reset`. `lte abort` cancels the session only. `lte.mode off` stops the check-in timer and leaves the modem up.
+`FORK_POWER_SAVING=1` compiles the old fork default that turns the stock `powersaving` preference on before prefs load. It does not power the modem off. `FORK_MODEM_LIGHT_SLEEP=1` may send `AT+QSCLK=1` after `CEREG` 1 or 5 (RI on P0.24, DTR high on P0.25). Beta.1 leaves that flag at 0 and does not send `AT+QSCLK` at all. `lte off` is refused (`Err - LTE stays on (lte off removed)`). `lte abort` cancels the session only. `lte.mode off` stops the check-in timer and leaves the modem up.
 
 | Command | Reply |
 | --- | --- |
@@ -103,7 +103,7 @@ lte: TLS verify
 lte: not configured (set lte.enroll, or lte.id and lte.token); modem stays on
 ```
 
-The periodic check-in **does not power the modem** until the node is enrolled or `lte.id` and `lte.token` are both real (not `device-id` / `REPLACE_WITH_DEVICE_KEY`). The built-in URL is `https://lte-portal.mesh-utility.org`. A stored URL is kept. An empty URL, or one that still contains `worker.example`, is replaced in RAM at load and written on the next save. `set lte.url` is USB serial only.
+The periodic check-in **does not power the modem** until the node is enrolled or `lte.id` and `lte.token` are both real (not `device-id` / `REPLACE_WITH_DEVICE_KEY`). The check-in origin is always the built-in `https://lte-portal.mesh-utility.org` (`LTE_DEFAULT_URL`; a compile-time override is for dev builds only). A stored `url=` line is parsed and discarded. The next save omits `url=`. `get lte.url` returns that built-in origin. `set lte.url` replies `Err - lte.url is fixed in firmware`.
 
 ```
 lte help
@@ -188,7 +188,7 @@ Reply: `OK started (up to 5 min) - read: lte last`. After the modem is up the fi
 lte abort
 ```
 
-Raw AT. The idle timer (default 600 s) ends the bench and leaves the modem on. `lte off` is an alias of `lte modem reset`. `lte at` and `lte at!` send the typed AT string as-is, including commas and quotes. After each power-up the firmware polls `AT+CPIN?` (and `AT+QINISTAT`) before the first SIM command, unless the command is `AT`, `ATI`, `AT+CGMR`, or `AT+GSN` / `AT+CGSN`. A hot check-in also starts at that SIM probe, then `CEREG`, then PDP, before TLS. `lte last` reports `SIM ready after N.N s` or the SIM state if that wait ends. `lte modem reset` sends `AT+CFUN=1,1` and falls back to a PWRKEY cycle that ends with the modem on. It is USB serial or mesh admin only.
+Raw AT. The idle timer (default 600 s) ends the bench and leaves the modem on. `lte off` is refused (`Err - LTE stays on (lte off removed)`). `lte at` and `lte at!` send the typed AT string as-is, including commas and quotes. After each power-up the firmware polls `AT+CPIN?` (and `AT+QINISTAT`) before the first SIM command, unless the command is `AT`, `ATI`, `AT+CGMR`, or `AT+GSN` / `AT+CGSN`. A hot check-in also starts at that SIM probe, then `CEREG`, then PDP, before TLS. `lte last` reports `SIM ready after N.N s` or the SIM state if that wait ends. `lte modem reset` sends `AT+CFUN=1,1` and falls back to a PWRKEY cycle that ends with the modem on. It is USB serial or mesh admin only.
 
 ```
 lte at AT
@@ -197,7 +197,6 @@ lte at! 30 AT+CFUN=1,1
 lte timeout 10
 lte idle 600
 lte modem reset
-lte off
 ```
 
 When you have a Hologram SIM, enroll is the usual path. The key is write-only (USB serial or an authenticated mesh admin). `get lte.enroll` prints `set` or `(none)` and never the key.
@@ -211,10 +210,9 @@ lte checkin
 
 The next check-in reads `AT+QCCID` as soon as the SIM is READY (and again before the HTTPS body), then `POST /enroll` with `X-Enroll-Key`. On HTTP 200 with a valid `id` and 43-character token, those are written to `/lte.cfg`, read back, and only then is the enroll key cleared. The same session continues with a normal status check-in. A 404 backs off for at least one hour. The key and the token are not logged (the success line shows the id and the last 4 characters of the token).
 
-Hand-set credentials still work, over USB serial for the URL:
+Hand-set credentials still work. The check-in server is built in (`get lte.url`):
 
 ```
-set lte.url https://lte-portal.mesh-utility.org
 set lte.id <device-id>
 set lte.token <ingest-key>
 ```
@@ -272,10 +270,10 @@ Works on USB serial and remote admin (`MyMesh::handleCommand`). Every reply is o
 | `lte gps auto` | One auto-location run now (300 s, HDOP≤5 and sats≥4, same apply rules as periodic). Reply `OK started (up to 5 min) - read: lte last` |
 | `lte at <cmd>` | Raw AT; 10 s timeout; idle 600 s then off. The typed bytes, including commas and quotes, are what the modem receives. Reply `OK sent - read: lte last`. Once per power-up, a SIM-touching command waits for CPIN (up to 20 s) first. `AT`, `ATI`, `AT+CGMR`, `AT+GSN`, and `AT+CGSN` skip that wait |
 | `lte at! <sec> <cmd>` | Same, timeout 1–180 s. `lte at! 30 AT+CFUN=1,1` sends `AT+CFUN=1,1` |
-| `lte modem reset` | `AT+CFUN=1,1`, wait up to 30 s for `RDY` or an AT answer, then one PWRKEY off-then-on cycle that always ends powered on. Reply `OK` immediately. Result is `lte last`. Clears the SIM-probe cache and keeps the last ICCID. Then CEREG is checked again. USB serial or mesh admin. Refused while OTA is busy and refused for a dashboard job. `lte off` is this command and replies `OK - lte off is modem reset` |
+| `lte modem reset` | `AT+CFUN=1,1`, wait up to 30 s for `RDY` or an AT answer, then one PWRKEY off-then-on cycle that always ends powered on. Reply `OK` immediately. Result is `lte last`. Clears the SIM-probe cache and keeps the last ICCID. Then CEREG is checked again. USB serial or mesh admin. Refused while OTA is busy and refused for a dashboard job |
 | `lte timeout <sec>` | Default AT timeout |
 | `lte idle <sec>` | Idle AT session 10–600 s (default 600). The session ends. The modem stays on. `lte last` records `modem stays on: idle timeout N s; AT session ended` |
-| `lte off` / `lte abort` | `lte off` is `lte modem reset` (`OK - lte off is modem reset`). `lte abort` stops the session and leaves the modem on (`gps: aborted` in `lte last`) |
+| `lte abort` | Stops the session and leaves the modem on (`gps: aborted` in `lte last`). `lte off` replies `Err - LTE stays on (lte off removed)` |
 | `lte checkin` | Queue HTTPS check-in (refused if mode is off, not configured and not waiting to enroll, or busy) |
 | `lte last [n]` | Page n of the last test / gps / at / user check-in (RAM only, 2048-byte body) |
 | `lte ver` | `MeshCore RAK LTE Repeater 1.0.0-beta.1 seq <n> build <id> board RAK_4631_repeater_lte ota=1` |
@@ -314,9 +312,9 @@ Admin text over the mesh, and a dashboard `cli` job, both get a single-line repl
 
 | Command | Reply |
 | --- | --- |
-| `lte` / `lte help` | `lte: status test[ scan] gps[ auto] at <c> at! <s> <c> reset off abort checkin unenroll last [n] ver help 2\|3` |
+| `lte` / `lte help` | `lte: status test[ scan] gps[ auto] at <c> at! <s> <c> reset abort checkin unenroll last [n] ver help 2\|3` |
 | `lte help 3` | `update check\|start[ force]\|status\|auto\|abort\|clear\|local [sha] [name] \| ufs put\|ls\|rm \| ota.url channel minv pubkey check auto` |
-| `lte help 2` | `set/get lte.url id token enroll loc apn interval minv mode tls gps* push clock timeout idle simdet` |
+| `lte help 2` | `get lte.url  set/get id token enroll loc apn interval minv mode tls gps* push clock timeout idle simdet` |
 | `lte status` | `mode=periodic int=86400 cfg=no modem=Searching run=- enroll=none last=none fails=0 next=-1 csq=99 sim=unk cme=- icc=- reg=-` (`modem` is `Registered`, `Searching`, `No SIM`, or `Error`. `icc` is the last 4; `sim` is `rdy`, `miss`, `pin`, `puk`, `nry`, `err`, or `unk`. When the line still fits in 159 characters it also ends with the power phrase `power: stock (modem always on)`, `push=udp:4010,up` or `push=off`, and with `ago=`, `sf=`, and `flap=` after a flap. USB serial always prints the power line and the push line) |
 | `get lte.ota.pubkey` | `default ed25519 2f25da45...` or `override ed25519` plus the first 8 hex digits and `...`. The full key is never in a reply |
 | `get lte.ota.url` | `(default) https://github.com/mesh-utility/MeshCore-RAK-LTE-Repeater/releases/download/beta/rak-lte.manifest` until an override is set. Channel `stable` swaps `beta` for `stable` in that path |
@@ -325,7 +323,7 @@ Admin text over the mesh, and a dashboard `cli` job, both get a single-line repl
 | `lte gps auto` | `OK started (up to 5 min) - read: lte last`, or `Err - lte busy` |
 | `lte at <c>` / `lte at! <s> <c>` | `OK sent - read: lte last` (also when an AT session is already open). The SIM-ready line is in `lte last` |
 | `lte modem reset` | Mesh admin: `OK`. Dashboard and any other remote sender: `Err - not allowed remotely`. OTA busy: `Err - ota busy` |
-| `lte off` / `lte abort` / `lte checkin` / `lte timeout` / `lte idle` | Short `OK` or the same error as on USB |
+| `lte abort` / `lte checkin` / `lte timeout` / `lte idle` | Short `OK` or the same error as on USB. `lte off` replies `Err - LTE stays on (lte off removed)` |
 | unknown `lte …` | `Err - unknown, try: lte help` |
 | `lte last` / `lte last <n>` | `[n/m]` plus 140 characters of `head \| body` (reply at most 159). Nothing yet: `(no result yet)`. Bad page: `Err - page 1..m` |
 | `lte ver` | `MeshCore RAK LTE Repeater 1.0.0-beta.1 seq <n> build <sha> board RAK_4631_repeater_lte ota=1` (`-dirty` when the tree is dirty). `ota=1` on this image |
@@ -335,7 +333,7 @@ Admin text over the mesh, and a dashboard `cli` job, both get a single-line repl
 | `lte update auto` | `auto=off check=24 last=none` |
 | `lte update start force` | Authenticated mesh admin: same as USB. Dashboard `cli` and any other remote sender: `Err - serial only` |
 | `get lte.enroll` | `set` or `(none)`. The key is never in the reply |
-| `set lte.url` | `Err - serial only` from mesh admin and from a dashboard job |
+| `set lte.url` | `Err - lte.url is fixed in firmware` from USB serial, mesh admin, and a dashboard job. `get lte.url` returns the built-in origin |
 
 ### Dashboard command allowlist
 
@@ -357,7 +355,7 @@ Commands fetched by check-in (`?src=checkin`) are matched exactly, before the ca
 | `reboot` | |
 | `locate`, `gps`, `loc` | exact. `Locate` and ` locate` refused |
 
-Refused from the dashboard, including when typed as `cli set ...`: `lte.url`, `lte.ota.url`, `lte.ota.pubkey`, `lte.ota.channel`, `lte.tls`, `lte.enroll`, `lte.simdet` / `lte simdet`, `lte.id`, `lte.token` (no remote token rotation), `lte.loc`, `lte.mode`, `lte.push` / `lte.push.port`, `poweroff` / `shutdown`, any non-lte `cli` command, `lte update local`, `lte update start force`, and anything else. `lte.ota.auto` and `lte.ota.check` stay settable. USB serial can still set the refused keys (mesh admin can too, except `lte.url` and `lte.tls`, which are serial only).
+Refused from the dashboard, including when typed as `cli set ...`: `lte.url`, `lte.ota.url`, `lte.ota.pubkey`, `lte.ota.channel`, `lte.tls`, `lte.enroll`, `lte.simdet` / `lte simdet`, `lte.id`, `lte.token` (no remote token rotation), `lte.loc`, `lte.mode`, `lte.push` / `lte.push.port`, `poweroff` / `shutdown`, any non-lte `cli` command, `lte update local`, `lte update start force`, and anything else. `lte.ota.auto` and `lte.ota.check` stay settable. USB serial can still set the refused keys (mesh admin can too, except `lte.tls`, which is serial only). `set lte.url` is refused on every path: `Err - lte.url is fixed in firmware`.
 
 The allowlist is `remoteCmdAllowed` in `examples/simple_repeater/lte/RemoteCmd.cpp`. Setters also refuse a dashboard job on their own (`gWorkerCli` or `remote && !adminAuth`), so a command that skipped the allowlist still cannot change the URL, the enroll key, the SIM-detect pref, the location policy, the device id, the mode, or the OTA URL, channel, or public key.
 
@@ -371,13 +369,13 @@ Long AT replies are stored compactly: the echoed command line and a bare `OK` ar
 
 ## LTE preferences
 
-Every `lte.*` setting has `get` and `set`. A non-admin mesh sender is refused with `Err - admin only` before these run. Dashboard commands arrive only in the check-in reply (`?src=checkin`). There is no `lte` solar preference. Solar state is the stock `batt` line (`solar_chg`).
+Most `lte.*` settings have `get` and `set`. `lte.url` is get-only. A non-admin mesh sender is refused with `Err - admin only` before these run. Dashboard commands arrive only in the check-in reply (`?src=checkin`). There is no `lte` solar preference. Solar state is the stock `batt` line (`solar_chg`).
 
 Who may set: **S** USB serial, **A** authenticated mesh admin, **D** dashboard `cli` job (remote, not admin).
 
 | Name | get / set syntax | Values / range | Default | Persisted | Who may set |
 | --- | --- | --- | --- | --- | --- |
-| `lte.url` | `get lte.url` / `set lte.url <url>` | https origin only, 12..119 characters, no space, quote, CR, or path. One trailing slash is stripped. `Err - https origin only`. Mesh admin and a dashboard job get `Err - serial only` | `https://lte-portal.mesh-utility.org` when the file has no URL, or when the stored URL contains `worker.example` | y (`url`) | S |
+| `lte.url` | `get lte.url` | Built-in origin `https://lte-portal.mesh-utility.org`. `set lte.url` replies `Err - lte.url is fixed in firmware` on USB serial, mesh admin, and dashboard. A stored `url=` is discarded on load and is not written back | `https://lte-portal.mesh-utility.org` | n | — |
 | `lte.id` | `get lte.id` / `set lte.id <id>` | 1..32. Starts with a lowercase letter or digit, then lowercase, digit, or `-`. `Err - bad id`. A dashboard job is `Err - not allowed remotely` | `device-id` | y (`id`) | S, A |
 | `lte.token` | `get lte.token` / `set lte.token <token>` | Serial and mesh admin: 1..80, no space, `"`, or CR. Refused from the portal (dashboard) with `Err - not allowed remotely`; there is no remote token rotation. `get` is `(none)`, `set`, or `set ...` plus the last 4 when the token is at least 12 characters. The placeholder `REPLACE_WITH_DEVICE_KEY` shows as `(none)`. `Err - bad token` | placeholder, shown as `(none)` | y (`token`) | S, A, D |
 | `lte.enroll` | `get lte.enroll` / `set lte.enroll [key]` | 20..64 of `[A-Za-z0-9_-]`, or empty to clear. `get` is `set` or `(none)`. The key is never printed. Dashboard: `Err - not allowed remotely` | empty | y (`enroll`, omitted when empty) | S, A |
@@ -438,7 +436,7 @@ Same access gate as the preferences: a non-admin mesh sender gets `Err - admin o
 | `lte at!` | `<sec> <cmd>` | Raw AT with timeout 1..180 s. Same position rule. `Err - lte at! <sec> <cmd>` | S, A, D |
 | `lte timeout` | `<sec>` | Set the default AT timeout, 1..180 s (also `set lte.timeout`). Not saved. `Err - 1..180` | S, A, D |
 | `lte idle` | `<sec>` | Set the AT-session idle, 10..600 s (also `set lte.idle`). Not saved. `Err - 10..600` | S, A, D |
-| `lte off` | none | Alias of `lte modem reset`. Reply `OK - lte off is modem reset`. Does not leave the modem off. Refused while busy, same as reset | S, A, D |
+| `lte off` | none | Removed. Reply `Err - LTE stays on (lte off removed)`. The modem stays on. `lte.mode off` still only stops the check-in timer | — |
 | `lte abort` | none | Stop test, check-in, GPS, AT, or OTA. The modem stays on. `Err - nothing running` when already idle | S, A, D |
 | `lte checkin` | none | Queue one HTTPS check-in. Also starts enroll when an enroll key is set and there is no token. `Err - mode off`, `Err - not configured`, or `Err - lte busy` | S, A, D |
 | `lte last` | none | Page 1 of the last test, GPS, AT, or user check-in | S, A, D |
@@ -522,16 +520,16 @@ Dynamic sensor channels start at 2 and this tree's environment manager stops at 
 
 | Channel | LPP type | Meaning | Units / codes |
 | --- | --- | --- | --- |
-| 110 | Analog Input (2) | RSSI from the last modem session | dBm, `-113 + 2×CSQ`, 0.01 resolution (integer dBm is exact). Omitted when CSQ is 99 or outside 0..31 |
+| 110 | Analog Input (2) | RSSI from the last valid CSQ or QCSQ | dBm, `-113 + 2×CSQ`, 0.01 resolution (integer dBm is exact). Same cache as `lte status` `csq=`. Omitted when CSQ is 99 or outside 0..31 |
 | 111 | Digital Input (0) | Modem state | `3` Registered, `4` Searching, `5` No SIM, `6` Error. `0` Off is not sent while a power-on retry is pending (that case is `6`). `1` and `2` are no longer sent. Old profile labels still say 0 Off, 1 On (idle), 2 Running |
 | 112 | Generic Sensor (100) | Seconds since the last successful check-in | unsigned seconds. Omitted until the first success this boot. Float32 encoding, exact through 2^24 s. Lost on reboot |
 | 113 | Digital Input (0) | Consecutive check-in failures | count 0..250, cleared on success. RAM, this boot |
-| 114 | Digital Input (0) | LTE battery gate (deprecated) | Always `0`. The gate is removed. Channel number stays so older blocks keep the same layout. `lte.minv` does not change this byte |
+| 114 | — | not sent | The battery gate is gone. Channel 114 is no longer encoded. `lte.minv` does not gate LTE work |
 | 115 | GPS (136) | Exact cached GNSS fix | lat/lon in degrees at 0.0001°, altitude in metres at 0.01 m. Altitude 0 when this boot has not stored one. Omitted when the exact fix is missing or invalid. Mesh adverts stay coarse |
 
 The whole block is one unit. Unknown CSQ, a missing check-in, and an invalid fix are left out first; if what remains does not fit, none of the LTE channels are added.
 
-The CayenneLPP object is `MAX_PACKET_PAYLOAD - 4` bytes (180). The reply is a 4-byte tag plus that buffer. A direct `createDatagram` accepts at most 167 bytes of plaintext (2-byte MAC plus up to 15 bytes of block padding). A zero-hop `createPathReturn` accepts at most 161 bytes (`path + extra + 5` against `MAX_PACKET_PAYLOAD - 2 - 16`). The LTE block is appended only when it fits in the tighter of those caps and in the free LPP bytes: 157 LPP bytes when the buffer is empty, less whatever voltage and sensors already used. A full block is 30 bytes (RSSI 4, modem 3, age 6, failures 3, battery 3, GPS 11). A longer flood path can still make `createPathReturn` drop the whole reply; that limit already applied to sensor telemetry.
+The CayenneLPP object is `MAX_PACKET_PAYLOAD - 4` bytes (180). The reply is a 4-byte tag plus that buffer. A direct `createDatagram` accepts at most 167 bytes of plaintext (2-byte MAC plus up to 15 bytes of block padding). A zero-hop `createPathReturn` accepts at most 161 bytes (`path + extra + 5` against `MAX_PACKET_PAYLOAD - 2 - 16`). The LTE block is appended only when it fits in the tighter of those caps and in the free LPP bytes: 157 LPP bytes when the buffer is empty, less whatever voltage and sensors already used. A full block is 27 bytes (RSSI 4, modem 3, age 6, failures 3, GPS 11). A longer flood path can still make `createPathReturn` drop the whole reply; that limit already applied to sensor telemetry.
 
 ### Auto-location
 
@@ -724,7 +722,7 @@ Commands reach the device only in the check-in reply (`GET /api/dev/<id>/command
 1. `lte update check` and `lte update start` use the built-in public key, or the override, and the channel manifest URL unless `lte.ota.url` is set. Check powers the modem the same way a check-in does and HTTPS GETs the manifest (at most 1 KB) into RAM. The signature over the stored manifest is checked before anything else: a missing or bad signature is `update: err sig` (status and `lte last`). The immediate command reply stays `OK checking - read: lte update status`. Only after the signature verifies does it hash the running app from `0x26000` for `size` bytes. Result, also in `lte last`: `update: current <ver> (<build>)`, `update: available <ver> <build> <size>`, or `update: err <reason>`. Whether the image is current is the SHA-256 of those flash bytes compared to the manifest `sha256`. The manifest `build` is only a label: a firmware built from the commit before it is committed embeds the parent sha, so the ids can match while the bytes differ. The manifest `version` is shown. The apply decision is `seq`.
 2. `lte update start` runs that check again, then refuses unless an update is available and preflight passes. Battery voltage is not a reason to refuse. It deletes any old `UFS:ota.bin`, downloads the bin, checks `AT+QFLST` size, and verifies the file SHA-256. Immediately before the flasher it checks the signature again, over the stored manifest, with the public key currently in RAM, and requires that manifest hash to equal the file hash. A bad signature aborts with `update: err sig` and deletes the file. A SHA mismatch deletes the file and reports `update: err sha mismatch`. A verified image with `next_pub` stores that key as the override before the jump. The modem stays on when the job ends, including on failure.
 3. `lte update status` is one line: phase (`idle`, `checking`, `downloading`, `verifying N%`, `ready`, `flashing`, `done`, `err`), the last result, manifest version and size when known, the previous reboot's flasher record (`last flash: ok 487116B`, `last flash: dryrun fail p37 -> old app kept`, or `last flash: none`), `pub=default` or `pub=override`, and `auto=on` or `auto=off`. `lte update auto` adds the hours and the last auto-check result (RAM, lost on reboot).
-4. `lte update abort` works until the CPU enters the flasher. `lte abort` and `lte off` do the same. After the jump the CLI is not running.
+4. `lte update abort` works until the CPU enters the flasher. `lte abort` does the same. After the jump the CLI is not running.
 5. `lte update clear` deletes `UFS:ota.bin` and `UFS:ota.sha`.
 
 A successful flash does not power the modem on the next boot (that would race the 60 s check-in and cost battery). `UFS:ota.bin` is deleted at the start of the next `lte update check` or `lte update start` only. `lte update local` does not delete it, so a bench file can be flashed again. `lte update clear` always deletes both names.
@@ -779,7 +777,7 @@ python3 tools/rak-lte/ota-local-test.py --port /dev/ttyACM0 \
 6. Ack mode (`A` every 1024 bytes) is what the BG77 documents for `AT+QFUPL` with the fourth argument 1. If that form returns `ERROR`, the firmware retries the 3-argument form and prints `ufs: CONNECT noack`. A short final block is not acked.
 7. Reset does not power the modem off. The next boot's AT probe finds a module that is still up. If AT does not answer, one PWRKEY off-then-on cycle runs and always ends by powering on.
 8. Each verify chunk spins the CPU, so LoRa is late for a few hundred milliseconds per page. The multi-minute HTTPS download does not spin; the modem writes UFS itself.
-9. The modem draws idle current the whole time it is registered (about 20 mA), including the 180 s hold after `lte ufs put`. `lte off` resets the modem and brings it back, it does not leave it off.
+9. The modem draws idle current the whole time it is registered (about 20 mA), including the 180 s hold after `lte ufs put`. `lte off` is refused. `lte modem reset` reboots the modem and brings it back.
 10. `AT+QHTTPURL` on this BG77 firmware may reject a URL longer than 255 characters even though the buffer holds 2048. That failure is `Err - redirect url too long`. Host the manifest and the image on `raw.githubusercontent.com` or GitHub Pages if it happens. Whether `AT+QHTTPREADFILE` with response headers stores the body only is also untested on hardware: a size mismatch fails closed.
 
 ### What the signature does
