@@ -1,0 +1,131 @@
+name: Release (beta)
+
+# Builds the RAK4631 LTE repeater on a v* tag, signs the OTA manifest with the
+# offline-generated release key (GitHub environment "release", owner approval
+# required), and publishes a GitHub prerelease. The rolling "beta" release gets
+# the new rak-lte.manifest, which is the default OTA manifest URL in firmware.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  ENV_NAME: RAK_4631_repeater_lte
+  # Built-in release public key (public data). Must match the firmware default.
+  RELEASE_PUBKEY: 2f25da45e0c184d1e6540f9386d87bfea9515612e05ba493276385072bbc9f47
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      seq: ${{ steps.meta.outputs.seq }}
+      sha: ${{ steps.meta.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Version metadata
+        id: meta
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          seq="$(git rev-list --count HEAD)"
+          sha="$(git rev-parse --short=8 HEAD)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "seq=$seq" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Install PlatformIO
+        run: python -m pip install --upgrade platformio
+      - name: Host tests
+        run: |
+          bash tools/rak-lte/test-ota-sign.sh
+          bash tools/rak-lte/test-gpsloc.sh
+      - name: Build
+        run: pio run -e "$ENV_NAME"
+      - name: OTA RAM check
+        run: python3 tools/rak-lte/check-ota-ram.py ".pio/build/$ENV_NAME/firmware.elf"
+      - name: Package
+        run: |
+          v="${{ steps.meta.outputs.version }}"
+          b=".pio/build/$ENV_NAME"
+          mkdir -p dist-release
+          cp "$b/firmware.zip" "dist-release/RAK4631_repeater_lte-$v.zip"
+          python3 bin/uf2conv/uf2conv.py "$b/firmware.hex" -c -o "dist-release/RAK4631_repeater_lte-$v.uf2" -f 0xADA52840
+          arm="$(ls -d ~/.platformio/packages/toolchain-gccarmnoneeabi/bin)"
+          "$arm/arm-none-eabi-objcopy" -O binary "$b/firmware.elf" "dist-release/RAK4631_repeater_lte-$v.bin"
+          (cd dist-release && sha256sum * > SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: firmware
+          path: dist-release/
+          if-no-files-found: error
+          retention-days: 7
+
+  sign-and-publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: firmware
+          path: dist-release
+      - name: Check the built-in key matches
+        run: |
+          grep -rqi "$RELEASE_PUBKEY" examples/simple_repeater variants/rak4631 || { echo "built-in pubkey not found in source"; exit 1; }
+      - name: Sign manifest
+        env:
+          RAK_OTA_SIGNING_KEY: ${{ secrets.RAK_OTA_SIGNING_KEY }}
+          VERSION: ${{ needs.build.outputs.version }}
+          SEQ: ${{ needs.build.outputs.seq }}
+          SHA: ${{ needs.build.outputs.sha }}
+        run: |
+          set +x
+          umask 077
+          keyfile="$(mktemp)"
+          trap 'rm -f "$keyfile"' EXIT
+          printf '%s\n' "$RAK_OTA_SIGNING_KEY" > "$keyfile"
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/RAK4631_repeater_lte-${VERSION}.bin"
+          python3 tools/rak-lte/make-ota-manifest.py "dist-release/RAK4631_repeater_lte-${VERSION}.bin" \
+            --version "${VERSION}" --build "${SHA}" --url "$url" --seq "${SEQ}" \
+            --key "$keyfile" -o dist-release/rak-lte.manifest > /dev/null
+          rm -f "$keyfile"
+          python3 tools/rak-lte/make-ota-manifest.py dist-release/rak-lte.manifest --verify "$RELEASE_PUBKEY"
+          grep -q "^seq=${SEQ}$" dist-release/rak-lte.manifest
+      - name: Publish prerelease and update the beta channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist-release/* \
+            --repo "${GITHUB_REPOSITORY}" --prerelease --verify-tag \
+            --title "MeshCore RAK LTE Repeater ${VERSION}" \
+            --notes "Beta build. Flash the .uf2 or .zip by USB, or update over LTE (signed manifest: rak-lte.manifest)."
+          if ! gh release view beta --repo "${GITHUB_REPOSITORY}" > /dev/null 2>&1; then
+            gh release create beta --repo "${GITHUB_REPOSITORY}" --prerelease --target "${GITHUB_SHA}" \
+              --title "Beta channel" --notes "Rolling beta OTA channel. Holds only rak-lte.manifest, which points at the newest beta image."
+          fi
+          gh release upload beta dist-release/rak-lte.manifest --repo "${GITHUB_REPOSITORY}" --clobber
