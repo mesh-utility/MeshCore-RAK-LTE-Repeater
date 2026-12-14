@@ -8,11 +8,11 @@ This repo is only the RAK4631 + RAK5860 repeater. It has no companion, room serv
 
 ## What it does
 
-- **LTE check-ins.** The modem wakes on a timer (default every hour), posts a status JSON to a server you run over HTTPS, and powers off again. The server can reply with remote CLI commands. The repeater only talks to the server at its own check-in; there is no other scheduled contact.
+- **LTE check-ins.** The modem stays powered and registered (about 20 mA idle). On a timer (default every hour) it posts a status JSON to a server you run over HTTPS. The server can reply with remote CLI commands. The repeater only talks to the server at its own check-in; there is no command polling. PSM, eDRX, and modem sleep come in a later release.
 - **Signed OTA over LTE.** New firmware is fetched by the modem and flashed in place after an ed25519 signature check. There is no extra flash chip needed.
 - **GPS auto-location.** The BG77's GNSS gets a fix at boot and every 12 hours, and updates the position only if the node moved more than 200 m. The exact position goes over LTE and to authenticated mesh admins only. Mesh adverts carry the centre of a coarse grid cell (1 km by default), or nothing.
-- **Admin-only LTE telemetry.** A logged-in mesh admin who requests telemetry also gets LTE signal, modem state, time since the last check-in, failure count, a battery-low flag and the exact GPS fix on fixed channels 110 to 115. Guests and read-only logins get none of it, and a telemetry request never wakes the modem.
-- **Power saving** on by default, with the modem off between sessions and a battery cut-off for LTE work.
+- **Admin-only LTE telemetry.** A logged-in mesh admin who requests telemetry also gets LTE signal, modem state (Registered, Searching, No SIM, or Error), time since the last check-in, failure count, and the exact GPS fix on fixed channels 110 to 115. Channel 114 is still sent and is always 0 (the battery gate is gone). Guests and read-only logins get none of it, and a telemetry request does not send AT.
+- **Power.** Beta.1 uses stock MeshCore power behaviour. The powersaving preference defaults off. The BG77 is not powered down between check-ins and is not put into PSM, eDRX, or `AT+QSCLK`. `FORK_POWER_SAVING=1` only restores the old "powersaving on" default for the nRF. `FORK_MODEM_LIGHT_SLEEP=1` may send `AT+QSCLK=1` later; beta.1 leaves it at 0. `lte.minv` and `lte.ota.minv` are stored and ignored.
 
 Status: beta (`1.0.0-beta.1`). TLS certificate check is **on** by default. Signed OTA uses the built-in release public key and the rolling beta manifest. No OTA URL or pubkey has to be set before `lte update check`. There is no stable channel yet.
 
@@ -80,12 +80,12 @@ Use this on a phone, in Firefox or Safari, or on any computer where the [web fla
    set lte.enroll <your key>
    set lte.apn hologram
    set lte.mode periodic
-   set lte.interval 3600
+   set lte.interval 86400
    set lte.loc hidden
    reboot
    ```
 
-   - `lte.interval` is how often the repeater checks in, in seconds (60 to 604800).
+   - `lte.interval` is the heartbeat, in seconds (60 to 604800, default 86400 = 24 h). The modem stays registered. With `lte.push` on (the default), an update or check started from the portal arrives right away through the SIM.
    - `lte.loc` is optional: `hidden` (the default, keeps the location off the portal), `coarse` or `precise`.
    - The key is write-only. `get lte.enroll` only prints `set` or `(none)`.
    - `lte.url` and `lte.tls` can only be changed over USB serial, and you do not need either of them for this.
@@ -97,9 +97,10 @@ Everything is on the USB serial console, and also over the mesh for a logged-in 
 
 | Command | What it does |
 |---|---|
-| `lte status` | One-line state: mode, interval, modem, last check-in, failures, signal, battery |
+| `lte status` | One-line state, including `modem=Registered` (or Searching / No SIM / Error) and `power: stock (modem always on)` when it fits. USB serial also prints that power line |
 | `lte test` | Modem self-test (SIM, signal, network) |
 | `lte checkin` | Queue a check-in now |
+| `get` / `set lte.push` | UDP cloud-message listen while registered (default on). Serial or mesh admin. `lte.push.port` is 1024..65535, default 4010 |
 | `lte gps auto` | Run one auto-location fix now |
 | `get lte.gps.last` | Last fix (exact for serial and admin, coarse otherwise) |
 | `set lte.url`, `set lte.id`, `set lte.token`, `set lte.apn` | Server and SIM settings |

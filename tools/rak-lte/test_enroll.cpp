@@ -106,6 +106,22 @@ int main(int argc, char** argv) {
   expect("qgdcnt tight", lteParseQgdcnt("+QGDCNT:0,1", &tx, &rx) && tx == 0 && rx == 1);
   expect("qgdcnt bad", !lteParseQgdcnt("ERROR", &tx, &rx) && !lteParseQgdcnt("+QGDCNT: 1", &tx, &rx));
 
+  expect("clear none", lteEnrollClearValue("none"));
+  expect("clear dash", lteEnrollClearValue("-"));
+  expect("clear word", lteEnrollClearValue("clear"));
+  expect("clear empty", lteEnrollClearValue("") && lteEnrollClearValue(nullptr));
+  expect("clear not a key", !lteEnrollClearValue("abcdefghijklmnopqrst"));
+  expect("clear values are not keys", !lteEnrollKeyOk("none") && !lteEnrollKeyOk("-") && !lteEnrollKeyOk("clear") &&
+                                          !lteEnrollKeyOk("") && !lteEnrollKeyOk(nullptr));
+  expect("boot pending 10s", lteBootDelayMs(1) == 10000u);
+  expect("boot otherwise 60s", lteBootDelayMs(0) == 60000u);
+  expect("fast 0", lteEnrollFastDelayMs(0) == 30000u);
+  expect("fast 1", lteEnrollFastDelayMs(1) == 60000u);
+  expect("fast 2", lteEnrollFastDelayMs(2) == 120000u);
+  expect("fast 3", lteEnrollFastDelayMs(3) == 300000u);
+  expect("fast 4", lteEnrollFastDelayMs(4) == 300000u);
+  expect("fast later", lteEnrollFastDelayMs(9) == 300000u && lteEnrollFastDelayMs(250) == 300000u);
+
   if (gFail) {
     printf("FAIL test_enroll %d\n", gFail);
     return 1;

@@ -44,9 +44,13 @@ public:
   void begin();
   void poll();
 
+  // From Off: probe AT. An answer means the module is already on (no PWRKEY).
+  // No answer starts one off-then-on cycle. Ready is left Ready (a pulse would
+  // toggle a running BG77 off). Never stays off.
   bool startPowerOn();
-  void requestShutdown();
-  void forceOff();
+  // PWRKEY off pulse, 3 s gap, then the on pulse. Always ends by powering on.
+  // There is no public power-off-and-stay-off.
+  void startRecoverCycle();
 
   // 3V3_S / GNSS active-antenna bias on WB_IO2 (P1.02). Default LOW.
   void setGnssBias(bool on);
@@ -58,7 +62,17 @@ public:
   bool uartIsOn() const { return _uartOn; }
   bool gotRdy() const { return _readyUrc; }
 
+  // After AT+CFUN=1,1 (manual: <rst>=1 is valid only with <fun>=1, and
+  // AT+QSIMDET takes effect after a reboot). Wait for RDY again. A
+  // POWERED DOWN during this wait does not drop the UART or pulse PWRKEY.
+  void armRebootWait();
+  // Set the reboot flag without leaving WaitAt, so POWERED DOWN during
+  // AT+CFUN=1,1 is a reboot and not a full power-off. Call before startAt.
+  void expectReboot();
+
   bool startAt(const char* cmd, uint32_t timeoutMs);
+  // Write exactly n bytes, then CR. Does not scan for a NUL past n.
+  bool startAtN(const char* cmd, size_t n, uint32_t timeoutMs);
   // Like startAt, but an early OK does not finish the command. Completion is the
   // first line containing urcPrefix (QHTTPREADFILE / QHTTPGET URCs arrive after OK).
   bool startAtUrc(const char* cmd, uint32_t timeoutMs, const char* urcPrefix);
@@ -82,6 +96,11 @@ public:
   Status takeStatus();
   const char* response() const { return _rx; }
 
+  // +QIURC / +QIOPEN / +CEREG lines seen while idle or during an AT command.
+  // Direct-push bytes after a recv length are dropped, not stored as a line.
+  // Returns true when dst got text. Clears the side buffer.
+  bool takeIdleUrc(char* dst, size_t cap);
+
   bool takeRiWake();
   void enableRiWake(bool on);
   static bool riPinConfigured();
@@ -92,14 +111,15 @@ public:
 private:
   enum class St : uint8_t {
     Off,
+    Probe,  // UART up, AT sent, no PWRKEY yet
+    OffGap, // hold PWRKEY low until 3 s after the last power-off, then on pulse
     PulseOn,
     WaitRdy,
+    Settle,
     Ready,
     WaitAt,
     DrainData,
-    DrainThenOff,
-    QpowdWait,
-    PulseOff,
+    PulseOff, // recover only: off pulse, then OffGap, then on pulse
     Capture
   };
 
@@ -109,7 +129,9 @@ private:
   Status _status = Status::None;
   uint32_t _t0 = 0;
   uint32_t _deadline = 0;
+  uint32_t _offMs = 0; // 0 = not powered off this boot; else millis at Off
   bool _readyUrc = false;
+  bool _rebootWait = false;
   bool _uartOn = false;
   bool _gnssOn = false;
 
@@ -117,6 +139,11 @@ private:
   uint16_t _rxLen = 0;
   uint16_t _lineStart = 0;
   char _urc[24];
+  // Idle cloud-message notes. Separate from _rx so the next AT can clear
+  // the command buffer without losing a URC that arrived between commands.
+  char _idle[480];
+  uint16_t _idleN = 0;
+  uint16_t _rawLeft = 0;
 
   uint8_t* _capDst = nullptr;
   uint16_t _capCap = 0;
@@ -130,13 +157,15 @@ private:
   uint16_t _capTailN = 0;
 
   void clearRx();
+  void beginPulse(uint32_t now);
+  void noteIdleLine(const char* line);
+  void consumeIdle();
   void feed();
   void feedCapture();
   void capByte(uint8_t c);
   void finishCapture(bool ok);
   void handleLine(const char* line);
   void finish(Status s);
-  void sendQpowd();
 };
 
 #endif

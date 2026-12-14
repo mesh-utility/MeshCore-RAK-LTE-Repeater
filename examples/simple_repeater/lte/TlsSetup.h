@@ -48,6 +48,9 @@ bool tlsParseQflstSize(const char* resp, uint32_t* size);
 // AT+QFUPL="UFS:cacert.pem",<len>,60
 bool tlsCaUploadCmd(char* out, size_t cap, uint32_t len);
 
+// AT+CCLK="yy/MM/dd,hh:mm:ss+00" for a UTC epoch in 2025..2099. False otherwise.
+bool tlsCclkSetCmd(char* out, size_t cap, uint32_t epoch);
+
 enum TlsSend : uint8_t { TLS_SEND_AT = 0, TLS_SEND_PEM = 1, TLS_SEND_DONE = 2 };
 
 enum TlsRes : uint8_t { TLS_RES_OK = 0, TLS_RES_CONNECT = 1, TLS_RES_ERR = 2 };
@@ -56,6 +59,10 @@ enum TlsRes : uint8_t { TLS_RES_OK = 0, TLS_RES_CONNECT = 1, TLS_RES_ERR = 2 };
 // verify false skips the clock and the CA file and programs seclevel 0.
 // cfgMatch is true when /lte.cfg already records this bundle's length and xor16.
 // A QFLST size match plus cfgMatch skips the upload.
+// A good first QLTS or CCLK skips the rescue. If both years are under 2025:
+// a mesh epoch (tlsDriveSetMeshEpoch) is written with AT+CCLK and re-read;
+// otherwise AT+QNTP runs, then QLTS/CCLK are read again. Only then "tls: no valid time".
+// urc and at_ms describe the command tlsDriveNext just built (empty urc = plain AT).
 struct TlsDrive {
   uint8_t ph;
   uint8_t ssl_i;
@@ -69,9 +76,15 @@ struct TlsDrive {
   TlsSend send;
   char err[40];
   char cmd[96];
+  uint32_t mesh_epoch;
+  int at_ms;
+  char urc[12];
 };
 
 void tlsDriveInit(TlsDrive* d, bool verify, bool cfgMatch);
+// Stores epoch only when tlsCclkSetCmd accepts it. Otherwise mesh_epoch stays 0
+// and the drive uses NTP instead of a modem clock write.
+void tlsDriveSetMeshEpoch(TlsDrive* d, uint32_t epoch);
 // Fills send/cmd. False when failed or done (check failed and send).
 bool tlsDriveNext(TlsDrive* d);
 // Feed the modem result of the command tlsDriveNext just produced.

@@ -23,12 +23,12 @@ Use this on a phone, in Firefox or Safari, or on any computer where the [web fla
    set lte.enroll <your key>
    set lte.apn hologram
    set lte.mode periodic
-   set lte.interval 3600
+   set lte.interval 86400
    set lte.loc hidden
    reboot
    ```
 
-   - `lte.interval` is how often the repeater checks in, in seconds (60 to 604800).
+   - `lte.interval` is the heartbeat, in seconds (60 to 604800, default 86400 = 24 h). The modem stays on. With `lte.push` on, a portal update or check reaches the repeater right away through the SIM.
    - `lte.loc` is optional: `hidden` (the default, keeps the location off the portal), `coarse` or `precise`.
    - The key is write-only. `get lte.enroll` only prints `set` or `(none)`.
    - `lte.url` and `lte.tls` can only be changed over USB serial, and you do not need either of them for this.
@@ -36,7 +36,11 @@ Use this on a phone, in Firefox or Safari, or on any computer where the [web fla
 
 ## Power
 
-The LTE env adds `-D NRF52_POWER_MANAGEMENT` (RAK4631 already has `PWRMGT_*`, the 3300 mV boot lock, LPCOMP wake, and `RAK4631Board::initiateShutdown`) and `-D POWERSAVING_DEFAULT_ON`.
+The LTE env adds `-D NRF52_POWER_MANAGEMENT` (RAK4631 already has `PWRMGT_*`, the 3300 mV boot lock, LPCOMP wake, and `RAK4631Board::initiateShutdown`), `-D FORK_POWER_SAVING=0`, and `-D FORK_MODEM_LIGHT_SLEEP=0`.
+
+Beta.1 runs with stock MeshCore power behaviour. The BG77 stays powered, at `AT+CFUN=1`, awake, and registered between check-ins (about 20 mA idle). There is no `AT+QPOWD`, no PWRKEY stay-off, no `AT+QSCLK`, no PSM (`AT+CPSMS=0`), no eDRX (`AT+CEDRXS=0`), and no `AT+CFUN=0` or `AT+CFUN=4`. `lte.minv` and `lte.ota.minv` are still stored for old configs and do not gate check-ins, GPS, or OTA. PSM, eDRX, and sleep come in a later release.
+
+`FORK_POWER_SAVING=1` compiles the old fork default that turns the stock `powersaving` preference on before prefs load. It does not power the modem off. `FORK_MODEM_LIGHT_SLEEP=1` may send `AT+QSCLK=1` after `CEREG` 1 or 5 (RI on P0.24, DTR high on P0.25). Beta.1 leaves that flag at 0 and does not send `AT+QSCLK` at all. `lte off` is an alias of `lte modem reset` and answers `OK - lte off is modem reset`. `lte abort` cancels the session only. `lte.mode off` stops the check-in timer and leaves the modem up.
 
 | Command | Reply |
 | --- | --- |
@@ -44,11 +48,11 @@ The LTE env adds `-D NRF52_POWER_MANAGEMENT` (RAK4631 already has `PWRMGT_*`, th
 | `get pwrmgt.source` | `> external` when VBUS is present, otherwise `> battery` |
 | `get pwrmgt.bootmv` | `> <n> mV` (the boot ADC sample; boot lock is 3300 mV) |
 
-Powersaving defaults on in the `MyMesh` constructor, before prefs load, so a saved `pwr_sav_en` still wins. With powersaving on, `board.sleep()` runs only when the mesh has nothing outbound and `lteCheckinActive()` is false. That is false in periodic idle with the modem off. It is true during a check-in's AT and HTTP. OTA counts as active only while a job is running (`lteOtaBusy()`). The modem-on hold after a serial `lte ufs put` also stays awake, because the BG77 is still up.
+The stock `powersaving` preference defaults off, matching MeshCore v1.19. A saved `pwr_sav_en` still wins. With the preference on, `board.sleep()` runs only when the mesh has nothing outbound and `lteCheckinActive()` is false. That is false during a check-in's AT and HTTP, and during an OTA job or the modem-on hold after `lte ufs put`. It is true in periodic idle. Idle no longer means the modem is off: the BG77 stays registered. LTE itself never sleeps the MCU. The radio stays on stock RX (this tree has no RX duty-cycle).
 
-Between check-ins the BG77 is powered down (`AT+QPOWD`) and the nRF can sleep. Nothing holds the modem registered or polls the server: commands are fetched only at check-in. The BG77 ring pin (RI) helpers are kept for a later push wake, but nothing uses them on a schedule.
+Commands are fetched only at check-in. Nothing polls the server. The BG77 ring pin (RI) helpers stay compiled for a later push wake. With `FORK_MODEM_LIGHT_SLEEP=0` they are not armed on a schedule and `AT+QSCLK` is not sent.
 
-`initiateShutdown` (boot lock, low battery, or user power-off) calls `lteCheckinShutdownModem()` before the existing LoRa power-off and `SYSTEMOFF`. If the driver says the modem is on, it sends `AT+QPOWD=1` and waits up to 3 s for `POWERED DOWN`. If that does not confirm power-down, it runs the BG77Modem PWRKEY off pulse on WIS_PWRKEY (WB_IO1 / P0.17, high for 1000 ms, then low). A modem the driver already considers off is not pulsed: a high pulse would turn the BG77 back on. Then WB_IO2 / P1.02 (3V3_S) is driven low.
+`initiateShutdown` (boot lock, low battery, or user power-off of the board) calls `lteCheckinShutdownModem()` before the existing LoRa power-off and `SYSTEMOFF`. That hook drives WB_IO2 / P1.02 (3V3_S) low and does not send `AT+QPOWD` or pulse PWRKEY. The next boot probes `AT` before any on-pulse, so a module that is still powered is not toggled off. GNSS bias is high only during an `lte gps` run.
 
 ---
 
@@ -89,14 +93,14 @@ advert
 
 Optional: `set lat` / `set lon`, `set tx <dbm>`. Region table (`region …`) is in this fork and is not required to repeat.
 
-### 3. LTE with no SIM (expected tonight)
+### 3. LTE with no SIM
 
 Boot (USB serial) includes:
 
 ```
 lte: check-in armed
 lte: TLS verify
-lte: not configured (set lte.enroll, or lte.id and lte.token); modem stays off
+lte: not configured (set lte.enroll, or lte.id and lte.token); modem stays on
 ```
 
 The periodic check-in **does not power the modem** until the node is enrolled or `lte.id` and `lte.token` are both real (not `device-id` / `REPLACE_WITH_DEVICE_KEY`). The built-in URL is `https://lte-portal.mesh-utility.org`. A stored URL is kept. An empty URL, or one that still contains `worker.example`, is replaced in RAM at load and written on the next save. `set lte.url` is USB serial only.
@@ -133,9 +137,21 @@ OK
 …
 > AT+GSN
 <15-digit IMEI>
+> AT+CFUN=1
+OK
+> AT+QSIMDET?
++QSIMDET: 1,0
+> AT+QSIMSTAT?
++QSIMSTAT: 0,0
 > AT+CPIN?
 +CME ERROR: 10
-SIM missing (expected tonight)
+SIM not detected (CPIN not inserted, CME 10): reseat the SIM and check it is a nano-SIM seated the right way up (check the RAK5860 SIM slot)
+> AT+QINISTAT
+…
+> AT+QCCID
+…
+> AT+CEREG?
+…
 > AT+CSQ
 …
 > AT+QCSQ
@@ -148,11 +164,11 @@ SIM missing (expected tonight)
 …
 > AT+CFUN?
 …
-lte: modem off
+lte: modem stays on
 lte test: PASS AT=yes IMEI=<imei> FW=<rev>
 ```
 
-If there is no `RDY` within ~25 s the firmware still tries `AT` (`lte: no RDY (trying AT)`). If the modem never answers: `lte test: FAIL AT=no …` and `lte last` shows `test: FAIL AT=no`. If shutdown needed the PWRKEY off pulse: `lte: modem off (forced)`. On success, `lte last` is `test: PASS IMEI=<imei> FW=<rev>` plus one entry per step.
+If there is no `RDY` within ~25 s the firmware still tries `AT` (`lte: no RDY (trying AT)`). If the modem never answers: `lte test: FAIL AT=no …` and `lte last` shows `test: FAIL AT=no`. The modem is not left off: one PWRKEY recover cycle runs, then a power-on retry every 60 s, and `modem` reads `Error` until that succeeds. On success, `lte last` is `test: PASS IMEI=<imei> FW=<rev>` plus one entry per step, and the serial log says `lte: modem stays on`.
 
 Optional RF scan (needs LTE antenna; can take minutes; no-SIM may error — print whatever comes back):
 
@@ -172,14 +188,15 @@ Reply: `OK started (up to 5 min) - read: lte last`. After the modem is up the fi
 lte abort
 ```
 
-Raw AT (modem stays on 120 s idle, then powers off). `lte off` powers off immediately.
+Raw AT. The idle timer (default 600 s) ends the bench and leaves the modem on. `lte off` is an alias of `lte modem reset`. `lte at` and `lte at!` send the typed AT string as-is, including commas and quotes. After each power-up the firmware polls `AT+CPIN?` (and `AT+QINISTAT`) before the first SIM command, unless the command is `AT`, `ATI`, `AT+CGMR`, or `AT+GSN` / `AT+CGSN`. A hot check-in also starts at that SIM probe, then `CEREG`, then PDP, before TLS. `lte last` reports `SIM ready after N.N s` or the SIM state if that wait ends. `lte modem reset` sends `AT+CFUN=1,1` and falls back to a PWRKEY cycle that ends with the modem on. It is USB serial or mesh admin only.
 
 ```
 lte at AT
 lte at ATI
-lte at! 30 AT+CSQ
+lte at! 30 AT+CFUN=1,1
 lte timeout 10
-lte idle 120
+lte idle 600
+lte modem reset
 lte off
 ```
 
@@ -188,11 +205,11 @@ When you have a Hologram SIM, enroll is the usual path. The key is write-only (U
 ```
 set lte.enroll <portal-enroll-key>
 set lte.apn hologram
-set lte.interval 3600
+set lte.interval 86400
 lte checkin
 ```
 
-The next check-in reads `AT+QCCID`, then `POST /enroll` with `X-Enroll-Key`. On HTTP 200 with a valid `id` and 43-character token, those are written to `/lte.cfg`, read back, and only then is the enroll key cleared. The same session continues with a normal status check-in. A 404 backs off for at least one hour. The key and the token are not logged (the success line shows the id and the last 4 characters of the token).
+The next check-in reads `AT+QCCID` as soon as the SIM is READY (and again before the HTTPS body), then `POST /enroll` with `X-Enroll-Key`. On HTTP 200 with a valid `id` and 43-character token, those are written to `/lte.cfg`, read back, and only then is the enroll key cleared. The same session continues with a normal status check-in. A 404 backs off for at least one hour. The key and the token are not logged (the success line shows the id and the last 4 characters of the token).
 
 Hand-set credentials still work, over USB serial for the URL:
 
@@ -209,9 +226,9 @@ set lte.token <ingest-key>
 - `advert` succeeds and a phone/companion on 910.525 / 62.5 / SF7 / CR5 hears it.
 - `neighbors` lists nearby nodes after they advert.
 - LoRa still repeats while `lte test` / `lte gps` is running.
-- With no token configured, `lte status` shows `configured: no` and the modem stays off.
+- With no token configured, `lte status` shows `configured: no`. The modem still powers on and registers. Check-ins wait until an enroll key or id and token are set.
 
-### Remaining risks (tonight)
+### Remaining risks
 
 - **Clock.** HTTPS fails closed with `tls: no valid time` until the network clock reads a year of 2025 or later. A bench with no SIM never gets that far.
 - PWRKEY / UART / IO2 are documented; RI polarity and WIS_DISABLE function are not continuity-checked.
@@ -226,18 +243,18 @@ set lte.token <ingest-key>
 
 | Item | Value |
 | --- | --- |
-| Mode | `periodic` (modem off between check-ins) |
-| Interval | 3600 s (CLI `set lte.interval`, 60–604800) |
+| Mode | `periodic` (check-in timer only; modem stays registered). `off` stops check-ins and does not power the modem down |
+| Interval | 86400 s, a 24 h heartbeat (CLI `set lte.interval`, 60–604800). The modem stays registered. Portal update and check commands arrive immediately through the SIM when `lte.push` is on |
 | APN | `hologram` |
 | URL | `https://lte-portal.mesh-utility.org` when none is stored. USB serial may override |
-| id / token | placeholders until enroll or a manual set. Not configured → modem stays off |
+| id / token | placeholders until enroll or a manual set. Not configured → no check-in; modem stays on |
 | Enroll key | empty. `set lte.enroll <key>` (20..64 of `A-Za-z0-9_-`). Omitted from the file when empty |
 | Location policy | `lte.loc` `hidden` (also `coarse`, `precise`) |
-| Low-battery skip | `lte.minv` 3400 mV (check-in and every GPS run) |
+| Low-battery skip | removed. `lte.minv` 3400 mV is stored and ignored |
 | GPS auto-location | on, interval 12 h, move 200 m, mesh coarse, grid 1000 m. Boot 300 s, periodic 120 s |
-| Failure backoff | 5 min, 10, 20, 40 … cap at interval; reset on success. Enroll 404 / bad body: at least 1 h |
-| Per-attempt cap | 180 s check-in, then `AT+QPOWD` / `POWERED DOWN`, else PWRKEY off pulse |
-| Commands | full check-in `GET /api/dev/<id>/commands?src=checkin`. Text messaging is not implemented |
+| Failure backoff | 5 min, 10, 20, 40 … cap at min(interval, 1 h); reset on success. A 24 h heartbeat does not stretch this to a day. Enroll 404 / bad body: 1 h. SIM missing / not ready / PIN / PUK / failure: 30 s, 60 s, 2 min, then every 5 min for the first hour after boot or an `lte.*` change, then the normal ladder. The modem stays on between those retries. A SIM failure does not clear the enroll key or the token |
+| Per-attempt cap | 180 s check-in, then the modem stays on (Ready, or a power-on retry every 60 s) |
+| Commands | full check-in `GET /api/dev/<id>/commands?src=checkin`. Text messaging is not implemented. With `lte.push` on, a Hologram cloud message on UDP 4010 runs that check-in now |
 | TLS | `lte.tls verify` (default). `off` is USB serial only |
 
 ---
@@ -249,21 +266,23 @@ Works on USB serial and remote admin (`MyMesh::handleCommand`). Every reply is o
 | Command | Effect |
 | --- | --- |
 | `lte` / `lte help` / `lte help 2` / `lte help 3` | Short command pages (serial also prints the full list). Page 3 is OTA and UFS |
-| `lte status` | One line: `mode=… int=… cfg=… modem=… run=… last=… fails=… csq=… batt=… tls=verify` (or `tls=off`). `cfg` is `yes`, `enr` (enroll key set, no token yet), or `no`. `run` is `-`, `test`, `gps`, `at`, `checkin`, `ota`, `hold`, or `shutdown` |
+| `lte status` | One line: `mode=… int=… cfg=… modem=… run=… enroll=… last=… fails=… next=… csq=… sim=… cme=… icc=… reg=…`, plus `power: stock (modem always on)` when it fits in 159 characters. `modem` is `Registered`, `Searching`, `No SIM`, or `Error`. `icc` is the last 4 digits of the ICCID. `cfg` is `yes`, `enr`, or `no`. `run` is `-`, `test`, `gps`, `at`, `reset`, `reg`, `checkin`, `push`, `ota`, or `hold`. `push=udp:<port>,up` or `push=off` is added when the line still fits. USB serial also prints the long dump, including the power line (full ICCID, battery, TLS, RSRP/RSRQ, operator, QSIMSTAT/QSIMDET). The line does not send AT |
 | `lte test` / `lte test scan` | Non-blocking self-test; scan adds `AT+COPS=?` (~180 s). Reply `OK started - read result: lte last` |
-| `lte gps` | GNSS bench poll up to 5 min; IO2 high then low. Any fix. Reply `OK started (up to 5 min) - read: lte last` |
+| `lte gps` | GNSS fix up to 5 min; IO2 high then low. Any fix. Reply `OK started (up to 5 min) - read: lte last` |
 | `lte gps auto` | One auto-location run now (300 s, HDOP≤5 and sats≥4, same apply rules as periodic). Reply `OK started (up to 5 min) - read: lte last` |
-| `lte at <cmd>` | Raw AT; 10 s timeout; idle 120 s then off. Reply `OK sent - read: lte last` |
-| `lte at! <sec> <cmd>` | Same, timeout 1–180 s |
+| `lte at <cmd>` | Raw AT; 10 s timeout; idle 600 s then off. The typed bytes, including commas and quotes, are what the modem receives. Reply `OK sent - read: lte last`. Once per power-up, a SIM-touching command waits for CPIN (up to 20 s) first. `AT`, `ATI`, `AT+CGMR`, `AT+GSN`, and `AT+CGSN` skip that wait |
+| `lte at! <sec> <cmd>` | Same, timeout 1–180 s. `lte at! 30 AT+CFUN=1,1` sends `AT+CFUN=1,1` |
+| `lte modem reset` | `AT+CFUN=1,1`, wait up to 30 s for `RDY` or an AT answer, then one PWRKEY off-then-on cycle that always ends powered on. Reply `OK` immediately. Result is `lte last`. Clears the SIM-probe cache and keeps the last ICCID. Then CEREG is checked again. USB serial or mesh admin. Refused while OTA is busy and refused for a dashboard job. `lte off` is this command and replies `OK - lte off is modem reset` |
 | `lte timeout <sec>` | Default AT timeout |
-| `lte idle <sec>` | AT-session idle 10–600 s |
-| `lte off` / `lte abort` | Power off now / stop test or check-in and power off (`gps: aborted` in `lte last`) |
+| `lte idle <sec>` | Idle AT session 10–600 s (default 600). The session ends. The modem stays on. `lte last` records `modem stays on: idle timeout N s; AT session ended` |
+| `lte off` / `lte abort` | `lte off` is `lte modem reset` (`OK - lte off is modem reset`). `lte abort` stops the session and leaves the modem on (`gps: aborted` in `lte last`) |
 | `lte checkin` | Queue HTTPS check-in (refused if mode is off, not configured and not waiting to enroll, or busy) |
 | `lte last [n]` | Page n of the last test / gps / at / user check-in (RAM only, 2048-byte body) |
 | `lte ver` | `MeshCore RAK LTE Repeater 1.0.0-beta.1 seq <n> build <id> board RAK_4631_repeater_lte ota=1` |
 | `get lte` / `get lte.*` / `set lte.*` | Prefs in `/lte.cfg`. The token is never echoed |
 | `get/set lte.enroll` | Write-only enroll key, 20..64 of `A-Za-z0-9_-`. Empty clears it. `get` is `set` or `(none)`. USB serial or mesh admin. A dashboard job is `Err - not allowed remotely`. The value is never printed |
 | `get/set lte.loc` | `hidden` (default), `coarse`, or `precise`. Input aliases `none` = `hidden`, `exact` = `precise`. Stored and printed as the canonical word. USB serial or mesh admin. Not a dashboard job |
+| `lte simdet` / `get/set lte.simdet` | `auto` (default), `on`, or `off`. `auto`: if `AT+CPIN?` says not inserted and `AT+QSIMDET?` enable is 1, write `AT+QSIMDET=0,0` once per boot and reboot the modem with `AT+CFUN=1,1`. `off`: clear detection before trusting CPIN. `on`: never write. USB serial or mesh admin. A dashboard job is refused. `Err - auto\|on\|off` |
 | `get/set lte.tls` | `verify` (default) or `off`. Setting it is USB serial only (`Err - serial only` from mesh admin and from a dashboard `cli` job). `off` skips the clock check and the CA file and uses `seclevel` 0 |
 | `get/set lte.gps` | `on` or `off`, default on. Independent of `lte.mode` |
 | `get/set lte.gps.interval` | Hours 0..168, default 12. `0` = boot fix only |
@@ -274,7 +293,7 @@ Works on USB serial and remote admin (`MyMesh::handleCommand`). Every reply is o
 | `get/set lte.clock.auto` | `on` or `off`, default on. GNSS fix / network time sets the mesh clock (the RAK4631 has no RTC battery). See the prefs table |
 | `set lte.ota.url <https>` / `get lte.ota.url` | Manifest URL, max 255 characters. Empty or `-` clears the override and returns to the channel default. `get` prints `(default) <url>` when unset, or the override. An override longer than 159 characters replies `url <n> chars` (USB serial also prints the full URL). `Err - https only` otherwise |
 | `set lte.ota.channel beta\|stable` / `get` | Which rolling manifest to use when `lte.ota.url` is empty. Default `beta`. `stable` is the same path with tag `stable`. An explicit URL wins over the channel. `Err - beta\|stable` |
-| `set lte.ota.minv <mV>` / `get lte.ota.minv` | OTA battery gate, default 3900, range 3300..4300 (`Err - 3300..4300`) |
+| `set lte.ota.minv <mV>` / `get lte.ota.minv` | Stored, ignored. Default 3900, range 3300..4300 (`Err - 3300..4300`) |
 | `set lte.ota.pubkey <64 hex>` / `get lte.ota.pubkey` | Ed25519 key. The built-in release public key is used until an override is stored in `/lte.cfg` as `ota_pub`. `set lte.ota.pubkey -` or `default` clears the override. `set lte.ota.pubkey none` is refused (`Err - key required`) and does not disable verification. `get` prints `default ed25519 2f25da45...` or `override ed25519 <8 hex>...`. Bad length: `Err - 64 hex chars` |
 | `set lte.ota.auto on\|off` / `get lte.ota.auto` | Auto-update, default `off`. When on, a due check piggybacks on the next successful check-in. It does not power the modem by itself |
 | `set lte.ota.check <1..720>` / `get lte.ota.check` | Hours between auto checks, default 24. `Err - 1..720`. Saved as `ota_check`. An old `/lte.cfg` line `ota_auto_h` still loads into this value (if both lines exist, the later one wins). `get`/`set lte.ota.auto.hours` is the old name for the same value |
@@ -295,16 +314,17 @@ Admin text over the mesh, and a dashboard `cli` job, both get a single-line repl
 
 | Command | Reply |
 | --- | --- |
-| `lte` / `lte help` | `lte: status test[ scan] gps[ auto] at <c> at! <s> <c> off abort checkin last [n] ver help 2\|3` |
+| `lte` / `lte help` | `lte: status test[ scan] gps[ auto] at <c> at! <s> <c> reset off abort checkin unenroll last [n] ver help 2\|3` |
 | `lte help 3` | `update check\|start[ force]\|status\|auto\|abort\|clear\|local [sha] [name] \| ufs put\|ls\|rm \| ota.url channel minv pubkey check auto` |
-| `lte help 2` | `set/get lte.url id token enroll loc apn interval minv mode tls gps[.int .move .mesh .grid .last] \| timeout <s> \| idle <s>` |
-| `lte status` | `mode=periodic int=3600 cfg=no modem=off run=- last=none fails=0 csq=99 batt=4012mV tls=verify` (`cfg` is `yes`, `enr`, or `no`. `run` is `-`, `test`, `gps`, `at`, `checkin`, `ota`, `hold`, or `shutdown`) |
+| `lte help 2` | `set/get lte.url id token enroll loc apn interval minv mode tls gps* push clock timeout idle simdet` |
+| `lte status` | `mode=periodic int=86400 cfg=no modem=Searching run=- enroll=none last=none fails=0 next=-1 csq=99 sim=unk cme=- icc=- reg=-` (`modem` is `Registered`, `Searching`, `No SIM`, or `Error`. `icc` is the last 4; `sim` is `rdy`, `miss`, `pin`, `puk`, `nry`, `err`, or `unk`. When the line still fits in 159 characters it also ends with the power phrase `power: stock (modem always on)`, `push=udp:4010,up` or `push=off`, and with `ago=`, `sf=`, and `flap=` after a flap. USB serial always prints the power line and the push line) |
 | `get lte.ota.pubkey` | `default ed25519 2f25da45...` or `override ed25519` plus the first 8 hex digits and `...`. The full key is never in a reply |
 | `get lte.ota.url` | `(default) https://github.com/mesh-utility/MeshCore-RAK-LTE-Repeater/releases/download/beta/rak-lte.manifest` until an override is set. Channel `stable` swaps `beta` for `stable` in that path |
 | `lte test` / `lte test scan` | `OK started - read result: lte last`, or `Err - lte busy` |
 | `lte gps` | `OK started (up to 5 min) - read: lte last` |
-| `lte gps auto` | `OK started (up to 5 min) - read: lte last`, or `Err - lte busy` / `Err - low battery` |
-| `lte at <c>` / `lte at! <s> <c>` | `OK sent - read: lte last` (also when an AT session is already open) |
+| `lte gps auto` | `OK started (up to 5 min) - read: lte last`, or `Err - lte busy` |
+| `lte at <c>` / `lte at! <s> <c>` | `OK sent - read: lte last` (also when an AT session is already open). The SIM-ready line is in `lte last` |
+| `lte modem reset` | Mesh admin: `OK`. Dashboard and any other remote sender: `Err - not allowed remotely`. OTA busy: `Err - ota busy` |
 | `lte off` / `lte abort` / `lte checkin` / `lte timeout` / `lte idle` | Short `OK` or the same error as on USB |
 | unknown `lte …` | `Err - unknown, try: lte help` |
 | `lte last` / `lte last <n>` | `[n/m]` plus 140 characters of `head \| body` (reply at most 159). Nothing yet: `(no result yet)`. Bad page: `Err - page 1..m` |
@@ -337,9 +357,9 @@ Commands fetched by check-in (`?src=checkin`) are matched exactly, before the ca
 | `reboot` | |
 | `locate`, `gps`, `loc` | exact. `Locate` and ` locate` refused |
 
-Refused from the dashboard, including when typed as `cli set ...`: `lte.url`, `lte.ota.url`, `lte.ota.pubkey`, `lte.ota.channel`, `lte.tls`, `lte.enroll`, `lte.id`, `lte.token` (no remote token rotation), `lte.loc`, `lte.mode`, `poweroff` / `shutdown`, any non-lte `cli` command, `lte update local`, `lte update start force`, and anything else. `lte.ota.auto` and `lte.ota.check` stay settable. USB serial can still set the refused keys (mesh admin can too, except `lte.url` and `lte.tls`, which are serial only).
+Refused from the dashboard, including when typed as `cli set ...`: `lte.url`, `lte.ota.url`, `lte.ota.pubkey`, `lte.ota.channel`, `lte.tls`, `lte.enroll`, `lte.simdet` / `lte simdet`, `lte.id`, `lte.token` (no remote token rotation), `lte.loc`, `lte.mode`, `lte.push` / `lte.push.port`, `poweroff` / `shutdown`, any non-lte `cli` command, `lte update local`, `lte update start force`, and anything else. `lte.ota.auto` and `lte.ota.check` stay settable. USB serial can still set the refused keys (mesh admin can too, except `lte.url` and `lte.tls`, which are serial only).
 
-The allowlist is `remoteCmdAllowed` in `examples/simple_repeater/lte/RemoteCmd.cpp`. Setters also refuse a dashboard job on their own (`gWorkerCli` or `remote && !adminAuth`), so a command that skipped the allowlist still cannot change the URL, the enroll key, the poll interval, the location policy, the device id, the mode, or the OTA URL, channel, or public key.
+The allowlist is `remoteCmdAllowed` in `examples/simple_repeater/lte/RemoteCmd.cpp`. Setters also refuse a dashboard job on their own (`gWorkerCli` or `remote && !adminAuth`), so a command that skipped the allowlist still cannot change the URL, the enroll key, the SIM-detect pref, the location policy, the device id, the mode, or the OTA URL, channel, or public key.
 
 `lte last` is RAM only (lost on reboot). The head is one line; the body is 2048 bytes, entries separated by ` | `. It records `lte test` (one entry per AT step), `lte gps` (searching / fix / no fix / QGPS failure, 5 min), the latest `lte at` reply, and a user `lte checkin` (`checkin: ok` or `checkin: FAIL …`). Periodic check-ins do not overwrite it. `lte abort` sets `<kind>: aborted`. The copy stored for the mesh is coarse: a GPS fix head uses the cell center, and a raw `+QGPSLOC` line is replaced with `+QGPSLOC: (exact position is serial/LTE only)`. USB serial, a dashboard `cli` job, and an authenticated mesh admin read a separate exact copy. Guests and read-only never see it. Adverts stay on the coarse grid (or off).
 
@@ -362,10 +382,11 @@ Who may set: **S** USB serial, **A** authenticated mesh admin, **D** dashboard `
 | `lte.token` | `get lte.token` / `set lte.token <token>` | Serial and mesh admin: 1..80, no space, `"`, or CR. Refused from the portal (dashboard) with `Err - not allowed remotely`; there is no remote token rotation. `get` is `(none)`, `set`, or `set ...` plus the last 4 when the token is at least 12 characters. The placeholder `REPLACE_WITH_DEVICE_KEY` shows as `(none)`. `Err - bad token` | placeholder, shown as `(none)` | y (`token`) | S, A, D |
 | `lte.enroll` | `get lte.enroll` / `set lte.enroll [key]` | 20..64 of `[A-Za-z0-9_-]`, or empty to clear. `get` is `set` or `(none)`. The key is never printed. Dashboard: `Err - not allowed remotely` | empty | y (`enroll`, omitted when empty) | S, A |
 | `lte.loc` | `get lte.loc` / `set lte.loc <policy>` | `hidden`, `coarse`, `precise`. `none` and `exact` are accepted and stored as `hidden` and `precise`. `Err - hidden\|coarse\|precise`. Dashboard: `Err - not allowed remotely` | `hidden` | y (`loc`) | S, A |
+| `lte.simdet` | `lte simdet [auto\|on\|off]` / `get lte.simdet` / `set lte.simdet auto\|on\|off` | `auto` (default) clears hot-plug detect once per boot when CPIN says not inserted and detect is enabled, then `AT+CFUN=1,1`. `off` clears it before the first CPIN. `on` never writes. `Err - auto\|on\|off`. Dashboard: `Err - not allowed remotely` | `auto` | y (`simdet`) | S, A |
 | `lte.apn` | `get lte.apn` / `set lte.apn [apn]` | No `"`. Empty is allowed and `get` prints `(empty)`. `Err - bad apn` | `hologram` | y (`apn`) | S, A, D |
-| `lte.interval` | `get lte.interval` / `set lte.interval <sec>` | 60..604800 seconds. `Err - 60..604800` | `3600` | y (`interval`) | S, A, D |
-| `lte.minv` | `get lte.minv` / `set lte.minv <mV>` | 3000..4300, check-in and GPS gate. `Err - 3000..4300` | `3400` | y (`minv`) | S, A, D |
-| `lte.mode` | `get lte.mode` / `set lte.mode <mode>` | `off` or `periodic`. Other text, including a typed `sms`: `Err - off\|periodic`. An old file with `mode=sms` loads as `periodic`. A dashboard job is `Err - not allowed remotely` | `periodic` | y (`mode`) | S, A |
+| `lte.interval` | `get lte.interval` / `set lte.interval <sec>` | 60..604800 seconds. The heartbeat. `Err - 60..604800` | `86400` (24 h) | y (`interval`) | S, A, D |
+| `lte.minv` | `get lte.minv` / `set lte.minv <mV>` | 3000..4300, stored and ignored (no battery gate). `Err - 3000..4300` | `3400` | y (`minv`) | S, A, D |
+| `lte.mode` | `get lte.mode` / `set lte.mode <mode>` | `off` or `periodic`. Periodic is the heartbeat. The modem stays on. Other text, including a typed `sms`: `Err - off\|periodic`. An old file with `mode=sms` loads as `periodic`. A dashboard job is `Err - not allowed remotely` | `periodic` | y (`mode`) | S, A |
 | `lte.tls` | `get lte.tls` / `set lte.tls verify\|off` | Exactly `verify` or `off`. `Err - verify\|off`. Any remote set, including back to `verify`, is `Err - serial only` | `verify` | y (`tls`) | S |
 | `lte.gps` | `get lte.gps` / `set lte.gps on\|off` | `Err - on\|off` | `on` | y (`gps`) | S, A, D |
 | `lte.gps.interval` | `get lte.gps.interval` / `set lte.gps.interval <hours>` | 0..168. `0` is a boot fix only. `Err - 0..168` | `12` | y (`gps_int`) | S, A, D |
@@ -375,10 +396,12 @@ Who may set: **S** USB serial, **A** authenticated mesh admin, **D** dashboard `
 | `lte.gps.last` | `get lte.gps.last` / `set lte.gps.last -` | `get` is the RAM summary, or `(none)`. Exact text for S, D, and A. `set -` clears that RAM summary only. Any other value is `Err - read only`. `fix_lat` / `fix_lon` stay | `(none)` | n | S, A, D |
 | `lte.clock.auto` | `get lte.clock.auto` / `set lte.clock.auto on\|off` | `Err - on\|off`. `on`: a modem GNSS fix (any 2D/3D `+QGPSLOC` with a date) sets the mesh clock when it is unset (before 2025) or off by more than 60 s; with no fix, modem network time (`+QLTS` / `+CCLK`, year 2025 or later) sets it only when unset. A clock set by hand this boot (`clock sync`, `time`) is not changed by GPS. Logs `lte: clock set from GPS` / `from network` | `on` | y (`clock_auto`) | S, A, D |
 | `lte.timeout` | `get lte.timeout` / `set lte.timeout <sec>` also `lte timeout <sec>` | 1..180 seconds. `Err - 1..180` | `10` | n | S, A, D |
-| `lte.idle` | `get lte.idle` / `set lte.idle <sec>` also `lte idle <sec>` | 10..600 seconds. `Err - 10..600` | `120` | n | S, A, D |
+| `lte.idle` | `get lte.idle` / `set lte.idle <sec>` also `lte idle <sec>` | 10..600 seconds. `Err - 10..600` | `600` | n | S, A, D |
+| `lte.push` | `get lte.push` / `set lte.push on\|off` | Listen for a Hologram cloud-message UDP nudge while the modem is registered. Default on. The modem is already on, so this adds no extra idle current. `Err - on\|off`. Dashboard: `Err - not allowed remotely` | `on` | y (`push=off` only; omitted when on) | S, A |
+| `lte.push.port` | `get lte.push.port` / `set lte.push.port <port>` | 1024..65535. `Err - 1024..65535`. Dashboard: `Err - not allowed remotely` | `4010` | y (`push_port` only when not 4010) | S, A |
 | `lte.ota.url` | `get lte.ota.url` / `set lte.ota.url <url>\|-` | https, 12..255, no space, quote, or control byte. Empty or `-` returns to the channel URL. `get` is `(default) <url>` or the override. Longer than 159 characters: `url <n> chars` (USB serial also prints the full URL). `Err - https only`. A dashboard job is `Err - not allowed remotely` | beta manifest URL | y (`ota_url`, empty means default) | S, A |
 | `lte.ota.channel` | `get lte.ota.channel` / `set lte.ota.channel beta\|stable` | Used only when `lte.ota.url` is empty. `Err - beta\|stable`. A stored value other than `stable` loads as `beta`. A dashboard job is `Err - not allowed remotely` | `beta` | y (`ota_channel`) | S, A |
-| `lte.ota.minv` | `get lte.ota.minv` / `set lte.ota.minv <mV>` | 3300..4300, OTA battery gate (not `lte.minv`). `Err - 3300..4300` | `3900` | y (`ota_minv`) | S, A, D |
+| `lte.ota.minv` | `get lte.ota.minv` / `set lte.ota.minv <mV>` | 3300..4300, stored and ignored. `Err - 3300..4300` | `3900` | y (`ota_minv`) | S, A, D |
 | `lte.ota.pubkey` | `get lte.ota.pubkey` / `set lte.ota.pubkey <64 hex>\|default\|-` | `default` or `-` clears the override. `none` is `Err - key required` and does not change the key. Bad hex is `Err - 64 hex chars`. `get` is `default ed25519 <8 hex>...` or `override ed25519 <8 hex>...`. A dashboard job is `Err - not allowed remotely` | built-in `2f25da45e0c184d1e6540f9386d87bfea9515612e05ba493276385072bbc9f47` | y (`ota_pub` only when overridden) | S, A |
 | `lte.ota.auto` | `get lte.ota.auto` / `set lte.ota.auto on\|off` | `Err - on\|off` | `off` | y (`ota_auto`) | S, A, D |
 | `lte.ota.check` | `get lte.ota.check` / `set lte.ota.check <hours>` | 1..720. `Err - 1..720` | `24` | y (`ota_check`) | S, A, D |
@@ -405,24 +428,25 @@ Same access gate as the preferences: a non-admin mesh sender gets `Err - admin o
 | `lte` / `lte help` / `lte help 1` | none | Reply page 1. USB serial also prints the long list | S, A, D |
 | `lte help 2` | none | Reply page 2 (preferences, timeout, idle) | S, A, D |
 | `lte help 3` | none | Reply page 3 (update, UFS, OTA prefs) | S, A, D |
-| `lte status` | none | One line: mode, interval, cfg, modem, run, last, fails, csq, battery, tls. USB serial also prints the long dump | S, A, D |
+| `lte status` | none | One line: mode, interval, cfg, modem, run, enroll, last, fails, next, csq, sim, cme, icc (last 4), reg. Does not power the modem. USB serial also prints the long dump, including the full ICCID | S, A, D |
+| `lte simdet` | `[auto\|on\|off]` | No argument prints the pref. Otherwise stores it. Dashboard: `Err - not allowed remotely` | S, A |
 | `lte test` | none | Start the modem self-test. `OK started - read result: lte last` or `Err - lte busy` | S, A, D |
 | `lte test scan` | none | Self-test plus `AT+COPS=?` | S, A, D |
 | `lte gps` | none | Bench GNSS, up to 5 min, any fix | S, A, D |
-| `lte gps auto` | none | One auto-location now (300 s, quality filter). `Err - low battery` when the last sample is under `lte.minv`. A server `locate` starts the same kind of run | S, A, D |
+| `lte gps auto` | none | One auto-location now (300 s, quality filter). Battery does not block it. A server `locate` starts the same kind of run | S, A, D |
 | `lte at` | `<cmd>` | Raw AT, using the current timeout. A command that asks for GNSS position is S, D, or A only (`Err - position is serial/LTE only` otherwise) | S, A, D |
 | `lte at!` | `<sec> <cmd>` | Raw AT with timeout 1..180 s. Same position rule. `Err - lte at! <sec> <cmd>` | S, A, D |
 | `lte timeout` | `<sec>` | Set the default AT timeout, 1..180 s (also `set lte.timeout`). Not saved. `Err - 1..180` | S, A, D |
 | `lte idle` | `<sec>` | Set the AT-session idle, 10..600 s (also `set lte.idle`). Not saved. `Err - 10..600` | S, A, D |
-| `lte off` | none | Power the modem off now. If an OTA job is running, abort it first | S, A, D |
-| `lte abort` | none | Stop test, check-in, GPS, AT, or OTA, then power off. `Err - nothing running` when already idle | S, A, D |
+| `lte off` | none | Alias of `lte modem reset`. Reply `OK - lte off is modem reset`. Does not leave the modem off. Refused while busy, same as reset | S, A, D |
+| `lte abort` | none | Stop test, check-in, GPS, AT, or OTA. The modem stays on. `Err - nothing running` when already idle | S, A, D |
 | `lte checkin` | none | Queue one HTTPS check-in. Also starts enroll when an enroll key is set and there is no token. `Err - mode off`, `Err - not configured`, or `Err - lte busy` | S, A, D |
 | `lte last` | none | Page 1 of the last test, GPS, AT, or user check-in | S, A, D |
 | `lte last` | `<n>` | Page n. `Err - page` when n is not a number. `Err - page 1..m` when it is out of range | S, A, D |
 | `lte ver` | none | Fork name, semver, seq, build id, board, `ota=1` | S, A, D |
-| `get lte` | none | Short line: `m=<mode> i=<sec> v=<mV> id=<id>` (mode, interval, minv, id) | S, A, D |
+| `get lte` | none | Short line: `m=<mode> i=<sec> v=<mV> id=<id> modem=<Registered\|Searching\|No SIM\|Error>` | S, A, D |
 | `lte update check` | none | Fetch the manifest and compare. Does not take `force` | S, A, D |
-| `lte update start` | none | Download and flash when `seq` is newer. `Err - batt <mv>mV < <minv>` when the last sample is already low | S, A, D |
+| `lte update start` | none | Download and flash when `seq` is newer. `lte.ota.minv` does not block it | S, A, D |
 | `lte update start` | `force` | Also allow a missing or older `seq`. Same `seq` stays `update: current`. Dashboard and any other remote non-admin get `Err - serial only` | S, A |
 | `lte update status` | none | Phase, result, flash record, `pub=default\|override`, `auto=on\|off` | S, A, D |
 | `lte update auto` | none | `auto=<on\|off> check=<hours> last=<result>` | S, A, D |
@@ -458,7 +482,7 @@ Flashing back to stock keeps `/_main.id`, `/prefs.json`, `/s_contacts`, and `/re
 
 ## Location
 
-BG77 GNSS (`AT+QGPS`) shares the modem with LTE. GPS and HTTPS never overlap: one phase machine, `AT+QGPSEND` then the same `QPOWD` / PWRKEY shutdown as check-in. `lte status` `run=` is `gps` during an auto run. A check-in that becomes due while GPS is running waits until Idle.
+BG77 GNSS (`AT+QGPS`) shares the modem with LTE. GPS and HTTPS never overlap: one phase machine, `AT+QGPSEND`, then the modem stays up and the 3V3_S bias goes low. `lte status` `run=` is `gps` during an auto run. A check-in that becomes due while GPS is running waits until Idle.
 
 The exact fix never goes out in mesh adverts. It lives in an LTE-only store (`fix_lat` / `fix_lon` in `/lte.cfg`, six decimal places, written when a new exact fix is accepted). Check-in JSON, USB serial, a dashboard `cli` job, and an authenticated mesh admin login may show it. Mesh adverts and `get lat` / `get lon` only ever see a coarse cell or a location the owner typed with `set lat` / `set lon`. Guest, read-only, and read-write telemetry stay on that coarse node location. An admin `GET_TELEMETRY` reply can add the cached exact fix on channel 115 (below). The subscription push does not.
 
@@ -499,10 +523,10 @@ Dynamic sensor channels start at 2 and this tree's environment manager stops at 
 | Channel | LPP type | Meaning | Units / codes |
 | --- | --- | --- | --- |
 | 110 | Analog Input (2) | RSSI from the last modem session | dBm, `-113 + 2×CSQ`, 0.01 resolution (integer dBm is exact). Omitted when CSQ is 99 or outside 0..31 |
-| 111 | Digital Input (0) | Modem state | `0` off (driver Off, no session). `1` on (powered, no session, including OTA hold). `2` running (check-in, GNSS, test, AT, OTA, power-on, or shutdown, including the PWRKEY pulse while the driver still says Off) |
+| 111 | Digital Input (0) | Modem state | `3` Registered, `4` Searching, `5` No SIM, `6` Error. `0` Off is not sent while a power-on retry is pending (that case is `6`). `1` and `2` are no longer sent. Old profile labels still say 0 Off, 1 On (idle), 2 Running |
 | 112 | Generic Sensor (100) | Seconds since the last successful check-in | unsigned seconds. Omitted until the first success this boot. Float32 encoding, exact through 2^24 s. Lost on reboot |
 | 113 | Digital Input (0) | Consecutive check-in failures | count 0..250, cleared on success. RAM, this boot |
-| 114 | Digital Input (0) | LTE battery-low flag | `1` when the cached millivolt sample is non-zero and below `lte.minv`, else `0`. No new ADC sample |
+| 114 | Digital Input (0) | LTE battery gate (deprecated) | Always `0`. The gate is removed. Channel number stays so older blocks keep the same layout. `lte.minv` does not change this byte |
 | 115 | GPS (136) | Exact cached GNSS fix | lat/lon in degrees at 0.0001°, altitude in metres at 0.01 m. Altitude 0 when this boot has not stored one. Omitted when the exact fix is missing or invalid. Mesh adverts stay coarse |
 
 The whole block is one unit. Unknown CSQ, a missing check-in, and an invalid fix are left out first; if what remains does not fit, none of the LTE channels are added.
@@ -511,11 +535,11 @@ The CayenneLPP object is `MAX_PACKET_PAYLOAD - 4` bytes (180). The reply is a 4-
 
 ### Auto-location
 
-Default **on**, independent of `lte.mode` (Off / unconfigured still take GPS fixes). First run is after the boot check-in, or `kBootDelayMs+30s` (90 s) if check-ins are off or unconfigured. Kind **BOOT** always accepts a valid exact fix. Later runs are **PERIODIC** (120 s timeout): accept only if there is no stored exact fix or the exact fix moved more than `lte.gps.move` metres (haversine, R=6371000). Interval `0` means boot fix only. Battery below `lte.minv` skips the run (`skipped low battery`, retry in 1 h). Failures (no fix, poor fix, QGPS/modem fail, abort) retry in 1 h, at most 3 consecutive retries, then the normal interval.
+Default **on**, independent of `lte.mode` (Off / unconfigured still take GPS fixes). First run is after the boot check-in, or `kBootDelayMs+30s` (90 s) if check-ins are off or unconfigured. Kind **BOOT** always accepts a valid exact fix. Later runs are **PERIODIC** (120 s timeout): accept only if there is no stored exact fix or the exact fix moved more than `lte.gps.move` metres (haversine, R=6371000). Interval `0` means boot fix only. Battery voltage does not skip a run. Failures (no fix, poor fix, QGPS/modem fail, abort) retry in 1 h, at most 3 consecutive retries, then the normal interval.
 
 Auto-location accepts a fix only with HDOP ≤ 5.0 and sats ≥ 4 (and all 11 `+QGPSLOC` fields). Bench `lte gps` still accepts any parseable fix and stores it as the exact fix, but it does not move the mesh. `lte gps auto` and a server locate use a 300 s timeout and the same accept rules. When `lte.gps` is off, explicit locate still runs and can refresh the exact store, but does **not** write node lat/lon.
 
-`lte abort` cancels an auto run (`aborted` in `get lte.gps.last`), powers the modem down, and schedules a retry.
+`lte abort` cancels an auto run (`aborted` in `get lte.gps.last`), leaves the modem on, and schedules a retry.
 
 ### Check-in JSON
 
@@ -532,7 +556,7 @@ Auto-location accepts a fix only with HDOP ≤ 5.0 and sats ≥ 4 (and all 11 `+
 | `loc_res` | string | last auto-location: `ok` `moved` `unchanged` `nofix` `poor` `lowbatt` `modem` `off` `aborted` (omit if no run yet) |
 | `loc_req` | string | `server` on the follow-up check-in that answers a locate request |
 | `int` | number | check-in interval in seconds, when it fits the 960-byte JSON buffer |
-| `iccid` | string | digits cached from `AT+QCCID`, when known and when it fits |
+| `iccid` | string | full digits cached from `AT+QCCID` (one trailing `F` dropped), when known and when it fits. The mesh `lte status` reply shows only the last 4. USB serial prints the full digit string as soon as it has been read |
 
 `loc_res` `ok` / `moved` means the exact fix was accepted (boot, or it moved by more than `lte.gps.move`). When `lte.gps.mesh` is `coarse`, that is also when the cell was published. When mesh is `off`, `ok` / `moved` means only the exact store was updated. `unchanged` means the fix was not accepted, or the coarse cell did not change. `off` means `lte.gps` is off: a locate can still refresh the exact store and does not write node lat/lon. After a reboot the persisted exact fix is `loc_src` `gps` without `loc_hdop`, `loc_sats`, or `loc_age_s` until the next fix.
 
@@ -540,7 +564,7 @@ Wake codes: `0` timer, `1` boot, `3` locate follow-up. Code `2` is retired and i
 
 ### Server locate
 
-Worker command `locate` (aliases `gps`, `loc`) in the check-in response. Ack `locate queued`, or error `rate limit` / `low battery`. After the modem is down, Idle starts a 300 s LOCATE run. Success or failure arms a follow-up check-in (`gForceCheckin`, wake `3`, `loc_req`) unless the battery is low. A locate request less than 300 s after the previous locate run ended is `rate limit`. Not accepted as `cli lte gps auto`.
+Worker command `locate` (aliases `gps`, `loc`) in the check-in response. Ack `locate queued`, or error `rate limit`. When the phase is Idle the modem (already on) starts a 300 s LOCATE run. Success or failure arms a follow-up check-in (`gForceCheckin`, wake `3`, `loc_req`). A locate request less than 300 s after the previous locate run ended is `rate limit`. Not accepted as `cli lte gps auto`.
 
 ---
 
@@ -566,13 +590,15 @@ SX1262 uses Arduino 37–47 (`SX126X_POWER_EN`, NSS, DIO1, BUSY, SPI). No overla
 
 | Command | Where | Status |
 | --- | --- | --- |
-| `AT`, `ATE0`, `AT+CFUN=1`, `AT+CPIN?` | bring-up / `lte test` | Quectel / RAK. No-SIM: `+CME ERROR: 10` / NOT INSERTED → abort check-in immediately (no 180 s registration hunt). |
+| `AT`, `ATE0`, `AT+CFUN=1`, `AT+CPIN?` | bring-up / `lte test` / `lte at` / OTA | After every power-up, and again at the start of check-in, enroll, OTA, and `lte test`, `AT+CPIN?` is polled every 1.5 s for up to 20 s before TLS or HTTP. `+CPIN: READY` continues. `AT+QINISTAT` bit 0 (CPIN ready) also counts as ready. `SIM PIN` / `SIM PUK` fail as `sim pin` / `sim puk` (no PIN is sent). CME 10, 13, 14, and `NOT READY` stay inside the window, then `sim missing` or `sim not ready`. `lte at` reports the wait in `lte last` and still sends the typed command if the gate times out. No 180 s registration hunt on a missing SIM. `lte gps` does not send `AT+CPIN?` |
+| `AT+QSIMDET?`, `AT+QSIMSTAT?`, `AT+QINISTAT`, `AT+QCCID` | bring-up / `lte test` | CME 13 and CME 14 are retried (1.5 s, three more tries). A `QCCID` error is recorded as `iccid: cme 13` and does not fail the check-in. The last good ICCID stays cached with its read time. `AT+QSIMDET=0,0` takes effect after reboot; the firmware sends `AT+CFUN=1,1` once per session when the pref says to clear detection |
+| `AT+CFUN=1,1` | `lte modem reset` and SIM-detect clear | Modem reboot. The firmware waits for `RDY` or an AT answer (30 s) and then one PWRKEY cycle. The next power-on waits at least 3 s after `POWERED DOWN` or the off pulse |
 | `ATI`, `AT+QGMR`, `AT+GSN` | `lte test` | Quectel identification / IMEI. |
 | `AT+QCFG="iotopmode"`, `"band"`, `"nwscanseq"` | `lte test` (query) | Quectel. Check-in still *sets* Cat-M1 scan as before. |
 | `AT+CFUN?`, `AT+CSQ`, `AT+QCSQ` | test / check-in | Quectel. |
 | `AT+COPS=?` | `lte test scan` only, ~180 s | Needs RF. No-SIM may error. |
 | `AT+CMEE=2`, `AT+QGPSCFG="outport","none"`, `"priority",0`; `AT+QGPS=1` (up to 5 tries); `AT+QGPSLOC=2` for 5 min; `AT+QGPSEND` | `lte gps` | Quectel GNSS. CME 504 / session ongoing = already on. CME 516 = not fixed yet. CME 505 restarts QGPS. |
-| `AT+QPOWD=1` then `POWERED DOWN` | every session end | RAK DS / Quectel. Fallback PWRKEY off pulse. |
+| `AT+QPOWD=1` | not sent | A session ends with the modem up. An unexpected `POWERED DOWN` starts the on-pulse again. |
 | `AT+CTZU=1`, `AT+QLTS=2`, `AT+CCLK?` | before every HTTPS session when `lte.tls verify` | Network time. Year must be 2025 or later. Three `QLTS` tries, then `CCLK`. Otherwise the session stops with `tls: no valid time` and no HTTP request is sent |
 | `AT+QFLST` / `AT+QFDEL` / `AT+QFUPL="UFS:cacert.pem"` | same | Upload the flash CA bundle only when the UFS size or the stored length/XOR-16 does not match |
 | `AT+QSSLCFG` sslversion 4, ciphersuite `0xFFFF`, seclevel 1, cacert `UFS:cacert.pem`, ignorelocaltime 0, sni 1 | every HTTPS session | Any error fails the session (`tls: sslcfg` / `tls: cacert` / `tls: ctzu`). `lte.tls off` uses seclevel 0 and ignorelocaltime 1, and skips the clock and the CA file |
@@ -687,16 +713,16 @@ Any of those commands failing closes the session. `set lte.tls off` (USB serial 
 
 ### Commands
 
-Commands reach the device only in the check-in reply (`GET /api/dev/<id>/commands`). Text messaging is not implemented. A telemetry read never wakes the modem.
+Commands reach the device only in the check-in reply (`GET /api/dev/<id>/commands`). There is no command poll. Text messaging is not implemented. With `lte.push` on, a Hologram cloud message on the UDP listener runs that check-in immediately, so a portal update or check does not wait for the 24 h heartbeat. A telemetry read does not send AT.
 
 ### Auto-update
 
-`lte.ota.auto` defaults to `off`. `lte.ota.check` defaults to 24 hours (range 1..720). `set lte.ota.auto.hours` is the old name and writes the same value. When auto is on, the first successful check-in after boot is due (the timestamp is RAM). Later checks wait for `lte.ota.check` hours. The manifest fetch is part of that check-in session: the modem is not powered on just for the update. A signed manifest whose board matches, whose `seq` is newer, whose size is in range, and whose battery is at least `lte.ota.minv` starts the download. Anything else is recorded (`lte update auto`, and `auto=` on `lte update status`). The built-in key and the channel URL are always present, so auto-update does not wait for those prefs.
+`lte.ota.auto` defaults to `off`. `lte.ota.check` defaults to 24 hours (range 1..720). `set lte.ota.auto.hours` is the old name and writes the same value. When auto is on, the first successful check-in after boot is due (the timestamp is RAM). Later checks wait for `lte.ota.check` hours. The manifest fetch is part of that check-in session. The modem is already on. A signed manifest whose board matches, whose `seq` is newer, and whose size is in range starts the download. `lte.ota.minv` is ignored. Anything else is recorded (`lte update auto`, and `auto=` on `lte update status`). The built-in key and the channel URL are always present, so auto-update does not wait for those prefs.
 
 ### Flow
 
 1. `lte update check` and `lte update start` use the built-in public key, or the override, and the channel manifest URL unless `lte.ota.url` is set. Check powers the modem the same way a check-in does and HTTPS GETs the manifest (at most 1 KB) into RAM. The signature over the stored manifest is checked before anything else: a missing or bad signature is `update: err sig` (status and `lte last`). The immediate command reply stays `OK checking - read: lte update status`. Only after the signature verifies does it hash the running app from `0x26000` for `size` bytes. Result, also in `lte last`: `update: current <ver> (<build>)`, `update: available <ver> <build> <size>`, or `update: err <reason>`. Whether the image is current is the SHA-256 of those flash bytes compared to the manifest `sha256`. The manifest `build` is only a label: a firmware built from the commit before it is committed embeds the parent sha, so the ids can match while the bytes differ. The manifest `version` is shown. The apply decision is `seq`.
-2. `lte update start` runs that check again, then refuses unless the battery is at least `lte.ota.minv`, an update is available, and preflight passes. It deletes any old `UFS:ota.bin`, downloads the bin, checks `AT+QFLST` size, and verifies the file SHA-256. Immediately before the flasher it checks the signature again, over the stored manifest, with the public key currently in RAM, and requires that manifest hash to equal the file hash. A bad signature aborts with `update: err sig` and deletes the file. A SHA mismatch deletes the file and reports `update: err sha mismatch`. A verified image with `next_pub` stores that key as the override before the jump.
+2. `lte update start` runs that check again, then refuses unless an update is available and preflight passes. Battery voltage is not a reason to refuse. It deletes any old `UFS:ota.bin`, downloads the bin, checks `AT+QFLST` size, and verifies the file SHA-256. Immediately before the flasher it checks the signature again, over the stored manifest, with the public key currently in RAM, and requires that manifest hash to equal the file hash. A bad signature aborts with `update: err sig` and deletes the file. A SHA mismatch deletes the file and reports `update: err sha mismatch`. A verified image with `next_pub` stores that key as the override before the jump. The modem stays on when the job ends, including on failure.
 3. `lte update status` is one line: phase (`idle`, `checking`, `downloading`, `verifying N%`, `ready`, `flashing`, `done`, `err`), the last result, manifest version and size when known, the previous reboot's flasher record (`last flash: ok 487116B`, `last flash: dryrun fail p37 -> old app kept`, or `last flash: none`), `pub=default` or `pub=override`, and `auto=on` or `auto=off`. `lte update auto` adds the hours and the last auto-check result (RAM, lost on reboot).
 4. `lte update abort` works until the CPU enters the flasher. `lte abort` and `lte off` do the same. After the jump the CLI is not running.
 5. `lte update clear` deletes `UFS:ota.bin` and `UFS:ota.sha`.
@@ -728,7 +754,7 @@ The flasher (`OtaFlasher.cpp`) then:
 4. Point of no return, in order: erase app page 0 (vectors become `0xFFFFFFFF`, so the bootloader treats the app as absent); rewrite the settings page only when preflight said so; write pages 1..N-1 with a read-back and up to 3 erase/rewrite tries; erase leftover pages of a longer old image, never at or past `0xED000`; read page 0 again and write it last, highest word first, so the stack pointer at `0x26000` is the last word stored; record `ok <size>`; reset.
 5. Erase and program only touch page-aligned addresses in `0x26000..0xED000`, or exactly `0xFF000` when a settings rewrite was requested. Anything else records a guard error and resets.
 6. If a page read keeps failing after page 0 is erased, the flasher retries for a bounded stretch (40 rounds of 8 tries, on the order of several minutes; there is no SysTick) and then resets. The app is absent, so the bootloader stays in DFU. Recover with a double-tap reset and a UF2, or a `.zip` over USB. A half-written app cannot run: the vector table is written last, and when the settings page is writable the CRC-16 also has to match.
-7. Before every reset the RAM code sends `AT+QPOWD=1`. A system reset does not power the BG77 off, and the next boot's PWRKEY pulse would toggle it off.
+7. The RAM flasher does not send `AT+QPOWD`. `ota_ram_qpowd` is a no-op so the RAM function is still present. The next boot probes `AT` before any PWRKEY pulse, so a module that is still on is not toggled off.
 
 ### Bench test without a SIM
 
@@ -741,7 +767,7 @@ python3 tools/rak-lte/ota-local-test.py --port /dev/ttyACM0 \
 
 `--no-flash` stops after the upload. The script removes `ota.bin`, uploads it with `lte ufs put` (1024-byte blocks waiting for `A`, or 256-byte writes if the modem rejects ack mode), checks the size, and warns if the Quectel XOR-16 does not match the local guess. Commands are CR only. A stray `Unknown command` from an empty line is ignored. It then sends `lte update local <sha256>`. `Err - lte busy` is retried every 2 s for about 30 s, which covers the modem hold or an AT session that is still releasing. The script follows `lte update status` until `done`, an error, or the flasher drops the USB port. After the port vanishes it polls any `/dev/ttyACM*` for up to 10 minutes (the number often changes, `ttyACM0` to `ttyACM1`), sends `lte update status` again, prints that line, and stops. `lte update local` is serial only and does not check a signature: there is no manifest on this path.
 
-`lte ufs put` is blocking and serial-only. After `ufs: CONNECT` do not type on that port until `ufs: done <size> <xor16hex>`. The checksum is hex with no `0x` prefix (`+QFUPL: 487780,ea26`). A good upload leaves the modem on for 180 s (`lte status` shows `run=hold`) so the next command does not pulse PWRKEY. An idle `lte at` session is released the same way, modem left on, when the next `lte update` or `lte ufs` command needs it. A test, a GPS poll, an AT command still in flight, or a running OTA job still returns `Err - lte busy`.
+`lte ufs put` is blocking and serial-only. After `ufs: CONNECT` do not type on that port until `ufs: done <size> <xor16hex>`. The checksum is hex with no `0x` prefix (`+QFUPL: 487780,ea26`). A good upload leaves the modem on. For 180 s `lte status` shows `run=hold` so the next command waits, then the hold ends and the modem stays registered. An idle `lte at` session is released the same way. A test, a GPS poll, an AT command still in flight, or a running OTA job still returns `Err - lte busy`.
 
 ### Ranked risks
 
@@ -751,9 +777,9 @@ python3 tools/rak-lte/ota-local-test.py --port /dev/ttyACM0 \
 4. `AT+QHTTPGET=300` / `AT+QHTTPREADFILE` timeout 300 is a guess (80 s is tight for ~500 KB on LTE-M). An immediate `ERROR` retries with 80. A timeout still fails the update; the old app is unchanged until the flasher erases page 0.
 5. The QFUPL XOR-16 used by `ota-local-test.py` is a guess. The script warns and still trusts the size and the later SHA-256.
 6. Ack mode (`A` every 1024 bytes) is what the BG77 documents for `AT+QFUPL` with the fourth argument 1. If that form returns `ERROR`, the firmware retries the 3-argument form and prints `ufs: CONNECT noack`. A short final block is not acked.
-7. If `AT+QPOWD` fails, the reset still happens. The next boot's power-on pulse can toggle the modem off; `lte test` or another command turns it back on.
+7. Reset does not power the modem off. The next boot's AT probe finds a module that is still up. If AT does not answer, one PWRKEY off-then-on cycle runs and always ends by powering on.
 8. Each verify chunk spins the CPU, so LoRa is late for a few hundred milliseconds per page. The multi-minute HTTPS download does not spin; the modem writes UFS itself.
-9. The 180 s modem hold after `lte ufs put` draws BG77 current until `lte update local`, `lte off`, or the hold expires.
+9. The modem draws idle current the whole time it is registered (about 20 mA), including the 180 s hold after `lte ufs put`. `lte off` resets the modem and brings it back, it does not leave it off.
 10. `AT+QHTTPURL` on this BG77 firmware may reject a URL longer than 255 characters even though the buffer holds 2048. That failure is `Err - redirect url too long`. Host the manifest and the image on `raw.githubusercontent.com` or GitHub Pages if it happens. Whether `AT+QHTTPREADFILE` with response headers stores the body only is also untested on hardware: a size mismatch fails closed.
 
 ### What the signature does

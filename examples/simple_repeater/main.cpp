@@ -239,6 +239,9 @@ void loop() {
 #ifdef LTE_CHECKIN
   lteCheckinLoop(board);
 #endif
+  // Stock MeshCore sleep. The pref defaults off (v1.19). FORK_POWER_SAVING=1
+  // defaults it on for a new install. LTE never asks for sleep; the active
+  // check only blocks sleep during a session if the user turned the pref on.
   if (the_mesh.getNodePrefs()->powersaving_enabled && !the_mesh.hasPendingWork()
 #ifdef LTE_CHECKIN
       && !lteCheckinActive()

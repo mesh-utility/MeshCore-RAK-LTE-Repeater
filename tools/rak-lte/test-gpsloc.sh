@@ -59,6 +59,31 @@ if ! "$TD/test_clocksync"; then
   echo "FAIL test-clocksync"
   exit 1
 fi
+
+g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+  -I"$ROOT/examples/simple_repeater/lte" \
+  -o "$TD/test_modem_policy" \
+  "$HERE/test_modem_policy.cpp" || {
+  echo "FAIL compile modem_policy"
+  exit 1
+}
+if ! "$TD/test_modem_policy"; then
+  echo "FAIL test-modem-policy"
+  exit 1
+fi
+
+g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+  -DFORK_POWER_SAVING=1 -DFORK_MODEM_LIGHT_SLEEP=1 \
+  -I"$ROOT/examples/simple_repeater/lte" \
+  -o "$TD/test_modem_policy_on" \
+  "$HERE/test_modem_policy.cpp" || {
+  echo "FAIL compile modem_policy flags"
+  exit 1
+}
+if ! "$TD/test_modem_policy_on"; then
+  echo "FAIL test-modem-policy flags"
+  exit 1
+fi
 if ! bash "$HERE/test-direct-ota.sh"; then
   echo "FAIL test-direct-ota"
   exit 1

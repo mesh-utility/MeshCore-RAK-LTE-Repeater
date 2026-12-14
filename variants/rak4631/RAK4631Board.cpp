@@ -32,7 +32,7 @@ void lteCheckinShutdownModem();
 
 void RAK4631Board::initiateShutdown(uint8_t reason) {
 #ifdef LTE_CHECKIN
-  // QPOWD / PWRKEY, then WB_IO2 low, while UART and millis still run.
+  // GNSS bias low only. The BG77 is not powered off (next boot probes AT).
   lteCheckinShutdownModem();
 #endif
   // Disable LoRa module power before shutdown

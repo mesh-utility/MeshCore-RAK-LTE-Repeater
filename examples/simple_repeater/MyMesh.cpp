@@ -1095,8 +1095,9 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
 
   _prefs.adc_multiplier = 0.0f; // 0.0f means use default board multiplier
 
-#ifdef POWERSAVING_DEFAULT_ON
+#if defined(FORK_POWER_SAVING) && FORK_POWER_SAVING
   // Before loadPrefs() in begin(), so a saved pwr_sav_en still wins.
+  // Beta.1 leaves this off (stock v1.19 default). Flag 1 is the old fork default.
   _prefs.powersaving_enabled = 1;
 #endif
 
@@ -1420,6 +1421,12 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
   // commands again here so a non-admin sender cannot reach them if another
   // path calls handleCommand. USB serial passes a null sender.
   if (sender != NULL && !sender->isAdmin() && lteCheckinIsCli(command)) {
+    // lte unenroll is refused with the same text as the dashboard allowlist.
+    // Other LTE commands keep the existing admin-only reply.
+    if (strcmp(command, "lte unenroll") == 0) {
+      strcpy(reply, "Err - not allowed remotely");
+      return;
+    }
     strcpy(reply, "Err - admin only");
     return;
   }

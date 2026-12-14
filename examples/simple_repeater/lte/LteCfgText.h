@@ -7,6 +7,11 @@
 // ignored on load and are not written back. mode=sms loads as periodic.
 // A save writes mode as off or periodic only.
 //
+// push= and push_port= are the UDP cloud-message listener. Omitted when
+// they are the default (on, port 4010) so an old file round-trips without
+// new lines. A missing interval= is 86400 (24 h heartbeat), not a stored 0.
+// A saved interval= wins. The modem stays registered either way.
+//
 // loadCfg() in LteCheckin.cpp calls lteCfgLegacySmsKey,
 // lteCfgLegacyCmdPollKey, and lteCfgModeFromText, then applies GPS, TLS,
 // and OTA keys and reads LittleFS. That function is not host-compiled
@@ -24,6 +29,10 @@
 #include <string.h>
 
 enum class LteCfgMode : uint8_t { Off = 0, Periodic = 1 };
+
+// New install and a cfg with no interval= line. A saved interval= wins.
+#define LTE_CFG_DEFAULT_INTERVAL 86400u
+#define LTE_CFG_DEFAULT_PUSH_PORT 4010
 
 inline bool lteCfgLegacySmsKey(const char* key) {
   if (!key) return false;
@@ -79,6 +88,12 @@ struct LteCfgScan {
   char enroll[68];
   char loc[12];
   bool saw_loc;
+  char simdet[8];
+  bool saw_simdet;
+  int push_on;
+  int saw_push;
+  uint16_t push_port;
+  int saw_push_port;
   int legacy_sms;
   int other;
 };
@@ -98,7 +113,11 @@ inline bool lteCfgScan(const char* text, LteCfgScan* out) {
   if (!text || !out) return false;
   memset(out, 0, sizeof(*out));
   out->mode = LteCfgMode::Periodic;
+  out->interval = LTE_CFG_DEFAULT_INTERVAL;
+  out->push_on = 1;
+  out->push_port = LTE_CFG_DEFAULT_PUSH_PORT;
   lteCfgCopyN(out->loc, sizeof(out->loc), "hidden", 6);
+  lteCfgCopyN(out->simdet, sizeof(out->simdet), "auto", 4);
   const char* p = text;
   while (*p) {
     const char* eol = p;
@@ -153,6 +172,31 @@ inline bool lteCfgScan(const char* text, LteCfgScan* out) {
         lteLocParse(tmp, &pol);
         lteCfgCopyN(out->loc, sizeof(out->loc), lteLocName(pol), strlen(lteLocName(pol)));
         out->saw_loc = true;
+      } else if (strcmp(key, "push") == 0) {
+        char tmp[8];
+        lteCfgCopyN(tmp, sizeof(tmp), val, vn);
+        lteCfgStripCr(tmp);
+        if (strcmp(tmp, "off") == 0) out->push_on = 0;
+        else if (strcmp(tmp, "on") == 0) out->push_on = 1;
+        out->saw_push = 1;
+      } else if (strcmp(key, "push_port") == 0) {
+        char tmp[8];
+        lteCfgCopyN(tmp, sizeof(tmp), val, vn);
+        lteCfgStripCr(tmp);
+        uint32_t p = 0;
+        if (lteCfgParseU32(tmp, &p) && p >= 1024u && p <= 65535u) {
+          out->push_port = (uint16_t)p;
+          out->saw_push_port = 1;
+        }
+      } else if (strcmp(key, "simdet") == 0) {
+        char tmp[8];
+        lteCfgCopyN(tmp, sizeof(tmp), val, vn);
+        lteCfgStripCr(tmp);
+        if (strcmp(tmp, "on") == 0 || strcmp(tmp, "off") == 0 || strcmp(tmp, "auto") == 0)
+          lteCfgCopyN(out->simdet, sizeof(out->simdet), tmp, strlen(tmp));
+        else
+          lteCfgCopyN(out->simdet, sizeof(out->simdet), "auto", 4);
+        out->saw_simdet = true;
       } else {
         out->other++;
       }
@@ -205,5 +249,97 @@ inline int lteCfgFormat(const LteCfgScan* in, char* dst, size_t cap) {
   m = snprintf(dst + n, cap - (size_t)n, "loc=%s\n", in->loc[0] ? in->loc : "hidden");
   if (m < 0 || (size_t)n + (size_t)m >= cap) return -1;
   n += m;
+  if (in->saw_simdet && in->simdet[0]) {
+    m = snprintf(dst + n, cap - (size_t)n, "simdet=%s\n", in->simdet);
+    if (m < 0 || (size_t)n + (size_t)m >= cap) return -1;
+    n += m;
+  }
+  // Default listener (on, 4010) is omitted. push=off and a non-default port
+  // are written only after the scanner saw the key.
+  if (in->saw_push && !in->push_on) {
+    m = snprintf(dst + n, cap - (size_t)n, "push=off\n");
+    if (m < 0 || (size_t)n + (size_t)m >= cap) return -1;
+    n += m;
+  }
+  if (in->saw_push_port && in->push_port != LTE_CFG_DEFAULT_PUSH_PORT) {
+    m = snprintf(dst + n, cap - (size_t)n, "push_port=%u\n", (unsigned)in->push_port);
+    if (m < 0 || (size_t)n + (size_t)m >= cap) return -1;
+    n += m;
+  }
   return n;
+}
+
+// Placeholders written when credentials are cleared. tokenReady()/configured()
+// are false for these (token contains REPLACE, id is device-id).
+#define LTE_CFG_DEFAULT_ID "device-id"
+#define LTE_CFG_DEFAULT_TOKEN "REPLACE_WITH_DEVICE_KEY"
+
+// Drop every enroll= line. Replace id= and token= with the compiled defaults
+// (or append them when the file had neither). Every other line is copied,
+// including unknown keys. Returns the length, or -1 if it does not fit.
+// Firmware unenroll assigns the same three fields and saveCfg rewrites
+// /lte.cfg from RAM, so apn, gps, ota, url, interval, loc, and the rest stay.
+inline int lteCfgUnenrollText(const char* in, char* dst, size_t cap) {
+  if (!in || !dst || cap == 0) return -1;
+  size_t n = 0;
+  bool sawId = false;
+  bool sawTok = false;
+  const char* p = in;
+  while (*p) {
+    const char* eol = p;
+    while (*eol && *eol != '\n') eol++;
+    size_t len = (size_t)(eol - p);
+    const char* eq = nullptr;
+    for (size_t i = 0; i < len; i++) {
+      if (p[i] == '=') {
+        eq = p + i;
+        break;
+      }
+    }
+    int kind = 0;  // 0 keep, 1 drop, 2 id, 3 token
+    if (eq) {
+      char key[32];
+      lteCfgCopyN(key, sizeof(key), p, (size_t)(eq - p));
+      if (strcmp(key, "enroll") == 0) kind = 1;
+      else if (strcmp(key, "id") == 0) kind = 2;
+      else if (strcmp(key, "token") == 0) kind = 3;
+    }
+    const char* put = nullptr;
+    if (kind == 2 && !sawId) {
+      put = "id=" LTE_CFG_DEFAULT_ID "\n";
+      sawId = true;
+    } else if (kind == 3 && !sawTok) {
+      put = "token=" LTE_CFG_DEFAULT_TOKEN "\n";
+      sawTok = true;
+    } else if (kind == 0) {
+      if (n + len + 1 >= cap) return -1;
+      if (len) memcpy(dst + n, p, len);
+      n += len;
+      dst[n++] = '\n';
+    }
+    if (put) {
+      size_t L = strlen(put);
+      if (n + L >= cap) return -1;
+      memcpy(dst + n, put, L);
+      n += L;
+    }
+    p = (*eol == '\n') ? eol + 1 : eol;
+  }
+  if (!sawId) {
+    const char* put = "id=" LTE_CFG_DEFAULT_ID "\n";
+    size_t L = strlen(put);
+    if (n + L >= cap) return -1;
+    memcpy(dst + n, put, L);
+    n += L;
+  }
+  if (!sawTok) {
+    const char* put = "token=" LTE_CFG_DEFAULT_TOKEN "\n";
+    size_t L = strlen(put);
+    if (n + L >= cap) return -1;
+    memcpy(dst + n, put, L);
+    n += L;
+  }
+  if (n >= cap) return -1;
+  dst[n] = 0;
+  return (int)n;
 }

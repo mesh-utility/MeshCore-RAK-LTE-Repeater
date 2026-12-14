@@ -12,10 +12,10 @@ namespace mesh { class MainBoard; }
 
 void lteCheckinBegin(Adafruit_LittleFS* fs, const char* meshVersion);
 void lteCheckinLoop(mesh::MainBoard& board);
-// True while a modem session must not sleep (PWRKEY pulse, AT, HTTP, OTA).
-// False in periodic idle: the modem is powered off between check-ins, and
-// the nRF may light-sleep. Ring-indicator helpers stay compiled for a later
-// push wake; this image does not arm them or poll them on a schedule.
+// True while a modem session, OTA job, or OTA hold is in progress.
+// False in periodic idle even though the modem stays powered and registered.
+// The main loop uses this only to skip stock MCU sleep during that work.
+// It does not request sleep, and beta.1 does not arm modem light sleep.
 bool lteCheckinActive();
 // Returns true when the line was an LTE CLI command (handled or rejected).
 // remote: mesh path or a dashboard "cli" job. USB serial passes false.
@@ -36,7 +36,7 @@ void lteCheckinSetLocationHooks(bool (*getStored)(double* lat, double* lon),
 void lteCheckinSetClockHooks(uint32_t (*getNow)(), void (*setNow)(uint32_t epoch), bool (*handSet)());
 // Feed a modem reply; +QLTS / +CCLK with a valid time sets an unset clock.
 void lteCheckinOfferNetTime(const char* resp);
-// Blocking modem power-off for SYSTEMOFF. Bounded. Already-off is a no-pulse.
+// Board SYSTEMOFF hook. Drops the GNSS bias only. Does not power the modem off.
 void lteCheckinShutdownModem();
 // Cached LTE/GNSS readings for the admin telemetry block. RAM only.
 // Does not power the modem, send AT, sample the battery ADC, or block.

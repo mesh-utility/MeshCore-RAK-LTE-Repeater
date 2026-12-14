@@ -35,3 +35,16 @@ bool lteParseIccid(const char* text, char* out, size_t cap);
 
 // AT+QGDCNT? -> +QGDCNT: <tx>,<rx>. False if the line is missing.
 bool lteParseQgdcnt(const char* text, unsigned long* tx, unsigned long* rx);
+
+// none, "-", clear, empty, or null. These clear the stored enroll key.
+// They are not valid keys (lteEnrollKeyOk is false for all of them).
+bool lteEnrollClearValue(const char* s);
+
+// Milliseconds from boot until the first check-in attempt.
+// Pending enroll (key stored, no token) is 10 s. Otherwise 60 s.
+uint32_t lteBootDelayMs(int enrollPending);
+
+// Retry delay while enroll is pending and the portal has not answered.
+// fails is the failure count before it is incremented (0 = first failure):
+// 30 s, 60 s, 2 min, 5 min, then every 5 min. Not the lte.interval ladder.
+uint32_t lteEnrollFastDelayMs(unsigned fails);

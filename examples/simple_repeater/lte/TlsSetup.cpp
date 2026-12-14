@@ -150,11 +150,45 @@ bool tlsCaUploadCmd(char* out, size_t cap, uint32_t len) {
   return n > 0 && (size_t)n < cap;
 }
 
+// Howard Hinnant civil_from_days. z is days since 1970-01-01.
+static void civilFromDays(int z, int* year, int* mon, int* day) {
+  z += 719468;
+  const int era = (z >= 0 ? z : z - 146096) / 146097;
+  const unsigned doe = (unsigned)(z - era * 146097);
+  const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  int y = (int)yoe + era * 400;
+  const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  const unsigned mp = (5 * doy + 2) / 153;
+  const unsigned d = doy - (153 * mp + 2) / 5 + 1;
+  const unsigned m = mp < 10 ? mp + 3 : mp - 9;
+  y += (m <= 2);
+  if (year) *year = y;
+  if (mon) *mon = (int)m;
+  if (day) *day = (int)d;
+}
+
+bool tlsCclkSetCmd(char* out, size_t cap, uint32_t epoch) {
+  if (!out || cap < 32) return false;
+  int y = 0, mo = 0, d = 0;
+  uint32_t tod = epoch % 86400u;
+  civilFromDays((int)(epoch / 86400u), &y, &mo, &d);
+  if (!tlsYearOk(y)) return false;
+  int hh = (int)(tod / 3600u);
+  int mm = (int)((tod / 60u) % 60u);
+  int ss = (int)(tod % 60u);
+  int n = snprintf(out, cap, "AT+CCLK=\"%02d/%02d/%02d,%02d:%02d:%02d+00\"", y % 100, mo, d, hh, mm, ss);
+  return n > 0 && (size_t)n < cap;
+}
+
 enum {
   PH_START = 0,
   PH_CTZU,
   PH_QLTS,
   PH_CCLK,
+  PH_MESH,
+  PH_NTP,
+  PH_RQLTS,
+  PH_RCCLK,
   PH_QFLST,
   PH_QFDEL,
   PH_QFUPL,
@@ -189,9 +223,21 @@ void tlsDriveInit(TlsDrive* d, bool verify, bool cfgMatch) {
   if (d->ssl_n == 0) failDrive(d, "tls: sslcfg");
 }
 
+void tlsDriveSetMeshEpoch(TlsDrive* d, uint32_t epoch) {
+  if (!d) return;
+  char tmp[64];
+  if (!tlsCclkSetCmd(tmp, sizeof(tmp), epoch)) {
+    d->mesh_epoch = 0;
+    return;
+  }
+  d->mesh_epoch = epoch;
+}
+
 bool tlsDriveNext(TlsDrive* d) {
   if (!d || d->failed) return false;
   d->wait_ms = 0;
+  d->at_ms = 0;
+  d->urc[0] = 0;
   d->send = TLS_SEND_AT;
   d->cmd[0] = 0;
   if (d->ph == PH_START) {
@@ -201,12 +247,25 @@ bool tlsDriveNext(TlsDrive* d) {
     memcpy(d->cmd, "AT+CTZU=1", 10);
     return true;
   }
-  if (d->ph == PH_QLTS) {
+  if (d->ph == PH_QLTS || d->ph == PH_RQLTS) {
     memcpy(d->cmd, "AT+QLTS=2", 10);
     return true;
   }
-  if (d->ph == PH_CCLK) {
+  if (d->ph == PH_CCLK || d->ph == PH_RCCLK) {
     memcpy(d->cmd, "AT+CCLK?", 9);
+    return true;
+  }
+  if (d->ph == PH_MESH) {
+    if (!tlsCclkSetCmd(d->cmd, sizeof(d->cmd), d->mesh_epoch)) {
+      failDrive(d, "tls: no valid time");
+      return false;
+    }
+    return true;
+  }
+  if (d->ph == PH_NTP) {
+    snprintf(d->cmd, sizeof(d->cmd), "AT+QNTP=1,\"pool.ntp.org\",123");
+    snprintf(d->urc, sizeof(d->urc), "+QNTP");
+    d->at_ms = 20000;
     return true;
   }
   if (d->ph == PH_QFLST) {
@@ -279,6 +338,34 @@ bool tlsDriveResult(TlsDrive* d, TlsRes res, const char* resp) {
     return true;
   }
   if (d->ph == PH_CCLK) {
+    if (res == TLS_RES_OK && yearFrom(resp)) {
+      d->ph = PH_QFLST;
+      return true;
+    }
+    // Mesh clock and NTP are alternatives. A valid mesh epoch is not followed by NTP.
+    d->ph = d->mesh_epoch ? PH_MESH : PH_NTP;
+    return true;
+  }
+  if (d->ph == PH_MESH) {
+    // Re-read even when the CCLK write failed. Do not fall through to NTP.
+    d->ph = PH_RQLTS;
+    return true;
+  }
+  if (d->ph == PH_NTP) {
+    d->ph = PH_RQLTS;
+    // Bare OK: the +QNTP URC has not arrived. A URC, a time, or an error re-reads now.
+    if (res != TLS_RES_ERR && !yearFrom(resp)) d->wait_ms = 20000;
+    return true;
+  }
+  if (d->ph == PH_RQLTS) {
+    if (res == TLS_RES_OK && yearFrom(resp)) {
+      d->ph = PH_QFLST;
+      return true;
+    }
+    d->ph = PH_RCCLK;
+    return true;
+  }
+  if (d->ph == PH_RCCLK) {
     if (res == TLS_RES_OK && yearFrom(resp)) {
       d->ph = PH_QFLST;
       return true;

@@ -847,12 +847,12 @@ void CommonCLI::handleGetCmd(uint32_t sender_timestamp, char* command, char* rep
       strcpy(reply, "Error: unsupported");
   #endif
   } else if (memcmp(config, "adc.multiplier", 14) == 0) {
+    // 0 from the board means "use the stored pref" (0 = board default).
+    // RAK4631 does not implement getAdcMultiplier, so this used to reply
+    // "Error: unsupported". The flasher reads this key and wants "> value".
     float adc_mult = _board->getAdcMultiplier();
-    if (adc_mult == 0.0f) {
-      strcpy(reply, "Error: unsupported");
-    } else {
-      sprintf(reply, "> %.3f", adc_mult);
-    }
+    if (adc_mult == 0.0f) adc_mult = _prefs->adc_multiplier;
+    sprintf(reply, "> %.3f", adc_mult);
   // Power management commands
   } else if (memcmp(config, "pwrmgt.support", 14) == 0) {
 #ifdef NRF52_POWER_MANAGEMENT

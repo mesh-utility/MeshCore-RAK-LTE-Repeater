@@ -75,9 +75,22 @@ int main() {
   expect("channel refused", !remoteCmdAllowed("cli set lte.ota.channel beta"));
   expect("tls refused", !remoteCmdAllowed("cli set lte.tls off"));
   expect("enroll refused", !remoteCmdAllowed("cli set lte.enroll abcdefghijklmnopqrst"));
+  expect("unenroll refused", !remoteCmdAllowed("cli lte unenroll") && !remoteCmdAllowed("lte unenroll"));
+  expect("simdet refused", !remoteCmdAllowed("cli lte simdet off") &&
+                              !remoteCmdAllowed("cli lte simdet auto") &&
+                              !remoteCmdAllowed("cli set lte.simdet off") &&
+                              !remoteCmdAllowed("cli set lte.simdet on"));
+  expect("modem reset refused", !remoteCmdAllowed("cli lte modem reset") &&
+                                    !remoteCmdAllowed("lte modem reset"));
+  expect("unenroll trailing space", !remoteCmdAllowed("cli lte unenroll "));
   expect("id refused", !remoteCmdAllowed("cli set lte.id ab12"));
   // lte.cmdpoll was removed; still refused remotely because it is unknown.
   expect("cmdpoll refused", !remoteCmdAllowed("cli set lte.cmdpoll 60"));
+  expect("push refused", !remoteCmdAllowed("cli set lte.push on") &&
+                             !remoteCmdAllowed("cli set lte.push off") &&
+                             !remoteCmdAllowed("cli get lte.push") &&
+                             !remoteCmdAllowed("cli set lte.push.port 4010") &&
+                             !remoteCmdAllowed("cli get lte.push.port"));
   expect("loc refused", !remoteCmdAllowed("cli set lte.loc hidden"));
   expect("mode refused", !remoteCmdAllowed("cli set lte.mode off"));
   expect("poweroff refused", !remoteCmdAllowed("poweroff") && !remoteCmdAllowed("shutdown"));

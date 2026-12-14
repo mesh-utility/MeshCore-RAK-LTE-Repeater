@@ -44,6 +44,9 @@ bool remoteCmdAllowed(const char* cmd) {
   if (eq(cmd, "reboot")) return true;
   if (eq(cmd, "locate") || eq(cmd, "gps") || eq(cmd, "loc")) return true;
   // lte.token is never accepted remotely (no portal token rotation); USB serial or mesh admin only.
+  // lte unenroll is not on this list. USB serial and mesh admin only; the dashboard stays refused.
+  // lte simdet and set lte.simdet are the same: serial or mesh admin only, never the portal.
+  // lte modem reset is serial or mesh admin only. It is not a dashboard command.
   // lte.cmdpoll was removed; it is unknown and stays refused here.
   return false;
 }

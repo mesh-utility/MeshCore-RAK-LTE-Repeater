@@ -23,8 +23,8 @@
 // reset and a UF2, or a USB .zip DFU. No half-written app can boot: page 0's
 // vectors are written last, and a rewritten settings CRC would also fail.
 //
-// Before reset the RAM code sends AT+QPOWD=1. A system reset does not power
-// the BG77 off, and the next boot's PWRKEY pulse would toggle it off.
+// Reset does not power the BG77 off. The next boot probes AT before any
+// PWRKEY pulse, so a module that is still on is not toggled off.
 //
 // RAM code must not call or load anything in the app flash (0x26000..0xED000).
 // Constants it needs are fields of OtaCtx. There is no switch, no libc, and
@@ -726,15 +726,9 @@ OTA_RAM void ota_ram_fail_guard(OtaCtx* c) {
 }
 
 OTA_RAM void ota_ram_qpowd(OtaCtx* c) {
-  char line[80];
-  ota_ram_drain(c);
-  ota_ram_puts(c, c->s_qpowd);
-  uint32_t i = 0;
-  while (i < 12u) {
-    if (!ota_ram_read_line(c, line, 80)) return;
-    if (ota_ram_has(line, c->s_down)) return;
-    i++;
-  }
+  // No AT+QPOWD. The symbol stays so the RAM flasher layout is unchanged.
+  (void)c;
+  __asm volatile("nop");
 }
 
 OTA_RAM uint32_t ota_ram_word(const uint8_t* p, uint32_t i) {
@@ -955,7 +949,8 @@ void otaEnterFlasher(const OtaFlashArgs& args) {
   putStr(gCtx.s_endq, sizeof(gCtx.s_endq), "\",2\r");
   putStr(gCtx.s_comma, sizeof(gCtx.s_comma), ",");
   putStr(gCtx.s_zero, sizeof(gCtx.s_zero), "0");
-  putStr(gCtx.s_qpowd, sizeof(gCtx.s_qpowd), "AT+QPOWD=1\r");
+  // Unused. ota_ram_qpowd does not transmit it. Kept so OtaCtx layout stays put.
+  putStr(gCtx.s_qpowd, sizeof(gCtx.s_qpowd), "");
   putStr(gCtx.name, sizeof(gCtx.name), args.name);
 
   if (gCtx.settings_act) {

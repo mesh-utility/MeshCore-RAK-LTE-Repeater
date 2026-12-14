@@ -151,6 +151,97 @@ int main() {
                                      strstr(roundb, "loc=hidden\n") != nullptr);
   expect("format null", lteCfgFormat(nullptr, roundb, sizeof(roundb)) < 0 && lteCfgFormat(&s, nullptr, 8) < 0);
 
+  const char* enrolled =
+      "url=https://lte-portal.mesh-utility.org\n"
+      "id=ab12-cd\n"
+      "token=tok-example\n"
+      "apn=hologram\n"
+      "interval=3600\n"
+      "minv=3400\n"
+      "mode=periodic\n"
+      "tls=verify\n"
+      "gps=on\n"
+      "clock_auto=on\n"
+      "loc=hidden\n"
+      "enroll=abcdefghijklmnopqrst\n"
+      "ota_check=24\n"
+      "foo=bar\n";
+  char cleared[1200];
+  int cn = lteCfgUnenrollText(enrolled, cleared, sizeof(cleared));
+  expect("unenroll length", cn > 0 && cleared[cn] == 0);
+  expect("unenroll drops enroll", strstr(cleared, "enroll=") == nullptr);
+  expect("unenroll id placeholder", strstr(cleared, "id=" LTE_CFG_DEFAULT_ID "\n") != nullptr &&
+                                        strstr(cleared, "id=ab12-cd") == nullptr);
+  expect("unenroll token placeholder", strstr(cleared, "token=" LTE_CFG_DEFAULT_TOKEN "\n") != nullptr &&
+                                           strstr(cleared, "token=tok-example") == nullptr);
+  expect("unenroll keeps url", strstr(cleared, "url=https://lte-portal.mesh-utility.org\n") != nullptr);
+  expect("unenroll keeps apn", strstr(cleared, "apn=hologram\n") != nullptr);
+  expect("unenroll keeps interval", strstr(cleared, "interval=3600\n") != nullptr);
+  expect("unenroll keeps minv", strstr(cleared, "minv=3400\n") != nullptr);
+  expect("unenroll keeps mode", strstr(cleared, "mode=periodic\n") != nullptr);
+  expect("unenroll keeps loc", strstr(cleared, "loc=hidden\n") != nullptr);
+  expect("unenroll keeps gps", strstr(cleared, "gps=on\n") != nullptr);
+  expect("unenroll keeps ota", strstr(cleared, "ota_check=24\n") != nullptr);
+  expect("unenroll keeps foo", strstr(cleared, "foo=bar\n") != nullptr);
+  expect("unenroll keeps clock", strstr(cleared, "clock_auto=on\n") != nullptr);
+  expect("unenroll keeps tls", strstr(cleared, "tls=verify\n") != nullptr);
+
+  const char* noCreds = "url=https://example.com\napn=x\ninterval=60\n";
+  expect("unenroll appends placeholders",
+         lteCfgUnenrollText(noCreds, cleared, sizeof(cleared)) > 0 &&
+             strstr(cleared, "id=" LTE_CFG_DEFAULT_ID "\n") != nullptr &&
+             strstr(cleared, "token=" LTE_CFG_DEFAULT_TOKEN "\n") != nullptr &&
+             strstr(cleared, "url=https://example.com\n") != nullptr && strstr(cleared, "apn=x\n") != nullptr &&
+             strstr(cleared, "interval=60\n") != nullptr && strstr(cleared, "enroll=") == nullptr);
+
+  const char* dups = "id=aaa\nid=bbb\ntoken=t1\ntoken=t2\nenroll=abcdefghijklmnopqrst\nurl=u\n";
+  expect("unenroll one id and token", lteCfgUnenrollText(dups, cleared, sizeof(cleared)) > 0);
+  int idN = 0, tokN = 0;
+  for (const char* p = cleared; (p = strstr(p, "id=")) != nullptr; p++) idN++;
+  for (const char* p = cleared; (p = strstr(p, "token=")) != nullptr; p++) tokN++;
+  expect("unenroll drops later id token", idN == 1 && tokN == 1 && strstr(cleared, "id=aaa") == nullptr &&
+                                              strstr(cleared, "url=u\n") != nullptr &&
+                                              strstr(cleared, "enroll=") == nullptr);
+  expect("simdet off", lteCfgScan("simdet=off\n", &s) && s.saw_simdet && strcmp(s.simdet, "off") == 0);
+  expect("simdet on", lteCfgScan("simdet=on\r\n", &s) && s.saw_simdet && strcmp(s.simdet, "on") == 0);
+  expect("simdet auto", lteCfgScan("simdet=auto\n", &s) && s.saw_simdet && strcmp(s.simdet, "auto") == 0);
+  expect("simdet junk is auto", lteCfgScan("simdet=maybe\n", &s) && s.saw_simdet &&
+                                    strcmp(s.simdet, "auto") == 0 && s.other == 0);
+  expect("simdet missing defaults", lteCfgScan("mode=off\n", &s) && !s.saw_simdet &&
+                                        strcmp(s.simdet, "auto") == 0);
+  expect("simdet omitted until seen",
+         lteCfgScan("mode=off\n", &s) && lteCfgFormat(&s, roundb, sizeof(roundb)) > 0 &&
+             strstr(roundb, "simdet=") == nullptr);
+  s.saw_simdet = true;
+  memcpy(s.simdet, "off", 4);
+  expect("simdet written when seen", lteCfgFormat(&s, roundb, sizeof(roundb)) > 0 &&
+                                        strstr(roundb, "simdet=off\n") != nullptr &&
+                                        lteCfgScan(roundb, &s) && s.saw_simdet &&
+                                        strcmp(s.simdet, "off") == 0);
+  expect("unenroll tiny", lteCfgUnenrollText(enrolled, cleared, 8) < 0);
+  expect("unenroll null", lteCfgUnenrollText(nullptr, cleared, sizeof(cleared)) < 0 &&
+                              lteCfgUnenrollText(enrolled, nullptr, 8) < 0);
+
+  expect("saved interval stays", lteCfgScan("interval=3600\n", &s) && s.saw_interval && s.interval == 3600u);
+  expect("missing interval is 24h", lteCfgScan("mode=periodic\nurl=https://b.example\n", &s) && !s.saw_interval &&
+                                         s.interval == LTE_CFG_DEFAULT_INTERVAL && s.mode == LteCfgMode::Periodic);
+  expect("empty is periodic 24h", lteCfgScan("", &s) && s.mode == LteCfgMode::Periodic && !s.saw_mode &&
+                                       !s.saw_interval && s.interval == 86400u && s.push_on == 1 &&
+                                       s.push_port == LTE_CFG_DEFAULT_PUSH_PORT && !s.saw_push);
+  expect("default push omitted", lteCfgScan("", &s) && lteCfgFormat(&s, roundb, sizeof(roundb)) > 0 &&
+                                     strstr(roundb, "push") == nullptr && strstr(roundb, "interval=") == nullptr);
+  expect("push off saved", lteCfgScan("push=off\npush_port=4100\n", &s) && s.saw_push && s.push_on == 0 &&
+                               s.saw_push_port && s.push_port == 4100 &&
+                               lteCfgFormat(&s, roundb, sizeof(roundb)) > 0 &&
+                               strstr(roundb, "push=off\n") != nullptr &&
+                               strstr(roundb, "push_port=4100\n") != nullptr);
+  expect("push on default omitted", lteCfgScan("push=on\npush_port=4010\n", &s) && s.push_on == 1 &&
+                                        s.push_port == 4010 && lteCfgFormat(&s, roundb, sizeof(roundb)) > 0 &&
+                                        strstr(roundb, "push=") == nullptr &&
+                                        strstr(roundb, "push_port=") == nullptr);
+  expect("old cfg still loads", lteCfgScan(kOld, &s) && s.saw_interval && s.interval == 3600u &&
+                                    s.push_on == 1 && !s.saw_push);
+
   if (gFail) {
     printf("FAIL test_lte_cfg %d\n", gFail);
     return 1;

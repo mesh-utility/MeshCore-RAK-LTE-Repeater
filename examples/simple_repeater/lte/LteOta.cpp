@@ -7,6 +7,8 @@
 #include "OtaManifest.h"
 #include "TlsSetup.h"
 #include "LteCheckin.h"
+#include "LteCliTable.h"
+#include "SimDetect.h"
 
 #ifndef FW_OTA_SEQ
 #define FW_OTA_SEQ 0
@@ -80,6 +82,11 @@ static Job gJob = Job::None;
 static Ph gPh = Ph::Power;
 static Pol gPol = Pol::Manual;
 static int gStep = 0;
+static int gNetAux = 0;
+static int gCpinArmed = 0;
+static uint32_t gCpinT0 = 0;
+static int gQini = -1;
+static SimCpinParse gOtaCpin;
 static bool gWait = false;
 static uint32_t gWaitUntil = 0;
 static uint32_t gT0 = 0;
@@ -370,6 +377,8 @@ static void snapResp() {
   copyClip(httpStageBuf(), httpStageCap(), lteBridgeModem().response());
 }
 
+static bool otaInSimGate() { return gPh == Ph::Net && gStep <= 1; }
+
 static bool take(BG77Modem::Status* st) {
   if (!gWait) return false;
   snapResp();
@@ -377,6 +386,13 @@ static bool take(BG77Modem::Status* st) {
   if (s == BG77Modem::Status::Pending || s == BG77Modem::Status::None) return false;
   gWait = false;
   *st = s;
+  if (!otaInSimGate()) {
+    SimCpinParse p = simParseCpin(httpStageBuf());
+    if (p.cme == 13 || p.cme == 14) {
+      fail("sim failure");
+      return false;
+    }
+  }
   return true;
 }
 
@@ -405,14 +421,6 @@ static int ceregStat(const char* buf) {
   if (sscanf(p, " %d,%d", &a, &b) == 2) return b;
   if (sscanf(p, " %d", &a) == 1) return a;
   return -1;
-}
-
-static bool simMissing(const char* buf) {
-  if (!buf) return false;
-  if (strstr(buf, "NOT INSERTED") || strstr(buf, "not inserted")) return true;
-  const char* p = strstr(buf, "+CME ERROR:");
-  if (!p) return false;
-  return atoi(p + 11) == 10;
 }
 
 static bool haveIp(const char* buf) {
@@ -556,18 +564,10 @@ static void applyNextPub() {
   else Serial.println("lte ota: next_pub stored");
 }
 
+// lte.ota.minv is still stored. It does not block a download or a flash.
 static bool battHard(char* why, size_t cap) {
-  uint16_t mv = 0;
-  if (gBoard) mv = lteBridgeForceBatt(gBoard);
-  if (!mv) mv = lteBridgeBattMv();
-  if (!mv) {
-    copyClip(why, cap, "batt unknown");
-    return false;
-  }
-  if (mv < gMinV) {
-    snprintf(why, cap, "batt %umV < %u", (unsigned)mv, (unsigned)gMinV);
-    return false;
-  }
+  (void)why;
+  (void)cap;
   return true;
 }
 
@@ -635,7 +635,12 @@ static void afterAt() {
     gPh = Ph::Del;
     return;
   }
-  if (gJob == Job::Check || gJob == Job::Start) gPh = Ph::Net;
+  if (gJob == Job::Check || gJob == Job::Start) {
+    gPh = Ph::Net;
+    gCpinArmed = 0;
+    gNetAux = 0;
+    gQini = -1;
+  }
   else if (gJob == Job::Local) gPh = Ph::Local;
   else if (gJob == Job::Clear || gJob == Job::Ls || gJob == Job::Rm) gPh = Ph::Local;
   else fail("job");
@@ -676,6 +681,9 @@ static void pumpDel() {
     gPendingDelete = false;
     gPh = Ph::Net;
     gStep = 0;
+    gCpinArmed = 0;
+    gNetAux = 0;
+    gQini = -1;
     return;
   }
   // Left from the previous successful flash. Not deleted on `lte update local`.
@@ -707,21 +715,49 @@ static bool issueNet() {
   }
 }
 
+static bool otaGateStop(SimGateAct act) {
+  if (act == SIM_GATE_READY) return false;
+  if (act == SIM_GATE_PIN) fail("sim pin");
+  else if (act == SIM_GATE_PUK) fail("sim puk");
+  else if (act == SIM_GATE_MISSING) fail("sim missing");
+  else fail("sim not ready");
+  return true;
+}
+
 static void pumpNet() {
   BG77Modem::Status st;
   if (gWaitUntil && !gWait && (int32_t)(millis() - gWaitUntil) < 0) return;
   if (!gWait) gWaitUntil = 0;
   if (gWait) {
     if (!take(&st)) return;
+    if (gStep == 1 && gNetAux == 1) {
+      int q = -1;
+      if (simParseQinistat(httpStageBuf(), &q)) gQini = q;
+      gNetAux = 0;
+      uint32_t elapsed = gCpinArmed ? (uint32_t)(millis() - gCpinT0) : 0;
+      SimGateAct act = simGateAct(&gOtaCpin, gQini, elapsed);
+      if (act == SIM_GATE_WAIT) {
+        gWaitUntil = millis() + SIM_CPIN_GAP_MS;
+        return;
+      }
+      if (otaGateStop(act)) return;
+      gStep = 2;
+      return;
+    }
     if (gStep == 1) {
-      if (simMissing(httpStageBuf())) {
-        fail("sim missing");
+      if (!gCpinArmed) {
+        gCpinT0 = millis();
+        gCpinArmed = 1;
+      }
+      gOtaCpin = simParseCpin(httpStageBuf());
+      uint32_t elapsed = (uint32_t)(millis() - gCpinT0);
+      SimGateAct act = simGateAct(&gOtaCpin, -1, elapsed);
+      if (act == SIM_GATE_WAIT) {
+        gNetAux = 1;
+        if (!issue("AT+QINISTAT", 3000)) fail("bringup");
         return;
       }
-      if (st != BG77Modem::Status::Ok || !strstr(httpStageBuf(), "READY")) {
-        fail("sim not ready");
-        return;
-      }
+      if (otaGateStop(act)) return;
     } else if (gStep == 5) {
       int reg = (st == BG77Modem::Status::Ok) ? ceregStat(httpStageBuf()) : -1;
       if (reg == 1 || reg == 5) {
@@ -761,6 +797,10 @@ static void pumpNet() {
     }
     gStep++;
     return;
+  }
+  if (gStep == 1 && !gCpinArmed) {
+    gCpinT0 = millis();
+    gCpinArmed = 1;
   }
   if (!issueNet()) fail("bringup");
 }
@@ -1694,24 +1734,13 @@ static bool replyStatus(char* reply) {
 }
 
 static void printHelp3() {
-  Serial.println("  lte update check   GET manifest, compare sha256 of this image");
-  Serial.println("  lte update start [force]  download if newer; force allows older or no seq");
-  Serial.println("  lte update status  phase, result, last reboot's flash result");
-  Serial.println("  lte update auto    auto-update on/off, hours, last result");
-  Serial.println("  lte update abort   stop before the flasher (not during flash)");
-  Serial.println("  lte update clear   delete UFS:ota.bin and UFS:ota.sha");
-  Serial.println("  lte update local [sha256] [ufs-name]  serial only, no signature");
-  Serial.println("  lte ufs put <name> <size>   serial only, bench upload");
-  Serial.println("  lte ufs ls                  serial only");
-  Serial.println("  lte ufs rm <name>           serial only");
-  Serial.println("  get/set lte.ota.url        https manifest, max 255; - or empty uses the channel");
-  Serial.println("  get/set lte.ota.channel    beta (default) or stable");
-  Serial.println("  get/set lte.ota.minv       battery gate 3300..4300 (default 3900)");
-  Serial.println("  get/set lte.ota.pubkey     64 hex override; - or default = built-in; none refused");
-  Serial.println("  lte.ota.url, channel, pubkey: USB serial or mesh admin, not a dashboard job");
-  Serial.println("  get/set lte.ota.auto       on|off (default off), piggyback on check-in");
-  Serial.println("  get/set lte.ota.check      hours between auto checks, 1..720 (default 24)");
-  Serial.println("  get/set lte.ota.auto.hours same as lte.ota.check (old name)");
+  int n = 0;
+  const LteCliRow* rows = lteCliRows(&n);
+  for (int i = 0; i < n; i++) {
+    if (rows[i].page != 3 || !rows[i].help) continue;
+    Serial.print("  ");
+    Serial.println(rows[i].help);
+  }
 }
 
 static const char kHelp3[] =
@@ -1737,13 +1766,9 @@ static bool gateNow(char* reply) {
   return false;
 }
 
+// Kept so call sites stay. Always allows the command.
 static bool battNow(char* reply) {
-  uint16_t mv = lteBridgeBattMv();
-  if (mv && mv < gMinV) {
-    char line[48];
-    snprintf(line, sizeof(line), "Err - batt %umV < %u", (unsigned)mv, (unsigned)gMinV);
-    return lteBridgeReply(reply, line);
-  }
+  (void)reply;
   return false;
 }
 

@@ -234,6 +234,21 @@ bool lteParseIccid(const char* text, char* out, size_t cap) {
   return true;
 }
 
+bool lteEnrollClearValue(const char* s) {
+  if (!s || !s[0]) return true;
+  return strcmp(s, "none") == 0 || strcmp(s, "-") == 0 || strcmp(s, "clear") == 0;
+}
+
+uint32_t lteBootDelayMs(int enrollPending) {
+  return enrollPending ? 10000UL : 60000UL;
+}
+
+uint32_t lteEnrollFastDelayMs(unsigned fails) {
+  static const uint32_t kDelays[] = {30000UL, 60000UL, 120000UL, 300000UL};
+  if (fails >= 3) return 300000UL;
+  return kDelays[fails];
+}
+
 bool lteParseQgdcnt(const char* text, unsigned long* tx, unsigned long* rx) {
   if (!text || !tx || !rx) return false;
   const char* p = strstr(text, "+QGDCNT:");

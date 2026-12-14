@@ -72,6 +72,42 @@ if ! $CXX -o "$TD/tls" "$HERE/test_tls_setup.cpp" \
 fi
 "$TD/tls" || fail=1
 
+if ! $CXX -o "$TD/sim" "$HERE/test_sim_detect.cpp" \
+  "$ROOT/examples/simple_repeater/lte/SimDetect.cpp"; then
+  say "FAIL compile sim"
+  exit 1
+fi
+"$TD/sim" || fail=1
+
+if ! $CXX -o "$TD/atcmd" "$HERE/test_at_cmd.cpp" \
+  "$ROOT/examples/simple_repeater/lte/AtCmd.cpp"; then
+  say "FAIL compile atcmd"
+  exit 1
+fi
+"$TD/atcmd" || fail=1
+
+if ! $CXX -o "$TD/push" "$HERE/test_push_wake.cpp" \
+  "$ROOT/examples/simple_repeater/lte/PushWake.cpp"; then
+  say "FAIL compile push"
+  exit 1
+fi
+"$TD/push" || fail=1
+
+if ! $CXX -o "$TD/cli" "$HERE/test_cli_table.cpp" \
+  "$ROOT/examples/simple_repeater/lte/RemoteCmd.cpp"; then
+  say "FAIL compile cli table"
+  exit 1
+fi
+"$TD/cli" || fail=1
+
+if ! grep -q 'adc.multiplier' "$ROOT/src/helpers/CommonCLI.cpp" || \
+   ! grep -q '%.3f' "$ROOT/src/helpers/CommonCLI.cpp"; then
+  say "FAIL adc.multiplier reply shape"
+  fail=1
+else
+  say "PASS adc.multiplier stays in CommonCLI"
+fi
+
 # CA bundle: expected subjects, each cert parses, notAfter after 2027-01-01.
 HDR="$ROOT/examples/simple_repeater/lte/CaBundle.h"
 python3 - "$HDR" "$TD" << 'PY' || fail=1

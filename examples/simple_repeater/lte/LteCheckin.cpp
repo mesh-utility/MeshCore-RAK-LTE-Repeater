@@ -9,7 +9,13 @@
 #include "LteCfgText.h"
 #include "EnrollWire.h"
 #include "RemoteCmd.h"
+#include "SimDetect.h"
+#include "AtCmd.h"
 #include "TlsSetup.h"
+#include "ModemPolicy.h"
+#include "PushWake.h"
+#include "CliParse.h"
+#include "LteCliTable.h"
 #include <nrf.h>
 #if defined(LTE_OTA) && LTE_OTA
 #include "LteOta.h"
@@ -43,7 +49,8 @@
 //   loc_res   string  ok|moved|unchanged|nofix|poor|lowbatt|modem|off|aborted
 //                     (omit if no auto-location run yet)
 //   loc_req   string  "server" on a follow-up check-in answering a locate request
-// Wake codes: 0 timer, 1 boot, 3 locate follow-up. Code 2 is retired and is not sent.
+// Wake codes: 0 timer, 1 boot, 3 locate follow-up, 4 cloud-message UDP nudge.
+// Code 2 is retired and is not sent. The portal stores wake as an integer.
 // A check-in that becomes due while a GPS run is in progress waits until Idle.
 //
 // Exact vs coarse: serial, LTE check-in JSON, a dashboard cli job
@@ -87,14 +94,12 @@ static const char* kPendPath = "/lte.pending";
 
 static const uint32_t kBootDelayMs = 60000UL;
 static const uint32_t kSessionMs = 180000UL;
-static const uint32_t kShutMs = 30000UL;
-static const uint32_t kLowRetryMs = 3600000UL;
 static const int kMinInterval = 60;
 static const int kMaxInterval = 604800;
-static const uint32_t kBackoffMinMs = 300000UL; // 5 min, then 10, 20, ... cap at interval
+// Failure ladder is lteNextBackoffMs: 5 min, then double, cap min(interval, 1 h).
+// A denied enroll waits lteEnrollFailWaitMs (at least 1 h, never the 24 h heartbeat).
 static const int kMaxPending = 4;
 static const int kMaxAcks = 6;
-static const uint32_t kEnrollBackoffMs = 3600000UL;
 static const char* kCfgTmp = "/lte.cfg.tmp";
 
 #ifndef LTE_DEFAULT_URL
@@ -110,7 +115,7 @@ static const char* kCfgTmp = "/lte.cfg.tmp";
 #define LTE_DEFAULT_APN ""
 #endif
 #ifndef LTE_DEFAULT_INTERVAL_SEC
-#define LTE_DEFAULT_INTERVAL_SEC 43200
+#define LTE_DEFAULT_INTERVAL_SEC 86400
 #endif
 #ifndef LTE_MIN_BATT_MV
 #define LTE_MIN_BATT_MV 3400
@@ -124,10 +129,11 @@ enum class Phase : uint8_t {
   Checkin,
   Http,
   Shutting,
-  Bench
+  Bench,
+  Push
 };
-enum class Goal : uint8_t { None, Checkin };
-enum class BenchKind : uint8_t { None, Test, TestScan, Gps, At };
+enum class Goal : uint8_t { None, Checkin, Maintain };
+enum class BenchKind : uint8_t { None, Test, TestScan, Gps, At, Reset };
 enum class GpsRunKind : uint8_t { Boot, Periodic, Locate };
 enum class LocReq : uint8_t { None, Server };
 enum class LocRes : uint8_t {
@@ -193,11 +199,25 @@ static bool gAwait = false;
 static int gAtTries = 0;
 static uint32_t gWaitUntil = 0;
 static uint32_t gSessionT0 = 0;
-static uint32_t gShutT0 = 0;
 static uint32_t gNextDue = 0;
 static bool gBootWake = true;
 static bool gForceCheckin = false;
 static int gWakeCode = 0;
+// UDP SERVICE listener on the registered modem. Default on. No eDRX, no
+// AT+QSCLK, no RI pin, no DTR. lte.push only means "listen on this port".
+static uint8_t gPushOn = 1;
+static uint16_t gPushPort = PUSH_PORT_DEFAULT;
+static uint8_t gPushUp = 0;
+static uint8_t gPushWake = 0;
+static uint8_t gPushReported = 0;
+static uint8_t gPushUrcCfg = 0;
+static uint8_t gPushNeedQird = 0;
+static uint8_t gPushPendingWake = 0;
+static uint8_t gPushCloseFirst = 0;
+static uint8_t gPushYield = 0;
+static int gPushStep = 0;
+static uint32_t gPushRetry = 0;
+static PushLimit gPushLim;
 
 static bool gLoggedToken = false;
 static uint16_t gLastMv = 0;
@@ -220,18 +240,39 @@ static bool gHaveCheckin = false;
 static uint32_t gLastOkMs = 0;
 static uint8_t gFailCount = 0;
 static uint32_t gBackoffMs = 0;
+// Fast SIM ladder is measured from boot, and restarted by any lte.* change.
+static uint32_t gSimFastEpoch = 0;
+static SimDetMode gSimDet = SIMDET_AUTO;
+static bool gSimDetTried = false;
+static bool gSimRebooted = false;
+static bool gSimDetNote = false;
+static bool gSnapReady = false;
+static SimSnap gSnap;
+static int gSimSub = 0;
+static uint32_t gCpinT0 = 0;
+static bool gCpinArmed = false;
+static SimCpinKind gSimFailKind = SIM_CPIN_NONE;
+static int gBenchSim = 0;
+static bool gSawCsq = false;
+static bool gSawReg = false;
+static bool gSawOp = false;
 static bool gLoggedCfg = false;
-static bool gForcedOff = false;
 static bool gAborting = false;
+static uint32_t gMaintainNext = 0;
+static int gModemFault = 0;
+static int gDidRecover = 0;
+static int gLightSent = 0;
+static mesh::MainBoard* gBoard = nullptr;
 
 static BenchKind gBench = BenchKind::None;
 static int gBenchStep = 0;
 static int gBenchTries = 0;
 static bool gAtPass = false;
 static bool gCpinMissing = false;
-static char gAtPending[140];
+static char gAtPending[AT_USER_MAX + 1];
+static uint16_t gAtLen = 0;
 static uint32_t gAtTimeoutMs = 10000;
-static uint32_t gAtIdleMs = 120000;
+static uint32_t gAtIdleMs = 600000;
 static uint32_t gAtIdleDeadline = 0;
 static uint32_t gGpsDeadline = 0;
 static uint32_t gGpsTimeoutMs = 300000UL;
@@ -288,6 +329,20 @@ static bool gExactOverlay = false;
 static bool (*gGetStored)(double* lat, double* lon) = nullptr;
 static bool (*gApplyLoc)(double lat, double lon) = nullptr;
 static char gAtShown[44];
+static char gAtGateNote[80];
+static bool gSimGateDone = false;
+static uint32_t gSimGateT0 = 0;
+static SimCpinParse gGateCpin;
+static SimTrack gTrack;
+static char gIccidNote[32];
+static int gIccidTries = 0;
+static int gSimCmdTries = 0;
+static int gResetStep = 0;
+static uint32_t gResetT0 = 0;
+static int gResetCycled = 0;
+static int gResetLeft = 0;
+static int gResetProbing = 0;
+static int gResetProbeOk = 0;
 static bool gWorkerCli = false;
 static bool gAdminAuth = false;
 static bool gUserCheckin = false;
@@ -368,12 +423,21 @@ static void lastBegin(const char* kind, const char* head);
 static void gpsBodyWrite(const char* extra);
 static void noteUserCheckinResult(bool ok);
 static bool startBench(BenchKind k);
+static bool issueN(const char* cmd, uint16_t n, uint32_t timeoutMs);
+static void clearAtPending();
+static bool retrySimQuery(const char* buf);
+static void noteIccidFail(const char* buf);
+static void resetPump(bool have, BG77Modem::Status st);
 static bool saveCfg();
 static bool enrollPending();
 static bool urlUsable();
 static bool sessionWanted();
 static void failEnroll(const char* why, bool answered);
 static void failHttp(const char* why);
+static void stopLteSession();
+static uint8_t currentModemReport();
+static void onPortalGone();
+static bool clearPortalCreds();
 static void maybeWipeEnroll();
 static bool commitEnroll(const char* id, const char* token);
 static void httpFinished();
@@ -390,6 +454,9 @@ static void gpsApplyAcceptedFix();
 static void gpsNoteNoFix();
 static bool atAsksPosition(const char* cmd);
 static void clearExactOverlay();
+static void snapFromSession();
+static void appendSimLast();
+static void noteLteSettingChanged();
 
 static bool configured() {
   if (!tokenReady()) return false;
@@ -401,6 +468,13 @@ static bool configured() {
 
 // A usable enroll key with no real token. A stored token wins: the key is ignored.
 static bool enrollPending() { return lteEnrollKeyOk(gEnroll) && !tokenReady(); }
+
+// lte status enroll: pending (key, no token), enrolled (token), or none.
+static const char* enrollStateWord() {
+  if (tokenReady()) return "enrolled";
+  if (enrollPending()) return "pending";
+  return "none";
+}
 
 static bool urlUsable() {
   return gUrl[0] && validUrl(gUrl) && strstr(gUrl, "worker.example") == nullptr;
@@ -424,10 +498,13 @@ static const char* busyWord() {
   if (gOtaHold && gPhase == Phase::Idle) return "hold";
 #endif
   if (gPhase == Phase::Idle) return "-";
+  if (gPhase == Phase::Push) return "push";
+  if (gGoal == Goal::Maintain) return "reg";
   if (gPhase == Phase::Bench || gPhase == Phase::Powering || gBench != BenchKind::None) {
     if (gBench == BenchKind::Test || gBench == BenchKind::TestScan) return "test";
     if (gBench == BenchKind::Gps) return "gps";
     if (gBench == BenchKind::At) return "at";
+    if (gBench == BenchKind::Reset) return "reset";
     if (gPhase == Phase::Bench) return "at";
   }
   return "checkin";
@@ -435,20 +512,7 @@ static const char* busyWord() {
 
 static bool lteBusy() { return strcmp(busyWord(), "-") != 0; }
 
-static uint32_t nextBackoffMs() {
-  uint32_t cap = gInterval * 1000UL;
-  uint32_t b = kBackoffMinMs;
-  if (b > cap) b = cap;
-  for (uint8_t i = 0; i < gFailCount; i++) {
-    if (b >= cap) {
-      b = cap;
-      break;
-    }
-    uint32_t n = b * 2UL;
-    b = (n < b || n > cap) ? cap : n;
-  }
-  return b;
-}
+static uint32_t nextBackoffMs() { return lteNextBackoffMs(gInterval, gFailCount); }
 
 static void noteAttemptDone(bool ok) {
   noteUserCheckinResult(ok);
@@ -461,7 +525,17 @@ static void noteAttemptDone(bool ok) {
     gLastOkMs = now;
     gNextDue = now + gInterval * 1000UL;
   } else {
-    gBackoffMs = nextBackoffMs();
+    // Pending enroll, and the portal has not answered: 30s, 60s, 2 min, 5 min,
+    // then every 5 min. A 404 or a bad enroll body is overwritten by failEnroll.
+    // SIM missing / not ready / pin / puk / failure: 30 s, 60 s, 2 min, then
+    // 5 min for the first hour after boot or an lte.* change. Never the 24 h
+    // heartbeat. sim failure does not clear the enroll key or the token.
+    // A pending enroll that failed for some other reason keeps its own ladder.
+    int fast = simReasonIsFast(gLastResult);
+    uint32_t age = (uint32_t)(now - gSimFastEpoch);
+    uint32_t normal = nextBackoffMs();
+    if (!fast && enrollPending()) normal = lteEnrollFastDelayMs(gFailCount);
+    gBackoffMs = simRetryDelayMs(fast, age, gFailCount, normal);
     if (gFailCount < 250) gFailCount++;
     gNextDue = now + gBackoffMs;
   }
@@ -538,12 +612,6 @@ static bool cmeIs(const char* raw, int code, const char* hint) {
   if (got == code) return true;
   if (got >= 0 && got != code) return false;
   return hint && hint[0] && containsNoCase(raw, hint);
-}
-
-static bool simMissingResp(const char* buf) {
-  if (!buf) return false;
-  if (containsNoCase(buf, "not inserted") || containsNoCase(buf, "sim not inserted")) return true;
-  return cmeCode(buf) == 10;
 }
 
 static void noteImei(const char* buf) {
@@ -756,6 +824,66 @@ static void lastBodyAdd(const char* str) {
   lastEntryCommit(sepAt, sepLen, slot[0] != 0);
 }
 
+static void snapFromSession() {
+  if (!gSnapReady) {
+    simSnapInit(&gSnap);
+    gSnapReady = true;
+  }
+  if (gSawReg) gSnap.cereg = gReg;
+  if (gSawCsq) {
+    gSnap.csq = gCsq;
+    gSnap.haveRf = gHaveRf ? 1 : 0;
+    if (gHaveRf) {
+      gSnap.rsrp = gRsrp;
+      gSnap.rsrq = gRsrq;
+    }
+  }
+  if (gSawOp && gOp[0]) snprintf(gSnap.op, sizeof(gSnap.op), "%s", gOp);
+  if (gIccid[0] && !gSnap.iccid4[0]) {
+    size_t n = strlen(gIccid);
+    if (n >= 4) {
+      memcpy(gSnap.iccid4, gIccid + (n - 4), 4);
+      gSnap.iccid4[4] = 0;
+    }
+  }
+}
+
+static void appendSimLast() {
+  snapFromSession();
+  char lines[280];
+  if (simFormatLines(&gSnap, lines, sizeof(lines)) < 0) return;
+  char* p = lines;
+  while (*p) {
+    char* nl = strchr(p, '\n');
+    if (nl) *nl = 0;
+    lastBodyAdd(p);
+    if (!nl) break;
+    p = nl + 1;
+  }
+  if (gSimDetNote) lastBodyAdd("SIM detect disabled; modem reboot needed");
+  if (gIccidNote[0]) lastBodyAdd(gIccidNote);
+  {
+    char flap[96];
+    if (simTrackFlapLine(&gTrack, millis(), flap, sizeof(flap)) > 0) {
+      lastBodyAdd(flap);
+      lastBodyAdd(simTrackHint());
+    }
+  }
+  if (strcmp(gSnap.state, "not inserted") == 0) {
+    char hint[180];
+    if (simMissingUserLine(gSnap.cme, hint, sizeof(hint)) > 0) lastBodyAdd(hint);
+  }
+}
+
+static void noteLteSettingChanged() {
+  gSimFastEpoch = millis();
+  if (!simReasonIsFast(gLastResult)) return;
+  if (gPhase != Phase::Idle || !sessionWanted()) return;
+  uint32_t d = simFastDelayMs(gFailCount);
+  gBackoffMs = d;
+  gNextDue = millis() + d;
+}
+
 static bool textHasExactPos(const char* s) {
   if (!s || !s[0]) return false;
   return containsNoCase(s, "+QGPSLOC") || containsNoCase(s, "QGPS") || containsNoCase(s, "lat=") ||
@@ -902,6 +1030,7 @@ static void lastMarkAborted() {
   if (gBench == BenchKind::Gps) copyClip(kind, sizeof(kind), "gps");
   else if (gBench == BenchKind::Test || gBench == BenchKind::TestScan) copyClip(kind, sizeof(kind), "test");
   else if (gBench == BenchKind::At) copyClip(kind, sizeof(kind), "at");
+  else if (gBench == BenchKind::Reset) copyClip(kind, sizeof(kind), "reset");
   else if (gGoal == Goal::Checkin || gUserCheckin) copyClip(kind, sizeof(kind), "checkin");
   else if (gLastKind[0]) copyClip(kind, sizeof(kind), gLastKind);
   else copyClip(kind, sizeof(kind), "lte");
@@ -913,16 +1042,27 @@ static void lastMarkAborted() {
 }
 
 static void noteUserCheckinResult(bool ok) {
-  if (!gUserCheckin) return;
-  gUserCheckin = false;
   if (ok) {
+    if (!gUserCheckin) return;
+    gUserCheckin = false;
     lastBegin("checkin", "checkin: ok");
+    if (gIccidNote[0]) lastBodyAdd(gIccidNote);
+    {
+      char flap[96];
+      if (simTrackFlapLine(&gTrack, millis(), flap, sizeof(flap)) > 0) {
+        lastBodyAdd(flap);
+        lastBodyAdd(simTrackHint());
+      }
+    }
     return;
   }
+  // Automatic failures are visible on `lte last`, not only a user `lte checkin`.
+  gUserCheckin = false;
   char b[96];
   const char* why = gLastResult[0] ? gLastResult : "fail";
   snprintf(b, sizeof(b), "checkin: FAIL %.48s", why);
   lastBegin("checkin", b);
+  appendSimLast();
 }
 
 static void trimCopy(char* dst, size_t cap, const char* src) {
@@ -988,14 +1128,24 @@ static bool saveCfg() {
                    "url=%s\nid=%s\ntoken=%s\napn=%s\ninterval=%lu\nminv=%u\nmode=%s\n"
                    "tls=%s\nca_len=%lu\nca_xor=%u\n"
                    "gps=%s\ngps_int=%lu\ngps_move=%lu\ngps_mesh=%s\ngps_grid=%lu\nclock_auto=%s\n"
-                   "loc=%s\n",
+                   "loc=%s\nsimdet=%s\n",
                    gUrl, gId, gToken, gApn, (unsigned long)gInterval, (unsigned)gMinV, mode,
                    gTlsVerify ? "verify" : "off",
                    (unsigned long)(gCaHave ? gCaLen : 0), (unsigned)(gCaHave ? gCaXor : 0),
                    gGpsOn ? "on" : "off", (unsigned long)gGpsIntHours, (unsigned long)gGpsMoveM,
                    gGpsMesh == GpsMesh::Coarse ? "coarse" : "off", (unsigned long)gGpsGridM,
-                   gClockAuto ? "on" : "off", lteLocName(gLocPol));
+                   gClockAuto ? "on" : "off", lteLocName(gLocPol), simDetName(gSimDet));
   if (n < 0 || (size_t)n >= sizeof(buf)) return false;
+  if (!gPushOn) {
+    int m = snprintf(buf + n, sizeof(buf) - (size_t)n, "push=off\n");
+    if (m < 0 || (size_t)m >= sizeof(buf) - (size_t)n) return false;
+    n += m;
+  }
+  if (gPushPort != PUSH_PORT_DEFAULT) {
+    int m = snprintf(buf + n, sizeof(buf) - (size_t)n, "push_port=%u\n", (unsigned)gPushPort);
+    if (m < 0 || (size_t)m >= sizeof(buf) - (size_t)n) return false;
+    n += m;
+  }
   if (gEnroll[0]) {
     int m = snprintf(buf + n, sizeof(buf) - (size_t)n, "enroll=%s\n", gEnroll);
     if (m < 0 || (size_t)m >= sizeof(buf) - (size_t)n) return false;
@@ -1094,6 +1244,9 @@ static void applyDefaults() {
   gExactMs = 0;
   gEnroll[0] = 0;
   gLocPol = LteLocPolicy::Hidden;
+  gSimDet = SIMDET_AUTO;
+  gPushOn = 1;
+  gPushPort = PUSH_PORT_DEFAULT;
 #if defined(LTE_OTA) && LTE_OTA
   lteOtaApplyDefaults();
 #endif
@@ -1143,6 +1296,19 @@ static void loadCfg() {
     }
     else if (strcmp(line, "apn") == 0) copyClip(gApn, sizeof(gApn), v);
     else if (strcmp(line, "interval") == 0) gInterval = (uint32_t)strtoul(v, nullptr, 10);
+    else if (strcmp(line, "push") == 0) {
+      char tmp[8];
+      copyClip(tmp, sizeof(tmp), v);
+      lteCfgStripCr(tmp);
+      int on = 1;
+      if (pushParseOn(tmp, &on)) gPushOn = (uint8_t)on;
+    } else if (strcmp(line, "push_port") == 0) {
+      char tmp[8];
+      copyClip(tmp, sizeof(tmp), v);
+      lteCfgStripCr(tmp);
+      uint16_t port = 0;
+      if (pushParsePort(tmp, &port)) gPushPort = port;
+    }
     else if (strcmp(line, "minv") == 0) gMinV = (uint16_t)strtoul(v, nullptr, 10);
     else if (strcmp(line, "mode") == 0) {
       // mode=sms is a retired text-message mode. Load it as periodic.
@@ -1181,6 +1347,12 @@ static void loadCfg() {
     } else if (strcmp(line, "gps_mesh") == 0) {
       if (strcmp(v, "off") == 0) gGpsMesh = GpsMesh::Off;
       else if (strcmp(v, "coarse") == 0) gGpsMesh = GpsMesh::Coarse;
+    } else if (strcmp(line, "simdet") == 0) {
+      char tmp[8];
+      copyClip(tmp, sizeof(tmp), v);
+      lteCfgStripCr(tmp);
+      SimDetMode mode = SIMDET_AUTO;
+      if (simDetParse(tmp, &mode)) gSimDet = mode;
     } else if (strcmp(line, "gps_grid") == 0) {
       unsigned long m = strtoul(v, nullptr, 10);
       if (m >= 100UL && m <= 50000UL) gGpsGridM = (uint32_t)m;
@@ -1289,8 +1461,24 @@ static void dropPending(int index) {
   savePending();
 }
 
+static void clearAtPending() {
+  gAtPending[0] = 0;
+  gAtLen = 0;
+}
+
+static bool issueN(const char* cmd, uint16_t n, uint32_t timeoutMs) {
+  if (!gModem.startAtN(cmd, n, timeoutMs)) return false;
+  gAwait = true;
+  return true;
+}
+
 static bool issue(const char* cmd, uint32_t timeoutMs) {
-  if (!gModem.startAt(cmd, timeoutMs)) return false;
+  if (!cmd || !cmd[0]) return false;
+  return issueN(cmd, (uint16_t)strlen(cmd), timeoutMs);
+}
+
+static bool issueUrc(const char* cmd, uint32_t timeoutMs, const char* urc) {
+  if (!gModem.startAtUrc(cmd, timeoutMs, urc)) return false;
   gAwait = true;
   return true;
 }
@@ -1313,31 +1501,143 @@ static void copySess() {
   hostFromUrl(gSessUrl);
 }
 
-static void beginShutdown() {
-  // QPOWD / power-off after every check-in. The SSL context does not survive QPOWD.
+// End the session and leave the modem up. GNSS bias goes low. A board reboot
+// or power-off still runs, without powering the BG77 down first: the next
+// boot probes AT so a PWRKEY pulse does not toggle a live module off.
+static void endSessionStay() {
   gDoEnroll = false;
-  gPhase = Phase::Shutting;
-  gShutT0 = millis();
-  gAwait = false;
   gModem.setGnssBias(false);
+#if FORK_MODEM_LIGHT_SLEEP
+  gModem.enableRiWake(true);
+#else
   gModem.enableRiWake(false);
-  gModem.requestShutdown();
+#endif
+  if (!gModem.isReady()) {
+    gReg = -1;
+    gSawReg = false;
+    if (!gMaintainNext) {
+      uint32_t t = millis() + MODEM_POWER_RETRY_MS;
+      gMaintainNext = t ? t : 1;
+    }
+  }
+  if (gBench == BenchKind::Test || gBench == BenchKind::TestScan) {
+    Serial.println("lte: modem stays on");
+    char sum[140];
+    snprintf(sum, sizeof(sum), "lte test: %s AT=%s IMEI=%s FW=%s", gAtPass ? "PASS" : "FAIL",
+             gAtPass ? "yes" : "no", gImei[0] ? gImei : "(none)", gModemFw[0] ? gModemFw : "(none)");
+    Serial.println(sum);
+    if (!gAborting) {
+      char head[96];
+      snprintf(head, sizeof(head), "test: %.4s IMEI=%.17s FW=%.40s", gAtPass ? "PASS" : "FAIL",
+               gImei[0] ? gImei : "(none)", gModemFw[0] ? gModemFw : "(none)");
+      lastSetHead("%s", head);
+    }
+  }
+  if (gGpsAuto) gpsAutoOnDone();
+  gAborting = false;
+  gBench = BenchKind::None;
+  clearAtPending();
+  gAwait = false;
+  gPhase = Phase::Idle;
+  gGoal = Goal::None;
+  bool reboot = gReboot;
+  bool poff = gPowerOff;
+  gReboot = false;
+  gPowerOff = false;
+  if (reboot && gBoard) gBoard->reboot();
+  if (poff && gBoard) gBoard->powerOff();
+}
+
+// Drop the portal enroll key, device id, and token. Every other RAM setting stays.
+// saveCfg rewrites /lte.cfg from that RAM, so url, apn, interval, mode, gps, and
+// the rest are written back. Identity and non-LTE flash settings are not touched.
+static bool clearPortalCreds() {
+  gEnroll[0] = 0;
+  copyClip(gId, sizeof(gId), LTE_DEFAULT_ID);
+  copyClip(gToken, sizeof(gToken), LTE_DEFAULT_TOKEN);
+  gDoEnroll = false;
+  gLoggedCfg = false;
+  gLoggedToken = false;
+  return saveCfg();
+}
+
+// Stop a check-in or bench. The modem stays registered. An in-progress
+// OTA/flash is aborted by the OTA path.
+static void stopLteSession() {
+  gForceCheckin = false;
+  clearAtPending();
+#if defined(LTE_OTA) && LTE_OTA
+  if (lteOtaBusy()) {
+    lteOtaRequestAbort();
+    return;
+  }
+  gOtaHold = false;
+#endif
+  if (gPhase == Phase::Idle && gBench == BenchKind::None && gGoal == Goal::None) return;
+  gAborting = true;
+  gGpsAuto = false;
+  endSessionStay();
+}
+
+// HTTP 410 on ingest or commands: the portal removed this device. Same end state
+// as `lte unenroll`, with no retry and no backoff storm.
+static void onPortalGone() {
+  Serial.println("lte: removed from portal, credentials cleared");
+  if (!clearPortalCreds()) Serial.println("lte: unenroll save failed");
+  resultSet("removed from portal");
+  lastBegin("checkin", "checkin: FAIL removed from portal");
+  gUserCheckin = false;
+  gBootWake = false;
+  gForceCheckin = false;
+  gFailCount = 0;
+  gBackoffMs = 0;
+  gNextDue = millis() + gInterval * 1000UL;
+  gGoal = Goal::None;
+  stopLteSession();
+}
+
+static void schedulePowerRetry() {
+  uint32_t t = millis() + MODEM_POWER_RETRY_MS;
+  gMaintainNext = t ? t : 1;
+  gModemFault = 1;
 }
 
 static void failSession(const char* why) {
-  if (gPhase == Phase::Shutting) return;
+  if (gPhase == Phase::Idle && gGoal == Goal::None) return;
   Serial.print("lte fail: ");
   Serial.println(why);
   resultSet(why);
-  if (gGoal == Goal::Checkin) {
+  bool checkin = (gGoal == Goal::Checkin);
+  bool maintain = (gGoal == Goal::Maintain);
+  if (checkin) {
     noteAttemptDone(false);
     if (gGpsWaitBoot) {
       gGpsWaitBoot = false;
       gGpsNextMs = millis();
     }
   }
+  int noAt = (why && strcmp(why, "no AT") == 0) ? 1 : 0;
+  // A silent UART must not keep the previous CEREG. One recover, then Error.
+  if (noAt) {
+    gSawReg = false;
+    gReg = -1;
+  }
+  if (noAt && !gDidRecover && modemNextAfterNoAt(0) == MODEM_NEXT_RECOVER) {
+    gDidRecover = 1;
+    schedulePowerRetry();
+    Serial.println("lte: no AT, power cycle");
+    gModem.startRecoverCycle();
+    gPhase = Phase::Powering;
+    gGoal = maintain || checkin ? gGoal : Goal::Maintain;
+    if (gGoal == Goal::None) gGoal = Goal::Maintain;
+    gSessionT0 = millis();
+    gAwait = false;
+    return;
+  }
+  if (!gModem.isReady() || noAt) schedulePowerRetry();
+  else if (maintain && gReg != 1 && gReg != 5) schedulePowerRetry();
   gGoal = Goal::None;
-  beginShutdown();
+  if (modemNextAfterSession() == MODEM_NEXT_STAY) endSessionStay();
 }
 
 static void sessionCommon(Goal goal) {
@@ -1353,12 +1653,24 @@ static void sessionCommon(Goal goal) {
   gStep = 0;
   gAtTries = 0;
   gAwait = false;
+  gSimRebooted = false;
+  gCpinArmed = false;
+  gSimSub = 0;
+  gSimFailKind = SIM_CPIN_NONE;
+  gBenchSim = 0;
+  gSawCsq = false;
+  gSawReg = false;
+  gSawOp = false;
+  gSimCmdTries = 0;
+  gIccidTries = 0;
+  gDidRecover = 0;
+  gLightSent = 0;
 }
 
 static void startPower(Goal goal) {
   sessionCommon(goal);
   gModemFw[0] = 0;
-  Serial.println("lte: check-in power on");
+  Serial.println(goal == Goal::Checkin ? "lte: check-in power on" : "lte: modem power on");
   if (!gModem.startPowerOn()) {
     failSession("power on rejected");
     return;
@@ -1366,13 +1678,22 @@ static void startPower(Goal goal) {
   gPhase = Phase::Powering;
 }
 
-// Modem is already Ready (OTA hold or a leftover session). Do not pulse PWRKEY:
-// that toggles a running BG77 off.
+// Modem is already Ready. Do not pulse PWRKEY. Re-probe CPIN, then CEREG,
+// then PDP, before TLS or HTTP.
 static void startCheckinHot() {
   sessionCommon(Goal::Checkin);
-  gStep = 7; // CEREG, then the normal check-in steps
+  gStep = 3;
   gPhase = Phase::Bringup;
   Serial.println("lte: check-in (modem already on)");
+}
+
+// Bring the already-on modem back to CEREG registered. No HTTP.
+static void startMaintainHot() {
+  sessionCommon(Goal::Maintain);
+  gStep = 0;
+  gMaintainNext = 0;
+  gPhase = Phase::Bringup;
+  Serial.println("lte: register (modem already on)");
 }
 
 static void logLast4(const char* label, const char* secret) {
@@ -1527,9 +1848,14 @@ static bool buildStatusJson() {
     if (!appendEsc(gJson, sizeof(gJson), &u, gModemFw)) return false;
     if (!jbAdd(gJson, sizeof(gJson), &u, "\"")) return false;
   }
+  if (!jbAdd(gJson, sizeof(gJson), &u, ",\"modem\":\"")) return false;
+  if (!jbAdd(gJson, sizeof(gJson), &u, modemReportWord(currentModemReport()))) return false;
+  if (!jbAdd(gJson, sizeof(gJson), &u, "\"")) return false;
   if (!jbAdd(gJson, sizeof(gJson), &u, ",\"msg\":\"")) return false;
   char msg[180];
-  snprintf(msg, sizeof(msg), "meshcore %s %s", gMeshVer, gLastResult[0] ? gLastResult : "boot");
+  snapFromSession();
+  simFormatMsgTrack(msg, sizeof(msg), gMeshVer, gLastResult[0] ? gLastResult : "boot", &gSnap, &gTrack,
+                    millis());
   if (!appendEsc(gJson, sizeof(gJson), &u, msg)) return false;
   if (!jbAdd(gJson, sizeof(gJson), &u, "\"")) return false;
   {
@@ -1579,10 +1905,21 @@ static bool buildStatusJson() {
       gLocReqJson = LocReq::None;
     }
   }
-  // int and iccid are best-effort. If they do not fit, keep the JSON we have.
+  // push, then int, then iccid. Each rolls back on its own so a tight buffer
+  // keeps the listener field ahead of the ICCID.
   {
     size_t mark = u;
     char extra[48];
+    char pfield[24];
+    if (pushStatusField(pfield, sizeof(pfield), gPushUp ? 1 : 0, gPushPort) > 0) {
+      snprintf(extra, sizeof(extra), ",\"push\":\"%s\"", pfield);
+      if (!jbAdd(gJson, sizeof(gJson), &u, extra) || u + 1 >= sizeof(gJson)) {
+        u = mark;
+        gJson[u] = 0;
+      }
+    }
+    gPushReported = gPushUp;
+    mark = u;
     snprintf(extra, sizeof(extra), ",\"int\":%lu", (unsigned long)gInterval);
     // Leave one byte for the closing brace. A field that would fill the
     // buffer is rolled back so the status object still ends.
@@ -1749,8 +2086,8 @@ static void handleWorkerCmd(const char* id, const char* command) {
     gPowerOff = true;
   } else if (prefixLower(cmd, "checkin_interval", &rest)) {
     while (*rest == ' ') rest++;
-    long sec = strtol(rest, nullptr, 10);
-    if (*rest == 0 || sec < kMinInterval || sec > kMaxInterval) {
+    long sec = 0;
+    if (!cliParseLong(rest, kMinInterval, kMaxInterval, &sec)) {
       addAck(id, cmd, "", "bad interval");
     } else {
       gInterval = (uint32_t)sec;
@@ -1794,7 +2131,10 @@ static void noteSignal(const char* buf) {
   const char* p = strstr(buf, "+CSQ:");
   if (p) {
     int a = 99, b = 99;
-    if (sscanf(p, "+CSQ: %d,%d", &a, &b) == 2) gCsq = a;
+    if (sscanf(p, "+CSQ: %d,%d", &a, &b) == 2) {
+      gCsq = a;
+      gSawCsq = true;
+    }
   }
   p = strstr(buf, "+QCSQ:");
   if (p) {
@@ -1804,6 +2144,7 @@ static void noteSignal(const char* buf) {
       gRsrp = rsrp;
       gRsrq = rsrq;
       gHaveRf = true;
+      gSawCsq = true;
     }
   }
   p = strstr(buf, "+COPS:");
@@ -1815,6 +2156,7 @@ static void noteSignal(const char* buf) {
       if (q2 && (size_t)(q2 - q1) < sizeof(gOp)) {
         memcpy(gOp, q1, (size_t)(q2 - q1));
         gOp[q2 - q1] = 0;
+        gSawOp = gOp[0] != 0;
       }
     }
   }
@@ -1884,17 +2226,16 @@ static void finishCheckin(bool ok) {
   Serial.println(ok ? "lte: check-in done" : "lte: check-in finished with error");
   if (maybeOtaAfter(ok)) return;
   gGoal = Goal::None;
-  beginShutdown();
+  endSessionStay();
 }
 
 static void failEnroll(const char* why, bool answered) {
   gDoEnroll = false;
   failSession(why);
   if (!answered) return;
-  // A 404 or a 200 with a bad body is rate-limited. Wait at least an hour,
-  // and at least one check-in interval. Do not keep the 5-minute ladder.
-  uint32_t wait = gInterval * 1000UL;
-  if (wait < kEnrollBackoffMs) wait = kEnrollBackoffMs;
+  // A 404 or a 200 with a bad body is rate-limited. Wait at least an hour.
+  // The interval part is capped at 1 h so a 24 h heartbeat does not stretch it.
+  uint32_t wait = lteEnrollFailWaitMs(gInterval);
   gFailCount = 0;
   gBackoffMs = wait;
   gNextDue = millis() + wait;
@@ -1903,8 +2244,6 @@ static void failEnroll(const char* why, bool answered) {
 static void failHttp(const char* why) {
   failSession(why);
 }
-
-static mesh::MainBoard* gBoard = nullptr;
 
 static bool prepHttp() {
   char path[80];
@@ -2013,6 +2352,15 @@ static bool isHttpRedirect(int code) {
 }
 
 static void httpOnResult(BG77Modem::Status st) {
+  // CME 13/14 after the session has started ends it. Credentials stay.
+  {
+    SimCpinParse p = simParseCpin(gModem.response());
+    if (p.cme == 13 || p.cme == 14) {
+      simTrackNoteCme(&gTrack, p.cme, millis());
+      failSession("sim failure");
+      return;
+    }
+  }
   if (gHsub == HSub::UrlWait) {
     if (st != BG77Modem::Status::Connect) {
       if (st == BG77Modem::Status::Error && strlen(gActiveUrl) > 255) {
@@ -2073,6 +2421,12 @@ static void httpOnResult(BG77Modem::Status st) {
       }
       gAwait = true;
       gHsub = HSub::RedirWait;
+      return;
+    }
+    // 410 on ingest or commands means the portal removed this device.
+    // Enroll (phase 5) keeps the 1-hour "enroll denied" path.
+    if (code == 410 && gHttpPhase != 5) {
+      onPortalGone();
       return;
     }
     if (code != 200) {
@@ -2155,13 +2509,227 @@ static void httpOnResult(BG77Modem::Status st) {
   }
 }
 
+static void ensureSnap() {
+  if (gSnapReady) return;
+  simSnapInit(&gSnap);
+  gSnapReady = true;
+}
+
+static void noteIccidFrom(const char* buf) {
+  char iccid[24];
+  if (!lteParseIccid(buf, iccid, sizeof(iccid))) return;
+  ensureSnap();
+  copyClip(gIccid, sizeof(gIccid), iccid);
+  simIccidLast4(buf, gSnap.iccid4);
+  simTrackOnIccid(&gTrack, iccid, millis());
+  gIccidNote[0] = 0;
+  // USB serial gets the full digit string. The mesh reply and the portal
+  // status body keep the shapes they already had (last 4, and the full
+  // cached digits in the existing "iccid" JSON field).
+  Serial.print("lte: iccid ");
+  Serial.println(gIccid);
+}
+
+static void noteDetFrom(const char* buf) {
+  int a = 0, b = 0;
+  if (!simParseQsimdet(buf, &a, &b)) return;
+  ensureSnap();
+  gSnap.detEn = a;
+  gSnap.detLvl = b;
+}
+
+static void noteStatFrom(const char* buf) {
+  int a = 0, b = 0;
+  if (!simParseQsimstat(buf, &a, &b)) return;
+  ensureSnap();
+  gSnap.statEn = a;
+  gSnap.statIns = b;
+}
+
+static void noteQiniFrom(const char* buf) {
+  int s = 0;
+  if (!simParseQinistat(buf, &s)) return;
+  ensureSnap();
+  gSnap.qini = s;
+}
+
+static bool retrySimQuery(const char* buf) {
+  SimCpinParse p = simParseCpin(buf);
+  if (!simCmdRetry(p.cme, gSimCmdTries)) {
+    gSimCmdTries = 0;
+    return false;
+  }
+  gSimCmdTries++;
+  simTrackNoteCme(&gTrack, p.cme, millis());
+  gWaitUntil = millis() + SIM_CPIN_GAP_MS;
+  return true;
+}
+
+static void noteIccidFail(const char* buf) {
+  SimCpinParse p = simParseCpin(buf);
+  if (p.cme < 0) return;
+  char note[32];
+  if (simIccidFailNote(p.cme, note, sizeof(note)) <= 0) return;
+  copyClip(gIccidNote, sizeof(gIccidNote), note);
+  lastBodyAdd(note);
+  if (simCmeRetryable(p.cme)) simTrackNoteCme(&gTrack, p.cme, millis());
+}
+
+// Step 3 sub-states after AT+CFUN=1. 0 QSIMDET?, 1 CPIN poll, 2 QSIMSTAT?,
+// 3 QINISTAT (failure only, or bit 0 promotes CPIN), 4 QCCID, 5 QSIMDET=0,0,
+// 6 CFUN=1,1 reboot.
+static bool issueSimCmd() {
+  const char* cmd = nullptr;
+  uint32_t t = 5000;
+  switch (gSimSub) {
+    case 0: cmd = "AT+QSIMDET?"; t = 3000; break;
+    case 1: cmd = "AT+CPIN?"; t = 5000; break;
+    case 2: cmd = "AT+QSIMSTAT?"; t = 3000; break;
+    case 3: cmd = "AT+QINISTAT"; t = 3000; break;
+    case 4: cmd = "AT+QCCID"; t = 5000; break;
+    case 5: cmd = "AT+QSIMDET=0,0"; t = 3000; break;
+    case 6:
+      gModem.expectReboot();
+      gSimGateDone = false;
+      cmd = "AT+CFUN=1,1";
+      t = 15000;
+      break;
+    default: return false;
+  }
+  return issue(cmd, t);
+}
+
+static bool simWantClear(SimCpinKind kind) {
+  return simShouldClearDet(gSimDet, kind, gSnap.detEn, gSimDetTried ? 1 : 0);
+}
+
+static void simMarkDetOff() {
+  gSimDetTried = true;
+  gSimDetNote = true;
+  Serial.println("SIM detect disabled; modem reboot needed");
+}
+
+static void onSimSub(BG77Modem::Status st) {
+  const char* buf = gModem.response();
+  ensureSnap();
+  // CFUN=1,1 (sub 6) often times out because the reboot drops the UART before OK.
+  if (gSimSub != 6 && st == BG77Modem::Status::Timeout) {
+    failSession("no AT");
+    return;
+  }
+  if (gSimSub == 0) {
+    if (st == BG77Modem::Status::Ok) gSimCmdTries = 0;
+    else if (retrySimQuery(buf)) return;
+    noteDetFrom(buf);
+    if (gSimDet == SIMDET_OFF && simWantClear(SIM_CPIN_NONE)) {
+      simMarkDetOff();
+      gSimSub = 5;
+      return;
+    }
+    gSimSub = 1;
+    gCpinT0 = millis();
+    gCpinArmed = true;
+    return;
+  }
+  if (gSimSub == 1) {
+    SimCpinParse p = simParseCpin(buf);
+    simTrackOnCpin(&gTrack, &p, millis());
+    uint32_t elapsed = gCpinArmed ? (uint32_t)(millis() - gCpinT0) : 0;
+    if (p.kind != SIM_CPIN_READY && p.kind != SIM_CPIN_PIN && p.kind != SIM_CPIN_PUK &&
+        simCpinAgain(p.kind, elapsed)) {
+      simSnapSetCpin(&gSnap, &p);
+      gWaitUntil = millis() + SIM_CPIN_GAP_MS;
+      return;
+    }
+    SimCpinParse shown = p;
+    if (p.kind != SIM_CPIN_READY && p.kind != SIM_CPIN_PIN && p.kind != SIM_CPIN_PUK &&
+        p.kind != SIM_CPIN_MISSING)
+      shown.kind = SIM_CPIN_RETRY;
+    simSnapSetCpin(&gSnap, &shown);
+    gSimFailKind = shown.kind;
+    gSimSub = 2;
+    return;
+  }
+  if (gSimSub == 2) {
+    if (st == BG77Modem::Status::Ok) gSimCmdTries = 0;
+    else if (retrySimQuery(buf)) return;
+    noteStatFrom(buf);
+    gSimSub = (gSimFailKind == SIM_CPIN_READY) ? 4 : 3;
+    return;
+  }
+  if (gSimSub == 3) {
+    if (st == BG77Modem::Status::Ok) gSimCmdTries = 0;
+    else if (retrySimQuery(buf)) return;
+    int qini = -1;
+    if (simParseQinistat(buf, &qini)) {
+      ensureSnap();
+      gSnap.qini = qini;
+    }
+    if (gSimFailKind != SIM_CPIN_PIN && gSimFailKind != SIM_CPIN_PUK && simQiniCpinReady(qini)) {
+      SimCpinParse ready;
+      ready.kind = SIM_CPIN_READY;
+      ready.cme = gSnap.cme;
+      gSimFailKind = SIM_CPIN_READY;
+      simSnapSetCpin(&gSnap, &ready);
+      simTrackOnCpin(&gTrack, &ready, millis());
+    }
+    gSimSub = 4;
+    return;
+  }
+  if (gSimSub == 4) {
+    if (st != BG77Modem::Status::Ok) {
+      if (retrySimQuery(buf)) return;
+      noteIccidFail(buf);
+    } else {
+      gSimCmdTries = 0;
+      noteIccidFrom(buf);
+    }
+    if (gSimFailKind == SIM_CPIN_READY) {
+      gStep = 4;
+      return;
+    }
+    if (gSimFailKind == SIM_CPIN_MISSING && simWantClear(SIM_CPIN_MISSING) && !gSimRebooted) {
+      simMarkDetOff();
+      gSimSub = 5;
+      return;
+    }
+    failSession(simFailReason(gSimFailKind));
+    return;
+  }
+  if (gSimSub == 5) {
+    if (st == BG77Modem::Status::Ok) {
+      gSimSub = 6;
+      return;
+    }
+    gSimDetTried = true;
+    failSession(simFailReason(gSimFailKind == SIM_CPIN_NONE ? SIM_CPIN_MISSING : gSimFailKind));
+    return;
+  }
+  gSimRebooted = true;
+  if (st == BG77Modem::Status::Ok || st == BG77Modem::Status::Timeout) {
+    // Manual: AT+QSIMDET takes effect after a reboot. AT+CFUN=1,1 is that
+    // reboot (<rst>=1 is valid only with <fun>=1). Once per session.
+    gModem.armRebootWait();
+    gPhase = Phase::Powering;
+    gStep = 0;
+    gSimSub = 0;
+    gCpinArmed = false;
+    gAwait = false;
+    gSessionT0 = millis();
+    return;
+  }
+  failSession(simFailReason(gSimFailKind == SIM_CPIN_NONE ? SIM_CPIN_MISSING : gSimFailKind));
+}
+
 static void startBringupStep() {
   const uint32_t t = 8000;
   switch (gStep) {
     case 0: issue("AT", 2000); break;
     case 1: issue("ATE0", 3000); break;
     case 2: issue("AT+CFUN=1", 15000); break;
-    case 3: issue("AT+CPIN?", 5000); break;
+    case 3:
+      if (!issueSimCmd()) failSession("bringup at");
+      break;
     case 4: issue("AT+QCFG=\"nwscanseq\",0203,1", t); break;
     case 5: issue("AT+QCFG=\"iotopmode\",0,1", t); break;
     case 6: issue("AT+CPSMS=0", t); break;
@@ -2179,29 +2747,54 @@ static void onBringup(BG77Modem::Status st) {
     failSession("no AT");
     return;
   }
+  // gDidRecover stays set for this session so a second silence fails the
+  // session instead of cycling PWRKEY again. The next session clears it.
   if (gStep == 3) {
-    if (simMissingResp(gModem.response())) {
-      failSession("sim missing");
-      return;
-    }
-    if (st != BG77Modem::Status::Ok || !strstr(gModem.response(), "READY")) {
-      failSession("sim not ready");
-      return;
-    }
-  } else if (gStep == 7) {
+    onSimSub(st);
+    return;
+  }
+  if (st == BG77Modem::Status::Timeout) {
+    failSession("no AT");
+    return;
+  }
+  if (gStep == 7) {
     if (st == BG77Modem::Status::Ok) {
       int reg = ceregStat(gModem.response());
-      gReg = reg;
-      if (reg == 1 || reg == 5) {
-        gPhase = Phase::Checkin;
-        gStep = 0;
-        gAtTries = 0;
+      if (reg >= 0) {
+        gReg = reg;
+        gSawReg = true;
+      }
+    }
+#if FORK_MODEM_LIGHT_SLEEP
+    if ((gReg == 1 || gReg == 5) && !gLightSent && modemLightSleepAt()) {
+      gLightSent = 1;
+      gModem.enableRiWake(true);
+      pinMode(WB_I2C2_SCL, OUTPUT);
+      digitalWrite(WB_I2C2_SCL, HIGH);
+      issue(modemLightSleepAt(), 5000);
+      return;
+    }
+#else
+    (void)modemLightSleepAt();
+#endif
+    if (gReg == 1 || gReg == 5) {
+      gModemFault = 0;
+      gMaintainNext = 0;
+      gDidRecover = 0;
+      if (gGoal == Goal::Maintain) {
+        Serial.println("lte: registered, modem stays on");
+        resultSet("registered");
+        endSessionStay();
         return;
       }
-      if (reg == 3) {
-        failSession("registration denied");
-        return;
-      }
+      gPhase = Phase::Checkin;
+      gStep = 0;
+      gAtTries = 0;
+      return;
+    }
+    if (gReg == 3) {
+      failSession("registration denied");
+      return;
     }
     if ((uint32_t)(millis() - gSessionT0) > kSessionMs - 15000UL) {
       failSession("no registration");
@@ -2247,6 +2840,7 @@ static void startCheckinStep() {
     if (!gTlsSaw) {
       bool match = gCaHave && tlsCaMatches(gCaLen, gCaXor);
       tlsDriveInit(&gTls, gTlsVerify, match);
+      if (gClockGet) tlsDriveSetMeshEpoch(&gTls, gClockGet());
       gTlsSaw = true;
     }
     if (!tlsDriveNext(&gTls)) {
@@ -2269,7 +2863,13 @@ static void startCheckinStep() {
       gAwait = true;
       return;
     }
-    if (!gTls.cmd[0] || !issue(gTls.cmd, 8000)) failSession("tls: sslcfg");
+    if (!gTls.cmd[0]) {
+      failSession("tls: sslcfg");
+      return;
+    }
+    uint32_t ms = (gTls.at_ms > 0) ? (uint32_t)gTls.at_ms : 8000UL;
+    bool started = gTls.urc[0] ? issueUrc(gTls.cmd, ms, gTls.urc) : issue(gTls.cmd, ms);
+    if (!started) failSession("tls: sslcfg");
     return;
   }
   if (gStep == 101) {
@@ -2291,11 +2891,56 @@ static void startCheckinStep() {
   } else if (gStep == 6) issue("AT+QIACT=1", 60000);
   else if (gStep == 7) issue("AT+CGPADDR=1", 8000);
   else if (gStep == 8) issue("AT+QCCID", 5000);
+  else if (gStep == 9) issue("AT+QURCCFG=\"urcport\",\"uart1\"", 5000);
+  else if (gStep == 10) {
+    if (pushOpenCmd(gCmd, sizeof(gCmd), gPushPort) < 0 || !issueUrc(gCmd, 15000, "+QIOPEN:")) {
+      gPushUp = 0;
+      gPushCloseFirst = 1;
+      gPushRetry = millis() + 30000UL;
+      gStep = 100;
+      gTlsSaw = false;
+      startCheckinStep();
+    }
+  }
 }
 
 static void onCheckin(BG77Modem::Status st) {
+  // Listener open is best-effort. A miss must not fail the check-in.
+  // The status JSON is built later, so a socket that opens here is reported up.
+  if (gStep == 9 || gStep == 10) {
+    if (gStep == 9) gPushUrcCfg = 1;
+    if (gStep == 10) {
+      PushUrcScan sc;
+      pushUrcInit(&sc);
+      pushScanUrc(gModem.response(), PUSH_CONN_ID, &sc);
+      PushDecide d;
+      pushDecide(&sc, &d);
+      if (d.up) {
+        gPushUp = 1;
+        gPushCloseFirst = 0;
+        gPushRetry = 0;
+        Serial.print("lte push: listening udp ");
+        Serial.println((unsigned)gPushPort);
+      } else {
+        gPushUp = 0;
+        gPushCloseFirst = 1;
+        gPushRetry = millis() + 30000UL;
+      }
+    }
+    gStep = (gStep == 9) ? 10 : 100;
+    if (gStep == 100) gTlsSaw = false;
+    gAtTries = 0;
+    return;
+  }
+  // TLS (step 100) can sit until its own deadline. Any other silence is a dead AT.
+  if (gStep != 100 && st == BG77Modem::Status::Timeout) {
+    failSession("no AT");
+    return;
+  }
   if (gStep == 100) {
-    if (st == BG77Modem::Status::Ok) lteCheckinOfferNetTime(gModem.response());
+    // QLTS/CCLK complete as OK. A +QNTP URC is Urc; the following re-read is OK.
+    if (st == BG77Modem::Status::Ok || st == BG77Modem::Status::Urc)
+      lteCheckinOfferNetTime(gModem.response());
     if (!tlsDriveResult(&gTls, tlsResOf(st), gModem.response())) {
       failSession(gTls.err[0] ? gTls.err : "tls: sslcfg");
       return;
@@ -2332,8 +2977,34 @@ static void onCheckin(BG77Modem::Status st) {
     }
   }
   if (gStep == 8) {
-    char iccid[24];
-    if (lteParseIccid(gModem.response(), iccid, sizeof(iccid))) copyClip(gIccid, sizeof(gIccid), iccid);
+    if (st == BG77Modem::Status::Ok) {
+      gIccidTries = 0;
+      noteIccidFrom(gModem.response());
+    } else {
+      SimCpinParse p = simParseCpin(gModem.response());
+      if (simCmdRetry(p.cme, gIccidTries)) {
+        gIccidTries++;
+        simTrackNoteCme(&gTrack, p.cme, millis());
+        gWaitUntil = millis() + SIM_CPIN_GAP_MS;
+        return;
+      }
+      gIccidTries = 0;
+      noteIccidFail(gModem.response());
+    }
+  } else {
+    SimCpinParse p = simParseCpin(gModem.response());
+    if (p.cme == 13 || p.cme == 14) {
+      if (simCmdRetry(p.cme, gSimCmdTries)) {
+        gSimCmdTries++;
+        simTrackNoteCme(&gTrack, p.cme, millis());
+        gWaitUntil = millis() + SIM_CPIN_GAP_MS;
+        return;
+      }
+      simTrackNoteCme(&gTrack, p.cme, millis());
+      failSession("sim failure");
+      return;
+    }
+    gSimCmdTries = 0;
   }
   bool requiredFail = (st != BG77Modem::Status::Ok);
   // eDRX off, signal, COPS, CGMR, QCCID, and an already-active QIACT are optional.
@@ -2350,8 +3021,12 @@ static void onCheckin(BG77Modem::Status st) {
   if (gStep == 1 && st != BG77Modem::Status::Ok) gCsq = 99;
   gStep++;
   if (gStep == 9) {
-    gStep = 100;
-    gTlsSaw = false;
+    // Open the UDP listener before TLS and the status POST when it is not
+    // already up. A half-open id is left for the idle re-arm (close, then open).
+    if (!(gPushOn && !gPushUp && !gPushCloseFirst)) {
+      gStep = 100;
+      gTlsSaw = false;
+    }
   }
 }
 
@@ -2363,70 +3038,334 @@ static void sampleBatt(mesh::MainBoard& board, uint32_t now) {
   gLastMv = mv;
 }
 
+static bool checkinDue(uint32_t now) {
+  if (gForceCheckin) return true;
+  if (gMode == Mode::Off) return false;
+  if (!sessionWanted()) return false;
+  return due(gNextDue, now);
+}
+
+enum : int {
+  kPushClose = 1,
+  kPushQird = 2,
+  kPushUrc = 3,
+  kPushGp = 4,
+  kPushAct = 5,
+  kPushAddr = 6,
+  kPushOpen = 7
+};
+
+static void pushToIdle() {
+  gPhase = Phase::Idle;
+  gAwait = false;
+  gPushStep = 0;
+}
+
+static void admitPushWake() {
+  if (!gPushOn || gMode == Mode::Off || !sessionWanted()) return;
+  if (!pushAdmit(&gPushLim, millis(), PUSH_MIN_GAP_MS, PUSH_MAX_PER_HOUR)) return;
+  gPushWake = 1;
+  gForceCheckin = true;
+  if (gPhase == Phase::Push) gPushYield = 1;
+}
+
+static void applyPushNotes(const char* text) {
+  if (!text || !text[0]) return;
+  int stat = -1;
+  if (pushCeregStat(text, &stat)) {
+    gReg = stat;
+    gSawReg = true;
+    if (stat != 1 && stat != 5) {
+      if (gPushUp) gPushCloseFirst = 1;
+      gPushUp = 0;
+      gIp[0] = 0;
+    }
+  }
+  PushUrcScan sc;
+  pushUrcInit(&sc);
+  pushScanUrc(text, PUSH_CONN_ID, &sc);
+  PushDecide d;
+  pushDecide(&sc, &d);
+  if (d.up) gPushUp = 1;
+  if (d.reopen) {
+    gPushUp = 0;
+    gPushCloseFirst = 1;
+    gPushRetry = 0;
+    if (sc.pdp) gIp[0] = 0;
+  }
+  if (!d.wake) return;
+  if (pushNeedsQird(&sc)) {
+    gPushNeedQird = 1;
+    gPushPendingWake = 1;
+    return;
+  }
+  admitPushWake();
+}
+
+static void drainIdleUrc() {
+  char buf[480];
+  if (!gModem.takeIdleUrc(buf, sizeof(buf))) return;
+  applyPushNotes(buf);
+}
+
+static void startPushStep() {
+  if (gPushYield) {
+    gPushYield = 0;
+    pushToIdle();
+    return;
+  }
+  if (!gModem.isReady()) {
+    gPushUp = 0;
+    pushToIdle();
+    return;
+  }
+  if (gPushStep == kPushClose) {
+    if (pushCloseCmd(gCmd, sizeof(gCmd)) < 0 || !issue(gCmd, 10000)) {
+      gPushRetry = millis() + 30000UL;
+      pushToIdle();
+    }
+    return;
+  }
+  if (gPushStep == kPushQird) {
+    if (pushQirdCmd(gCmd, sizeof(gCmd)) < 0 || !issue(gCmd, 8000)) {
+      gPushNeedQird = 0;
+      gPushPendingWake = 0;
+      pushToIdle();
+    }
+    return;
+  }
+  if (gPushStep == kPushUrc) {
+    if (!issue("AT+QURCCFG=\"urcport\",\"uart1\"", 5000)) gPushStep = kPushGp;
+    return;
+  }
+  if (gPushStep == kPushGp) {
+    snprintf(gCmd, sizeof(gCmd), "AT+QICSGP=1,1,\"%s\",\"\",\"\",0", gApn);
+    if (!issue(gCmd, 8000)) {
+      gPushRetry = millis() + 30000UL;
+      pushToIdle();
+    }
+    return;
+  }
+  if (gPushStep == kPushAct) {
+    if (!issue("AT+QIACT=1", 20000)) {
+      gPushRetry = millis() + 30000UL;
+      pushToIdle();
+    }
+    return;
+  }
+  if (gPushStep == kPushAddr) {
+    if (!issue("AT+CGPADDR=1", 8000)) {
+      gPushRetry = millis() + 30000UL;
+      pushToIdle();
+    }
+    return;
+  }
+  if (gPushStep == kPushOpen) {
+    if (pushOpenCmd(gCmd, sizeof(gCmd), gPushPort) < 0 || !issueUrc(gCmd, 15000, "+QIOPEN:")) {
+      gPushRetry = millis() + 30000UL;
+      gPushCloseFirst = 1;
+      pushToIdle();
+    }
+    return;
+  }
+  pushToIdle();
+}
+
+static void notePushListening() {
+  Serial.print("lte push: listening udp ");
+  Serial.println((unsigned)gPushPort);
+  if (gHaveCheckin && !gPushReported && gMode != Mode::Off && sessionWanted()) gForceCheckin = true;
+}
+
+static void onPush(BG77Modem::Status st) {
+  if (st == BG77Modem::Status::Timeout && gPushStep != kPushAct && gPushStep != kPushUrc) {
+    if (gPushStep == kPushQird) {
+      gPushNeedQird = 0;
+      gPushPendingWake = 0;
+    }
+    gPushUp = 0;
+    gPushRetry = millis() + 30000UL;
+    pushToIdle();
+    return;
+  }
+  if (gPushStep == kPushClose) {
+    gPushUp = 0;
+    gPushCloseFirst = 0;
+    if (!gPushOn) {
+      pushToIdle();
+      return;
+    }
+    gPushStep = gPushUrcCfg ? (gIp[0] ? kPushOpen : kPushGp) : kPushUrc;
+    return;
+  }
+  if (gPushStep == kPushQird) {
+    gPushNeedQird = 0;
+    if (gPushPendingWake) {
+      gPushPendingWake = 0;
+      admitPushWake();
+    }
+    if (gPushYield || gForceCheckin) {
+      gPushYield = 0;
+      pushToIdle();
+      return;
+    }
+    if (!gPushOn || gPushUp) {
+      pushToIdle();
+      return;
+    }
+    gPushStep = gPushCloseFirst ? kPushClose : (gPushUrcCfg ? (gIp[0] ? kPushOpen : kPushGp) : kPushUrc);
+    return;
+  }
+  if (gPushStep == kPushUrc) {
+    gPushUrcCfg = 1;
+    gPushStep = gIp[0] ? kPushOpen : kPushGp;
+    return;
+  }
+  if (gPushStep == kPushGp) {
+    if (st != BG77Modem::Status::Ok) {
+      gPushRetry = millis() + 30000UL;
+      pushToIdle();
+      return;
+    }
+    gPushStep = kPushAct;
+    return;
+  }
+  if (gPushStep == kPushAct) {
+    gPushStep = kPushAddr;
+    return;
+  }
+  if (gPushStep == kPushAddr) {
+    noteSignal(gModem.response());
+    if (!gIp[0]) {
+      gPushRetry = millis() + 30000UL;
+      pushToIdle();
+      return;
+    }
+    gPushStep = kPushOpen;
+    return;
+  }
+  if (gPushStep == kPushOpen) {
+    PushUrcScan sc;
+    pushUrcInit(&sc);
+    pushScanUrc(gModem.response(), PUSH_CONN_ID, &sc);
+    PushDecide d;
+    pushDecide(&sc, &d);
+    if (d.up) {
+      gPushUp = 1;
+      gPushCloseFirst = 0;
+      gPushRetry = 0;
+      notePushListening();
+    } else {
+      gPushUp = 0;
+      gPushCloseFirst = 1;
+      gPushRetry = millis() + 30000UL;
+    }
+    pushToIdle();
+    return;
+  }
+  pushToIdle();
+}
+
+static void servicePush(uint32_t now) {
+  if (gPhase != Phase::Idle || !gModem.isReady()) {
+    if (!gModem.isReady()) gPushUp = 0;
+    return;
+  }
+#if defined(LTE_OTA) && LTE_OTA
+  if (gOtaHold) return;
+#endif
+  if (gReboot || gPowerOff) return;
+  bool work = false;
+  if (gPushNeedQird) work = true;
+  else if (gPushRetry && !due(gPushRetry, now)) work = false;
+  else if (!gPushOn && (gPushUp || gPushCloseFirst)) work = true;
+  else if (gPushCloseFirst) work = true;
+  else if (gPushOn && !gPushUp && (gReg == 1 || gReg == 5)) work = true;
+  if (!work) return;
+  if (gPushNeedQird) gPushStep = kPushQird;
+  else if (gPushCloseFirst || (!gPushOn && gPushUp)) gPushStep = kPushClose;
+  else if (!gPushUrcCfg) gPushStep = kPushUrc;
+  else if (!gIp[0]) gPushStep = kPushGp;
+  else gPushStep = kPushOpen;
+  gPhase = Phase::Push;
+  gGoal = Goal::None;
+  gAwait = false;
+}
+
+static void beginDueCheckin() {
+  gWakeCode = 0;
+  if (gBootWake) gWakeCode = 1;
+  if (gLocateWake) gWakeCode = 3;
+  if (gPushWake) gWakeCode = 4;
+  gPushWake = 0;
+  gLocateWake = false;
+  gBootWake = false;
+  gIdleMv = gLastMv ? gLastMv : 0;
+  gLoggedToken = false;
+  gLoggedCfg = false;
+  gForceCheckin = false;
+  if (gModem.isReady()) startCheckinHot();
+  else if (gModem.isOff()) startPower(Goal::Checkin);
+}
+
 static void idleTick(uint32_t now) {
   if (gForceCheckin) {
     gForceCheckin = false;
-    gNextDue = now;
+    gNextDue = now ? now : 1;
   }
-  bool battBad = (gLastMv > 0 && gLastMv < gMinV);
   if (gUserCheckin && gMode == Mode::Off) {
     gUserCheckin = false;
     lastBegin("checkin", "checkin: FAIL mode off");
   }
-  if (gMode != Mode::Off && due(gNextDue, now)) {
-    if (!sessionWanted()) {
-      if (gUserCheckin) {
-        gUserCheckin = false;
-        lastBegin("checkin", "checkin: FAIL not configured");
-      }
-      if (!gLoggedCfg) {
-        Serial.println("lte: not configured (set lte.enroll, or lte.id and lte.token); modem stays off");
-        gLoggedCfg = true;
-      }
-      gNextDue = now + gInterval * 1000UL;
-    } else if (battBad) {
-      if (gUserCheckin) {
-        gUserCheckin = false;
-        lastBegin("checkin", "checkin: FAIL low battery");
-      }
-      Serial.println("lte: low battery, check-in skipped");
-      gNextDue = now + kLowRetryMs;
-    } else {
-      gWakeCode = 0;
-      if (gBootWake) gWakeCode = 1;
-      if (gLocateWake) gWakeCode = 3;
-      gLocateWake = false;
-      gBootWake = false;
-      gIdleMv = gLastMv ? gLastMv : 0;
-      gLoggedToken = false;
-      gLoggedCfg = false;
-      if (gModem.isReady()) startCheckinHot();
-      else if (gModem.isOff()) startPower(Goal::Checkin);
+  if (gMode != Mode::Off && due(gNextDue, now) && !sessionWanted()) {
+    if (gUserCheckin) {
+      gUserCheckin = false;
+      lastBegin("checkin", "checkin: FAIL not configured");
+    }
+    if (!gLoggedCfg) {
+      Serial.println("lte: not configured (set lte.enroll, or lte.id and lte.token); modem stays on");
+      gLoggedCfg = true;
+    }
+    gNextDue = now + gInterval * 1000UL;
+  }
+
+  // Modem stays up and registered even when check-ins are off.
+  if (!gModem.isReady()) {
+    if (!gModem.isOff()) return;
+    if (gMaintainNext && !due(gMaintainNext, now)) return;
+    if (checkinDue(now)) beginDueCheckin();
+    else startPower(Goal::Maintain);
+    return;
+  }
+  if (gReg != 1 && gReg != 5) {
+    if (checkinDue(now)) {
+      beginDueCheckin();
       return;
     }
+    if (!gMaintainNext || due(gMaintainNext, now)) startMaintainHot();
+    return;
   }
-  // GPS is after a due check-in. idleTick is Idle-only.
+
+  if (gMode != Mode::Off && due(gNextDue, now) && sessionWanted()) {
+    beginDueCheckin();
+    return;
+  }
   if (gReboot || gPowerOff) return;
   if (lteBusy()) return;
   if (gLocReq != LocReq::None) {
-    if (battBad) {
-      gpsAutoNote(LocRes::Lowbatt, "skipped low battery");
-      gLocReq = LocReq::None;
-      return;
-    }
     startGpsAuto(GpsRunKind::Locate);
     return;
   }
   bool waitBootCheckin = gGpsWaitBoot && sessionWanted();
-  if (waitBootCheckin) return;
-  if (!gGpsOn) return;
-  if (gGpsNextMs == 0 || !due(gGpsNextMs, now)) return;
-  if (battBad) {
-    gpsAutoNote(LocRes::Lowbatt, "skipped low battery");
-    gGpsNextMs = now + kLowRetryMs;
+  if (waitBootCheckin) {
+    servicePush(now);
     return;
   }
-  startGpsAuto(gGpsSchedKind);
+  if (gGpsOn && gGpsNextMs && due(gGpsNextMs, now)) {
+    startGpsAuto(gGpsSchedKind);
+    return;
+  }
+  servicePush(now);
 }
 
 static const char* locResWord(LocRes r) {
@@ -2451,7 +3390,7 @@ static bool locRateLimited(uint32_t now) {
 
 static bool queueLocate(LocReq src, char* err, size_t errCap) {
   uint32_t now = millis();
-  if (gLastMv > 0 && gLastMv < gMinV) {
+  if (lteBatteryBlocksSession(gLastMv, gMinV)) {
     if (err) copyClip(err, errCap, "low battery");
     return false;
   }
@@ -2565,8 +3504,7 @@ static void gpsAutoOnDone() {
   if (wasLocate) gLocReq = LocReq::None;
   gpsScheduleAfterRun(failed);
   gGpsAuto = false;
-  bool battBad = (gLastMv > 0 && gLastMv < gMinV);
-  if (wasLocate && req != LocReq::None && !battBad && !gReboot && !gPowerOff) {
+  if (wasLocate && req != LocReq::None && !gReboot && !gPowerOff) {
     gForceCheckin = true;
     gLocateWake = true;
     gLocReqJson = req;
@@ -2602,12 +3540,20 @@ static void gpsNoteNoFix() {
   }
 }
 
+// CFUN=1 before CPIN. CPIN is polled (see benchPump). QSIMDET is before CPIN
+// so a "not inserted" result can see whether hot-plug detect is enabled.
 static const char* kTestAt[] = {
     "AT",
     "ATI",
     "AT+QGMR",
     "AT+GSN",
+    "AT+CFUN=1",
+    "AT+QSIMDET?",
+    "AT+QSIMSTAT?",
     "AT+CPIN?",
+    "AT+QINISTAT",
+    "AT+QCCID",
+    "AT+CEREG?",
     "AT+CSQ",
     "AT+QCSQ",
     "AT+QCFG=\"iotopmode\"",
@@ -2616,9 +3562,18 @@ static const char* kTestAt[] = {
     "AT+CFUN?",
 };
 static const uint16_t kTestTo[] = {
-    3000, 5000, 5000, 5000, 5000, 5000, 5000, 8000, 8000, 8000, 5000,
+    3000, 5000, 5000, 5000, 15000, 3000, 3000, 5000, 3000, 5000, 5000, 5000, 5000, 8000, 8000, 8000, 5000,
 };
-static const int kTestN = 11;
+static const int kTestN = 17;
+static const int kTestCfun = 4;
+static const int kTestDet = 5;
+static const int kTestStat = 6;
+static const int kTestCpin = 7;
+static const int kTestIni = 8;
+static const int kTestCcid = 9;
+static const int kTestCereg = 10;
+static const int kTestCsq = 11;
+static const int kTestQcsq = 12;
 
 static const char* testCmdAt(int step) {
   if (gBench == BenchKind::TestScan && step == kTestN) return "AT+COPS=?";
@@ -2642,6 +3597,8 @@ static bool startBench(BenchKind k) {
   gBenchTries = 0;
   gAtPass = false;
   gCpinMissing = false;
+  gCpinArmed = false;
+  gBenchSim = 0;
   gImei[0] = 0;
   gModemFw[0] = 0;
   gGpsFix = false;
@@ -2653,9 +3610,10 @@ static bool startBench(BenchKind k) {
   gGpsExtra[0] = 0;
   if (k != BenchKind::Gps) gGpsAuto = false;
   else if (!gGpsAuto) gGpsTimeoutMs = 300000UL;
-  gForcedOff = false;
   gAborting = false;
   gAwait = false;
+  gSimCmdTries = 0;
+  gIccidTries = 0;
   gGoal = Goal::None;
   gWaitUntil = 0;
   gSessionT0 = millis();
@@ -2672,22 +3630,30 @@ static bool startBench(BenchKind k) {
     return false;
   }
   benchPrint(k == BenchKind::Gps ? "lte gps: power on" :
-             k == BenchKind::At ? "lte at: power on" : "lte test: power on");
+             k == BenchKind::At ? "lte at: power on" :
+             k == BenchKind::Reset ? "lte modem reset: power on" : "lte test: power on");
   if (!gModem.startPowerOn()) {
     gBench = BenchKind::None;
     return false;
   }
-  gPhase = Phase::Powering;
+  gSimGateDone = false;
+  // Reset owns its wait inside the bench pump, including the 3 s off gap.
+  gPhase = (k == BenchKind::Reset) ? Phase::Bench : Phase::Powering;
   return true;
 }
 
-static void benchSend(const char* cmd, uint32_t timeoutMs) {
+static void benchSendN(const char* cmd, uint16_t n, uint32_t timeoutMs) {
   benchPrintCmd(cmd);
-  if (!issue(cmd, timeoutMs)) {
+  if (!issueN(cmd, n, timeoutMs)) {
     benchPrint("lte: AT send failed");
     gModem.setGnssBias(false);
-    beginShutdown();
+    endSessionStay();
   }
+}
+
+static void benchSend(const char* cmd, uint32_t timeoutMs) {
+  if (!cmd) cmd = "";
+  benchSendN(cmd, (uint16_t)strlen(cmd), timeoutMs);
 }
 
 static void rememberAt(const char* cmd) {
@@ -2709,13 +3675,19 @@ static const char* testStepLabel(int step) {
     case 1: return "ATI";
     case 2: return "FW(QGMR)";
     case 3: return "IMEI(GSN)";
-    case 4: return "CPIN";
-    case 5: return "CSQ";
-    case 6: return "QCSQ";
-    case 7: return "IOT(iotopmode)";
-    case 8: return "BAND";
-    case 9: return "SCANSEQ";
-    case 10: return "CFUN";
+    case 4: return "CFUN";
+    case 5: return "QSIMDET";
+    case 6: return "QSIMSTAT";
+    case 7: return "CPIN";
+    case 8: return "QINISTAT";
+    case 9: return "QCCID";
+    case 10: return "CEREG";
+    case 11: return "CSQ";
+    case 12: return "QCSQ";
+    case 13: return "IOT(iotopmode)";
+    case 14: return "BAND";
+    case 15: return "SCANSEQ";
+    case 16: return "CFUN?";
     default: return "COPS";
   }
 }
@@ -2724,13 +3696,13 @@ static void recordTestStep(int step) {
   size_t cap = 0, sepAt = 0, sepLen = 0;
   char* slot = lastEntryOpen(&cap, &sepAt, &sepLen);
   if (slot) {
-    const char* lab = (step == 4 && gCpinMissing) ? "CPIN" : testStepLabel(step);
+    const char* lab = (step == kTestCpin && gCpinMissing) ? "CPIN" : testStepLabel(step);
     int pn = snprintf(slot, cap, "%s=", lab);
     if (pn < 0 || (size_t)pn >= cap) pn = (int)cap > 0 ? (int)cap - 1 : 0;
     slot[pn] = 0;
     respSummary(gModem.response(), slot + pn, cap - (size_t)pn, false);
     if (!slot[pn]) copyClip(slot + pn, cap - (size_t)pn, "OK");
-    if (step == 4 && gCpinMissing) {
+    if (step == kTestCpin && gCpinMissing) {
       size_t L = strlen(slot);
       const char* tag = " (no SIM)";
       if (L + strlen(tag) < cap) memcpy(slot + L, tag, strlen(tag) + 1);
@@ -2773,11 +3745,22 @@ static void atNoteResult(BG77Modem::Status st) {
     sanitizeInto(gExactHead, sizeof(gExactHead), eh);
     sanitizeInto(gExactBody, sizeof(gExactBody), exact);
     gExactOverlay = true;
+    gAtGateNote[0] = 0;
     return;
   }
-  copyClip(gLastBody, sizeof(gLastBody), exact);
+  gLastBody[0] = 0;
+  if (gAtGateNote[0]) lastBodyAdd(gAtGateNote);
+  {
+    char flap[96];
+    if (simTrackFlapLine(&gTrack, millis(), flap, sizeof(flap)) > 0) {
+      lastBodyAdd(flap);
+      lastBodyAdd(simTrackHint());
+    }
+  }
+  if (exact[0]) lastBodyAdd(exact);
   if (st == BG77Modem::Status::Timeout) lastSetHead("at: %.40s (timeout)", gAtShown[0] ? gAtShown : "AT");
   else lastSetHead("at: %.40s", gAtShown[0] ? gAtShown : "AT");
+  gAtGateNote[0] = 0;
 }
 
 static void gpsFailHead(const char* err) {
@@ -2904,52 +3887,235 @@ static void benchGpsAdvanceFrom(int step, BG77Modem::Status st) {
   if (step == 6) {
     (void)st;
     gModem.setGnssBias(false);
-    beginShutdown();
+    endSessionStay();
   }
 }
 
+static void atSendPending() {
+  if (!gAtPending[0] || gAtLen == 0) {
+    clearAtPending();
+    gBenchStep = 2;
+    gAtIdleDeadline = millis() + gAtIdleMs;
+    return;
+  }
+  atNoteWaiting(gAtPending);
+  if (gAtGateNote[0]) lastBodyAdd(gAtGateNote);
+  benchSendN(gAtPending, gAtLen, gAtTimeoutMs);
+  gBenchStep = 1;
+}
+
+static void atBeginOrGate() {
+  if (gAtPending[0] && gAtLen && !gSimGateDone && !atSkipsSimGate(gAtPending, gAtLen)) {
+    gSimGateT0 = millis();
+    gAtGateNote[0] = 0;
+    gBenchStep = 10;
+    benchSend("AT+CPIN?", 5000);
+    return;
+  }
+  atSendPending();
+}
+
+static void atGateFinish(SimGateAct act, const SimCpinParse* p, uint32_t elapsed) {
+  gSimGateDone = true;
+  char note[80];
+  unsigned sec = (unsigned)(elapsed / 1000u);
+  unsigned tenths = (unsigned)((elapsed % 1000u) / 100u);
+  if (act == SIM_GATE_READY) {
+    snprintf(note, sizeof(note), "SIM ready after %u.%u s", sec, tenths);
+  } else {
+    const char* stt = "not ready";
+    if (act == SIM_GATE_MISSING) stt = "not inserted";
+    else if (act == SIM_GATE_PIN) stt = "pin";
+    else if (act == SIM_GATE_PUK) stt = "puk";
+    int cme = p ? p->cme : -1;
+    if (cme >= 0)
+      snprintf(note, sizeof(note), "SIM %s after %u.%u s (CME %d)", stt, sec, tenths, cme);
+    else
+      snprintf(note, sizeof(note), "SIM %s after %u.%u s", stt, sec, tenths);
+  }
+  copyClip(gAtGateNote, sizeof(gAtGateNote), note);
+  Serial.print("lte at: ");
+  Serial.println(gAtGateNote);
+  atSendPending();
+}
+
+static void resetSucceed(const char* how) {
+  char head[96];
+  snprintf(head, sizeof(head), "modem reset: %.40s", how ? how : "back");
+  lastSetHead("%s", head);
+  gSimGateDone = false;
+  gCpinArmed = false;
+  Serial.print("lte modem reset: ");
+  Serial.println(how ? how : "back");
+  // CFUN=1,1 drops the registration. Bring CEREG back; do not power off.
+  gReg = -1;
+  gSawReg = false;
+  gModemFault = 0;
+  endSessionStay();
+  if (gModem.isReady()) startMaintainHot();
+}
+
+static void resetFail(const char* why) {
+  char head[96];
+  snprintf(head, sizeof(head), "modem reset: %.48s", why ? why : "no answer");
+  lastSetHead("%s", head);
+  gSimGateDone = false;
+  Serial.print("lte modem reset: ");
+  Serial.println(why ? why : "no answer");
+  gModemFault = 1;
+  schedulePowerRetry();
+  if (gModem.isOff()) gModem.startPowerOn();
+  endSessionStay();
+}
+
+static void resetPump(bool have, BG77Modem::Status st) {
+  uint32_t now = millis();
+  if (gResetStep == 0) {
+    if (!gModem.isReady()) return;
+    gModem.expectReboot();
+    gSimGateDone = false;
+    gCpinArmed = false;
+    gResetLeft = 0;
+    gResetProbing = 0;
+    gResetProbeOk = 0;
+    gResetT0 = now;
+    gResetStep = 1;
+    benchSend("AT+CFUN=1,1", 15000);
+    return;
+  }
+  if (gResetStep == 2) {
+    // Recover cycle is off-pulse, 3 s gap, on-pulse, then RDY. It never parks in Off.
+    if (gModem.isReady()) {
+      resetSucceed("power cycle");
+      return;
+    }
+    if ((uint32_t)(now - gResetT0) > 45000u) resetFail("power cycle failed");
+    return;
+  }
+  if (!gModem.isReady()) gResetLeft = 1;
+  if (have && gResetProbing) {
+    gResetProbing = 0;
+    if (st == BG77Modem::Status::Ok) gResetProbeOk = 1;
+  }
+  int sawRdy = gModem.gotRdy() ? 1 : 0;
+  int atOk = (gResetLeft && gResetProbeOk) ? 1 : 0;
+  int cycled = (gResetStep == 3) ? 1 : (gResetCycled ? 1 : 0);
+  int d = modemResetDecide(sawRdy, atOk, (uint32_t)(now - gResetT0), cycled);
+  if (d == 1) {
+    if (gModem.isReady()) resetSucceed(gResetStep == 3 ? "power cycle" : "back");
+    return;
+  }
+  if (d == 0) {
+    if (gResetLeft && gModem.isReady() && !sawRdy && !gResetProbing && !gResetProbeOk && !gAwait) {
+      gResetProbing = 1;
+      benchSend("AT", 3000);
+    }
+    return;
+  }
+  if (d == 2) {
+    gResetCycled = 1;
+    gResetProbing = 0;
+    gResetProbeOk = 0;
+    gResetLeft = 0;
+    gResetT0 = now;
+    gResetStep = 2;
+    Serial.println("lte modem reset: PWRKEY cycle");
+    gModem.startRecoverCycle();
+    return;
+  }
+  resetFail("no answer");
+}
+
 static void benchPump(bool have, BG77Modem::Status st) {
+  if (gBench == BenchKind::Reset) {
+    resetPump(have, st);
+    return;
+  }
+
   if (have && st == BG77Modem::Status::PowerDown) {
-    benchPrint("lte: POWERED DOWN");
+    // Driver is already in the off-gap and will pulse PWRKEY back on.
+    benchPrint("lte: POWERED DOWN, powering back on");
     gModem.setGnssBias(false);
-    gForcedOff = false;
-    gPhase = Phase::Idle;
-    gBench = BenchKind::None;
-    gAtPending[0] = 0;
+    gSimGateDone = false;
+    clearAtPending();
     gAwait = false;
+    gReg = -1;
+    gSawReg = false;
+    gBench = BenchKind::None;
+    gGoal = Goal::None;
+    gPhase = Phase::Idle;
+    if (!gMaintainNext) {
+      uint32_t t = millis() + MODEM_POWER_RETRY_MS;
+      gMaintainNext = t ? t : 1;
+    }
     return;
   }
 
   if (gBench == BenchKind::At) {
-    if (gBenchStep == 0 && !have) {
-      if (gAtPending[0]) {
-        atNoteWaiting(gAtPending);
-        benchSend(gAtPending, gAtTimeoutMs);
-        gBenchStep = 1;
-      } else {
-        gBenchStep = 2;
-        gAtIdleDeadline = millis() + gAtIdleMs;
+    if (gBenchStep == 10 && !have) {
+      benchSend("AT+CPIN?", 5000);
+      return;
+    }
+    if (gBenchStep == 10 && have) {
+      ensureSnap();
+      gGateCpin = simParseCpin(gModem.response());
+      simTrackOnCpin(&gTrack, &gGateCpin, millis());
+      simSnapSetCpin(&gSnap, &gGateCpin);
+      uint32_t elapsed = (uint32_t)(millis() - gSimGateT0);
+      SimGateAct act = simGateAct(&gGateCpin, -1, elapsed);
+      if (act == SIM_GATE_WAIT) {
+        gBenchStep = 11;
+        return;
       }
+      atGateFinish(act, &gGateCpin, elapsed);
+      return;
+    }
+    if (gBenchStep == 11 && !have) {
+      benchSend("AT+QINISTAT", 3000);
+      return;
+    }
+    if (gBenchStep == 11 && have) {
+      int qini = -1;
+      if (simParseQinistat(gModem.response(), &qini)) {
+        ensureSnap();
+        gSnap.qini = qini;
+      }
+      uint32_t elapsed = (uint32_t)(millis() - gSimGateT0);
+      SimGateAct act = simGateAct(&gGateCpin, qini, elapsed);
+      if (act == SIM_GATE_WAIT) {
+        gWaitUntil = millis() + SIM_CPIN_GAP_MS;
+        gBenchStep = 10;
+        return;
+      }
+      atGateFinish(act, &gGateCpin, elapsed);
+      return;
+    }
+    if (gBenchStep == 0 && !have) {
+      atBeginOrGate();
       return;
     }
     if (gBenchStep == 1 && have) {
       benchPrintResp(gModem.response());
       atNoteResult(st);
-      gAtPending[0] = 0;
+      clearAtPending();
       gBenchStep = 2;
       gAtIdleDeadline = millis() + gAtIdleMs;
       return;
     }
     if (gBenchStep == 2) {
       if (gAtPending[0]) {
-        atNoteWaiting(gAtPending);
-        benchSend(gAtPending, gAtTimeoutMs);
-        gBenchStep = 1;
+        atBeginOrGate();
         return;
       }
       if ((int32_t)(millis() - gAtIdleDeadline) >= 0) {
-        benchPrint("lte at: idle timeout, powering off");
-        beginShutdown();
+        char line[96];
+        if (lteIdleOffLine(gAtIdleMs / 1000UL, line, sizeof(line)) < 0) {
+          copyClip(line, sizeof(line), "modem stays on: idle timeout");
+        }
+        benchPrint(line);
+        lastBegin("at", line);
+        clearAtPending();
+        endSessionStay();
       }
     }
     return;
@@ -3011,12 +4177,52 @@ static void benchPump(bool have, BG77Modem::Status st) {
 
   // lte test / lte test scan
   if (!have) {
-    const char* cmd = testCmdAt(gBenchStep);
-    if (!cmd) {
-      beginShutdown();
+    if (gBenchSim == 1) {
+      benchSend("AT+QSIMDET=0,0", 3000);
       return;
     }
+    if (gBenchSim == 2) {
+      gModem.expectReboot();
+      gSimGateDone = false;
+      benchSend("AT+CFUN=1,1", 15000);
+      return;
+    }
+    const char* cmd = testCmdAt(gBenchStep);
+    if (!cmd) {
+      endSessionStay();
+      return;
+    }
+    if (gBenchStep == kTestCpin && !gCpinArmed) {
+      gCpinT0 = millis();
+      gCpinArmed = true;
+    }
     benchSend(cmd, testCmdTo(gBenchStep));
+    return;
+  }
+  if (gBenchSim == 1) {
+    benchPrintResp(gModem.response());
+    gSimDetTried = true;
+    gBenchSim = 0;
+    if (st == BG77Modem::Status::Ok) {
+      simMarkDetOff();
+      gBenchSim = 2;
+    } else {
+      gBenchStep = kTestCpin + 1;
+    }
+    return;
+  }
+  if (gBenchSim == 2) {
+    benchPrintResp(gModem.response());
+    gSimRebooted = true;
+    gBenchSim = 0;
+    gCpinArmed = false;
+    gBenchStep = kTestCpin;
+    if (st == BG77Modem::Status::Ok || st == BG77Modem::Status::Timeout) {
+      gModem.armRebootWait();
+      gPhase = Phase::Powering;
+      gAwait = false;
+      gSessionT0 = millis();
+    }
     return;
   }
   benchPrintResp(gModem.response());
@@ -3029,14 +4235,80 @@ static void benchPump(bool have, BG77Modem::Status st) {
   }
   if (gBenchStep == 2 && st == BG77Modem::Status::Ok) noteModemFw(gModem.response());
   if (gBenchStep == 3) noteImei(gModem.response());
-  if (gBenchStep == 4 && simMissingResp(gModem.response())) {
-    gCpinMissing = true;
-    benchPrint("SIM missing (expected tonight)");
+  if (gBenchStep == kTestDet) noteDetFrom(gModem.response());
+  if (gBenchStep == kTestStat) noteStatFrom(gModem.response());
+  if (gBenchStep == kTestIni) noteQiniFrom(gModem.response());
+  if (gBenchStep == kTestStat || gBenchStep == kTestIni || gBenchStep == kTestCcid) {
+    if (st == BG77Modem::Status::Ok) gSimCmdTries = 0;
+    else if (retrySimQuery(gModem.response())) return;
+    else if (gBenchStep == kTestCcid) noteIccidFail(gModem.response());
   }
+  if (gBenchStep == kTestCcid && st == BG77Modem::Status::Ok) noteIccidFrom(gModem.response());
+  if (gBenchStep == kTestIni) {
+    int qini = -1;
+    if (simParseQinistat(gModem.response(), &qini) && strcmp(gSnap.state, "pin") != 0 &&
+        strcmp(gSnap.state, "puk") != 0 && simQiniCpinReady(qini) && strcmp(gSnap.state, "ready") != 0) {
+      SimCpinParse ready;
+      ready.kind = SIM_CPIN_READY;
+      ready.cme = gSnap.cme;
+      simSnapSetCpin(&gSnap, &ready);
+      simTrackOnCpin(&gTrack, &ready, millis());
+      gCpinMissing = false;
+      benchPrint("SIM ready");
+    }
+  }
+  if (gBenchStep == kTestCereg) {
+    int reg = ceregStat(gModem.response());
+    if (reg >= 0) {
+      gReg = reg;
+      gSawReg = true;
+    }
+  }
+  if (gBenchStep == kTestCsq || gBenchStep == kTestQcsq) noteSignal(gModem.response());
+  if (gBenchStep == kTestCpin) {
+    ensureSnap();
+    SimCpinParse p = simParseCpin(gModem.response());
+    simTrackOnCpin(&gTrack, &p, millis());
+    uint32_t elapsed = gCpinArmed ? (uint32_t)(millis() - gCpinT0) : 0;
+    if (p.kind != SIM_CPIN_READY && p.kind != SIM_CPIN_PIN && p.kind != SIM_CPIN_PUK &&
+        simCpinAgain(p.kind, elapsed)) {
+      simSnapSetCpin(&gSnap, &p);
+      gWaitUntil = millis() + SIM_CPIN_GAP_MS;
+      return;
+    }
+    SimCpinParse shown = p;
+    if (p.kind != SIM_CPIN_READY && p.kind != SIM_CPIN_PIN && p.kind != SIM_CPIN_PUK &&
+        p.kind != SIM_CPIN_MISSING)
+      shown.kind = SIM_CPIN_RETRY;
+    simSnapSetCpin(&gSnap, &shown);
+    gCpinMissing = (shown.kind == SIM_CPIN_MISSING);
+    if (shown.kind == SIM_CPIN_READY) benchPrint("SIM ready");
+    else if (shown.kind == SIM_CPIN_PIN) benchPrint("SIM PIN locked (not trying a PIN)");
+    else if (shown.kind == SIM_CPIN_PUK) benchPrint("SIM PUK locked (not trying a PIN)");
+    else if (shown.kind == SIM_CPIN_MISSING) {
+      char line[180];
+      if (simMissingUserLine(shown.cme, line, sizeof(line)) > 0) benchPrint(line);
+    } else {
+      char line[64];
+      if (shown.cme < 0) snprintf(line, sizeof(line), "SIM not ready");
+      else snprintf(line, sizeof(line), "SIM not ready (CME %d)", shown.cme);
+      benchPrint(line);
+    }
+    recordTestStep(gBenchStep);
+    gBenchTries = 0;
+    if (shown.kind == SIM_CPIN_MISSING && simWantClear(SIM_CPIN_MISSING) && !gSimRebooted) {
+      gBenchSim = 1;
+      return;
+    }
+    gBenchStep++;
+    if (gBenchStep >= testCmdCount()) endSessionStay();
+    return;
+  }
+  (void)kTestCfun;
   recordTestStep(gBenchStep);
   gBenchStep++;
   gBenchTries = 0;
-  if (gBenchStep >= testCmdCount()) beginShutdown();
+  if (gBenchStep >= testCmdCount()) endSessionStay();
 }
 
 static void pump(mesh::MainBoard& board) {
@@ -3046,44 +4318,8 @@ static void pump(mesh::MainBoard& board) {
   sampleBatt(board, now);
 
   if (gPhase == Phase::Shutting) {
-    if (!gModem.isOff() && (uint32_t)(now - gShutT0) > kShutMs) {
-      gModem.forceOff();
-      gForcedOff = true;
-    }
-    if (gModem.isOff()) {
-      gModem.setGnssBias(false);
-      gModem.enableRiWake(false);
-      if (gBench != BenchKind::None) {
-        Serial.println(gForcedOff ? "lte: modem off (forced)" : "lte: modem off");
-        if (gBench == BenchKind::Test || gBench == BenchKind::TestScan) {
-          char sum[140];
-          snprintf(sum, sizeof(sum), "lte test: %s AT=%s IMEI=%s FW=%s",
-                   gAtPass ? "PASS" : "FAIL",
-                   gAtPass ? "yes" : "no",
-                   gImei[0] ? gImei : "(none)",
-                   gModemFw[0] ? gModemFw : "(none)");
-          Serial.println(sum);
-          // Abort and GPS already wrote a final head. Do not replace those.
-          if (!gAborting) {
-            char head[96];
-            snprintf(head, sizeof(head), "test: %.4s IMEI=%.17s FW=%.40s",
-                     gAtPass ? "PASS" : "FAIL",
-                     gImei[0] ? gImei : "(none)",
-                     gModemFw[0] ? gModemFw : "(none)");
-            lastSetHead("%s", head);
-          }
-        }
-        gBench = BenchKind::None;
-        gAtPending[0] = 0;
-      }
-      if (gGpsAuto) gpsAutoOnDone();
-      gAborting = false;
-      if (gReboot) board.reboot();
-      if (gPowerOff) board.powerOff();
-      gPhase = Phase::Idle;
-      gGoal = Goal::None;
-      gAwait = false;
-    }
+    // Nothing enters Shutting anymore. If it does, leave the modem up.
+    endSessionStay();
     return;
   }
 
@@ -3111,6 +4347,8 @@ static void pump(mesh::MainBoard& board) {
           lastSetHead("at: %.40s (fail)", gAtShown[0] ? gAtShown : "AT");
         }
         gBench = BenchKind::None;
+        schedulePowerRetry();
+        if (gModem.isOff()) gModem.startPowerOn();
         gPhase = Phase::Idle;
         gAwait = false;
         if (gGpsAuto) gpsAutoOnDone();
@@ -3165,6 +4403,15 @@ static void pump(mesh::MainBoard& board) {
     if (gPhase == Phase::Checkin && !gAwait && gWaitUntil == 0) startCheckinStep();
     return;
   }
+  if (gPhase == Phase::Push) {
+    if (!have) {
+      if (gWaitUntil == 0) startPushStep();
+      return;
+    }
+    onPush(st);
+    if (gPhase == Phase::Push && !gAwait && gWaitUntil == 0) startPushStep();
+    return;
+  }
   if (gPhase == Phase::Http) {
     if (!have) {
       if (gHsub == HSub::Prep) {
@@ -3201,17 +4448,35 @@ static void pump(mesh::MainBoard& board) {
   }
 }
 
+static int snapCpinKind() {
+  if (!gSnap.state[0] || strcmp(gSnap.state, "unknown") == 0) return MODEM_CPIN_NONE;
+  if (strcmp(gSnap.state, "ready") == 0) return MODEM_CPIN_READY;
+  if (strcmp(gSnap.state, "not inserted") == 0) return MODEM_CPIN_MISSING;
+  if (strcmp(gSnap.state, "pin") == 0) return MODEM_CPIN_PIN;
+  if (strcmp(gSnap.state, "puk") == 0) return MODEM_CPIN_PUK;
+  if (strcmp(gSnap.state, "not ready") == 0) return MODEM_CPIN_RETRY;
+  return MODEM_CPIN_ERROR;
+}
+
+// reportOff is always 0. A failed recover is Error, and idle retries power-on.
+static uint8_t currentModemReport() {
+  snapFromSession();
+  int cereg = modemReportCereg(gSawReg ? 1 : 0, gReg, gSnap.cereg, gModemFault);
+  return modemReportState(gModem.isOff() ? 1 : 0, gModem.isReady() ? 1 : 0, snapCpinKind(), cereg,
+                          gModemFault, 0);
+}
+
 bool lteCheckinTelemSnapshot(LteTelemSnapshot* out) {
-  // RAM reads only. isOff() is a driver-state flag. busyWord() is a phase name.
-  // Neither powers the modem or sends AT.
+  // RAM reads only. Does not power the modem or send AT.
   if (!out) return false;
   memset(out, 0, sizeof(*out));
   out->csq = gCsq;
-  out->modem = lteTelemModemCode(gModem.isOff(), lteTelemSessionActive(busyWord()));
+  out->modem = currentModemReport();
   out->have_checkin = gHaveCheckin;
   if (gHaveCheckin) out->checkin_age_s = (uint32_t)((millis() - gLastOkMs) / 1000UL);
   out->fails = gFailCount;
-  out->batt_low = (gLastMv > 0 && gLastMv < gMinV);
+  // Channel 114 stays in the block. The battery gate is gone, so this is always 0.
+  out->batt_low = false;
   out->gps_valid = gExactValid && gpsCoordValid(gExactLat, gExactLon);
   out->gps_lat = gExactLat;
   out->gps_lon = gExactLon;
@@ -3220,26 +4485,8 @@ bool lteCheckinTelemSnapshot(LteTelemSnapshot* out) {
 }
 
 void lteCheckinShutdownModem() {
-  // Driver state is Off until lteCheckinBegin(). Do not pulse PWRKEY then:
-  // a high pulse on a powered-down BG77 turns it back on (see forceOff).
-  if (!gModem.isOff()) {
-    gModem.requestShutdown(); // AT+QPOWD=1 when the UART can take a command
-    uint32_t t0 = millis();
-    while (!gModem.isOff() && (uint32_t)(millis() - t0) < 3000) {
-      gModem.poll();
-      delay(5);
-    }
-    if (!gModem.isOff()) {
-      // No POWERED DOWN. Datasheet off pulse: WB_IO1 / P0.17 high ~1000 ms.
-      gModem.forceOff();
-      uint32_t t1 = millis();
-      while (!gModem.isOff() && (uint32_t)(millis() - t1) < 1300) {
-        gModem.poll();
-        delay(5);
-      }
-    }
-  }
-  // 3V3_S load switch. WB_IO2 is Arduino 34, nRF P1.02.
+  // Board SYSTEMOFF. Do not send QPOWD and do not pulse PWRKEY.
+  // The next boot probes AT before any on-pulse. GNSS bias only.
   gModem.setGnssBias(false);
 }
 
@@ -3275,18 +4522,27 @@ void lteCheckinBegin(Adafruit_LittleFS* fs, const char* meshVersion) {
   if (meshVersion && meshVersion[0]) copyClip(gMeshVer, sizeof(gMeshVer), meshVersion);
   loadCfg();
   loadPending();
+  // Fast SIM retries are measured from boot until an lte.* change moves the epoch.
+  gSimFastEpoch = millis();
+  ensureSnap();
+  simTrackInit(&gTrack);
   gModem.begin();
   uint32_t now = millis();
-  gNextDue = now + kBootDelayMs;
+  // Pending enroll (key stored, no token) tries about 10 s after boot.
+  // A real token keeps the 60 s first delay. GPS stays on the 60 s + 30 s schedule.
+  gNextDue = now + lteBootDelayMs(enrollPending() ? 1 : 0);
   gGpsWaitBoot = true;
   gGpsSchedKind = GpsRunKind::Boot;
   gGpsRetryLeft = 3;
   gGpsNextMs = gGpsOn ? (now + kBootDelayMs + 30000UL) : 0;
   gPhase = Phase::Idle;
+  // due(0) is false. Arm a register pass now, including mode off and unconfigured.
+  gMaintainNext = now ? now : 1;
   Serial.println("lte: check-in armed");
   Serial.println(gTlsVerify ? "lte: TLS verify" : "lte: TLS off");
+  Serial.println(ltePowerLine());
   if (!sessionWanted()) {
-    Serial.println("lte: not configured (set lte.enroll, or lte.id and lte.token); modem stays off");
+    Serial.println("lte: not configured (set lte.enroll, or lte.id and lte.token); modem stays on");
     gLoggedCfg = true;
   }
 #if defined(LTE_OTA) && LTE_OTA
@@ -3302,32 +4558,37 @@ bool lteCheckinActive() {
 }
 
 void lteCheckinLoop(mesh::MainBoard& board) {
+  gBoard = &board;
+  // A reboot or power cycle drops the UDP socket. Re-arm once the modem is Ready.
+  if (!gModem.isReady()) gPushUp = 0;
 #if defined(LTE_OTA) && LTE_OTA
   lteOtaNoteBoard(&board);
   if (lteOtaBusy()) {
     lteOtaLoop();
     if (lteOtaBusy()) return;
   }
-  // Hold keeps a Ready modem from idleTick/startPowerOn (PWRKEY would toggle it off).
+  // Hold only blocks the next command from starting over a UFS session.
+  // Expiry does not power the modem off. startPowerOn probes AT first.
   if (gOtaHold && gPhase == Phase::Idle && !lteOtaBusy()) {
     gModem.poll();
+    drainIdleUrc();
     sampleBatt(board, millis());
+    if (!gModem.isOff() && (int32_t)(gOtaHoldUntil - millis()) > 0) return;
+    gOtaHold = false;
     if (gModem.isOff()) {
-      gOtaHold = false;
-    } else if ((int32_t)(gOtaHoldUntil - millis()) > 0) {
-      return;
-    } else {
-      gOtaHold = false;
-      beginShutdown();
+      schedulePowerRetry();
+      gModem.startPowerOn();
     }
   }
 #endif
   if (gPhase == Phase::Idle) {
     gModem.poll();
+    drainIdleUrc();
     sampleBatt(board, millis());
     idleTick(millis());
   } else {
     pump(board);
+    drainIdleUrc();
   }
 }
 
@@ -3340,13 +4601,13 @@ static bool putReply(char* reply, const char* s) {
 
 #if defined(LTE_OTA) && LTE_OTA
 static const char kHelp1[] =
-    "lte: status test[ scan] gps[ auto] at <c> at! <s> <c> off abort checkin last [n] ver help 2|3";
+    "lte: status test[ scan] gps[ auto] at <c> at! <s> <c> reset off abort checkin unenroll last [n] ver help 2|3";
 #else
 static const char kHelp1[] =
-    "lte: status test[ scan] gps[ auto] at <c> at! <s> <c> off abort checkin last [n] ver help 2";
+    "lte: status test[ scan] gps[ auto] at <c> at! <s> <c> reset off abort checkin unenroll last [n] ver help 2";
 #endif
 static const char kHelp2[] =
-    "set/get lte.url id token enroll loc apn interval minv mode tls gps[.int .move .mesh .grid .last] | timeout <s> | idle <s>";
+    "set/get lte.url id token enroll loc apn interval minv mode tls gps* push clock timeout idle simdet";
 static_assert(sizeof(kHelp1) <= 160, "kHelp1 must be <=159 chars");
 static_assert(sizeof(kHelp2) <= 160, "kHelp2 must be <=159 chars");
 
@@ -3357,55 +4618,22 @@ static const char* modeName() {
 
 static const char* runName() { return busyWord(); }
 
-static const char* modemName() {
-  if (gPhase == Phase::Shutting) return "shutting";
-  if (gPhase == Phase::Powering) return "powering";
-  if (gModem.isOff()) return "off";
-  return "on";
-}
+static const char* modemName() { return modemReportWord(currentModemReport()); }
 
 static void printLteHelp() {
   Serial.println("lte commands:");
-  Serial.println("  lte status        one-line status; serial also prints the long dump");
-  Serial.println("  lte test [scan]   modem self-test (scan = AT+COPS=? ~180s)");
-  Serial.println("  lte gps           GNSS bench fix (IO2 / 3V3_S, up to 5 min, any fix)");
-  Serial.println("  lte gps auto      one auto-location now (300 s, quality filter, apply rules)");
-  Serial.println("  lte at <cmd>      raw AT; modem stays on until idle");
-  Serial.println("  lte at! <sec> <cmd>  AT with timeout 1..180 s");
-  Serial.println("  lte timeout <sec> default AT timeout (1..180, default 10); also get/set lte.timeout");
-  Serial.println("  lte idle <sec>    AT session idle before power-off (10..600, default 120); also get/set lte.idle");
-  Serial.println("  lte off           power modem off now");
-  Serial.println("  lte abort         stop test/check-in/gps/at and power off");
-  Serial.println("  lte checkin       queue one HTTPS check-in");
-  Serial.println("  lte last [n]      paged result of test/gps/at/user check-in");
-  Serial.println("  lte ver           name, semver, seq, build id, board, ota");
-#if defined(LTE_OTA) && LTE_OTA
-  Serial.println("  lte help [2|3]    short command pages");
-  Serial.println("  lte update check|start [force]|status|auto|abort|clear|local");
-  Serial.println("  lte update local      serial only; skips the ed25519 signature");
-  Serial.println("  lte ufs put|ls|rm serial only (bench). put: lte ufs put <name> <size>");
-  Serial.println("  get/set lte.ota.url   https manifest, max 255 (- or empty = channel default)");
-  Serial.println("  get/set lte.ota.channel  beta (default) or stable");
-  Serial.println("  get/set lte.ota.minv  OTA battery gate 3300..4300 (default 3900)");
-  Serial.println("  get/set lte.ota.pubkey  64 hex override; - or default = built-in; none refused");
-  Serial.println("  get/set lte.ota.auto  on|off (default off)");
-  Serial.println("  get/set lte.ota.check hours 1..720 (default 24); lte.ota.auto.hours is the old name");
-#else
-  Serial.println("  lte help [2]      short command pages");
+  int n = 0;
+  const LteCliRow* rows = lteCliRows(&n);
+  for (int i = 0; i < n; i++) {
+    if (!rows[i].help) continue;
+#if !defined(LTE_OTA) || !LTE_OTA
+    if (rows[i].page == 3) continue;
 #endif
-  Serial.println("  get/set lte.url|id|token|enroll|loc|apn|interval|minv|mode|tls|gps");
-  Serial.println("  lte.url is USB serial only. lte.enroll is write-only: get prints set or (none)");
-  Serial.println("  lte.loc hidden|coarse|precise (default hidden). none=hidden, exact=precise");
-  Serial.println("  lte.mode off|periodic. lte.tls verify|off (default verify). tls off is USB serial only");
-  Serial.println("  get/set lte.gps on|off (default on); .interval 0..168 h (12); .move 10..20000 m (200)");
-  Serial.println("  get/set lte.gps.mesh off|coarse (default coarse); .grid 100..50000 m (1000)");
-  Serial.println("  get/set lte.clock.auto on|off (default on) GPS/network time sets the clock");
-  Serial.println("  get lte.gps.last  auto summary (exact on serial/LTE/mesh admin; coarse in adverts)");
-  Serial.println("  set lte.gps.last -  clear that RAM summary; any other value is Err - read only");
-  Serial.println("  get lte.token     (none), set, or set ...last4 - never the token");
-  Serial.println("  get lte.enroll    set or (none). The key is never printed");
-  Serial.println("  Commands are fetched only at check-in (GET .../commands?src=checkin).");
-  Serial.println("  Remote commands are an allowlist. Anything else is 'Err - not allowed remotely'.");
+    Serial.print("  ");
+    Serial.println(rows[i].help);
+  }
+  Serial.println("  Commands are fetched only at check-in. lte.push is serial or mesh admin.");
+  Serial.println("  With lte.push on, a SIM cloud message runs that check-in right away.");
 }
 
 static bool replyHelp(char* reply, bool remote, int page) {
@@ -3414,17 +4642,34 @@ static bool replyHelp(char* reply, bool remote, int page) {
 }
 
 static bool replyStatus(char* reply) {
-  char batt[16];
-  if (gLastMv) snprintf(batt, sizeof(batt), "%umV", (unsigned)gLastMv);
-  else copyClip(batt, sizeof(batt), "none");
-  char line[256];
+  // Cached last session. Does not power the modem.
+  snapFromSession();
+  char line[220];
   const char* cfg = configured() ? "yes" : (enrollPending() ? "enr" : "no");
+  long nextSec = -1;
+  if (sessionWanted() && gNextDue) {
+    nextSec = (long)((int32_t)(gNextDue - millis()) / 1000L);
+    if (nextSec < 0) nextSec = 0;
+  }
+  char cme[16];
+  if (gSnap.cme < 0) copyClip(cme, sizeof(cme), "-");
+  else snprintf(cme, sizeof(cme), "%d", gSnap.cme);
+  char reg[16];
+  if (gSnap.cereg < 0) copyClip(reg, sizeof(reg), "-");
+  else snprintf(reg, sizeof(reg), "%d", gSnap.cereg);
+  const char* icc = gSnap.iccid4[0] ? gSnap.iccid4 : "-";
+  // Battery and TLS stay on the USB dump so sim/cme/icc/reg fit in 159 chars.
+  // icc is the last 4. The full ICCID is printed only on USB serial.
   snprintf(line, sizeof(line),
-           "mode=%.16s int=%lu cfg=%.3s modem=%.16s run=%.16s last=%.28s fails=%u csq=%d batt=%.12s tls=%s",
-           modeName(), (unsigned long)gInterval, cfg, modemName(), runName(),
-           gLastResult[0] ? gLastResult : "none", (unsigned)gFailCount, gCsq, batt,
-           gTlsVerify ? "verify" : "off");
-  return putReply(reply, line);
+           "mode=%.9s int=%lu cfg=%.3s modem=%.10s run=%.8s enroll=%.8s last=%.12s fails=%u next=%ld csq=%d sim=%.4s cme=%s icc=%.4s reg=%s",
+           modeName(), (unsigned long)gInterval, cfg, modemName(), runName(), enrollStateWord(),
+           gLastResult[0] ? gLastResult : "none", (unsigned)gFailCount, nextSec, gSnap.csq,
+           simSnapShort(&gSnap), cme, icc, reg);
+  char joined[160];
+  simStatusJoin(line, &gTrack, millis(), joined, sizeof(joined));
+  lteStatusAddPower(joined, sizeof(joined));
+  pushStatusAppend(joined, sizeof(joined), gPushUp ? 1 : 0, gPushPort);
+  return putReply(reply, joined);
 }
 
 struct AdminAuthGuard {
@@ -3539,12 +4784,7 @@ static bool atIdle() {
 
 static void printLteStatus() {
   const char* mode = modeName();
-  const char* mst = "off";
-  if (gPhase == Phase::Shutting) mst = "shutting";
-  else if (gPhase == Phase::Powering) mst = "powering";
-  else if (gPhase == Phase::Bench && gBench == BenchKind::At) mst = "on (at session)";
-  else if (gPhase == Phase::Bench) mst = "on (test)";
-  else if (!gModem.isOff()) mst = gModem.isReady() ? "on" : "busy";
+  const char* mst = modemName();
   uint32_t now = millis();
   int32_t age = (gLastDoneMs == 0) ? -1 : (int32_t)((now - gLastDoneMs) / 1000UL);
   int32_t next = 0;
@@ -3564,7 +4804,7 @@ static void printLteStatus() {
   else if (enrollPending()) Serial.println("enroll");
   else Serial.println("no");
   Serial.print("  enroll: ");
-  Serial.println(gEnroll[0] ? "set" : "(none)");
+  Serial.println(enrollStateWord());
   Serial.print("  loc: ");
   Serial.println(lteLocName(gLocPol));
   Serial.print("  last: ");
@@ -3583,20 +4823,77 @@ static void printLteStatus() {
   Serial.print((unsigned)gFailCount);
   Serial.print("  next: ");
   if (gMode == Mode::Off) Serial.println("mode off");
-  else if (enrollPending()) Serial.println("enroll pending");
-  else if (!configured()) Serial.println("not configured");
+  else if (!sessionWanted()) Serial.println("not configured");
   else {
     Serial.print((long)next);
     Serial.println(" s");
   }
   Serial.print("  modem: ");
   Serial.println(mst);
+  Serial.print("  ");
+  Serial.println(ltePowerLine());
   Serial.print("  run: ");
   Serial.println(runName());
+  snapFromSession();
   Serial.print("  csq: ");
-  Serial.print(gCsq);
+  Serial.print(gSnap.csq);
   Serial.print("  imei: ");
   Serial.println(gImei[0] ? gImei : "(none)");
+  {
+    char lines[280];
+    if (simFormatLines(&gSnap, lines, sizeof(lines)) > 0) {
+      char* p = lines;
+      while (*p) {
+        char* nl = strchr(p, '\n');
+        if (nl) *nl = 0;
+        Serial.print("  ");
+        Serial.println(p);
+        if (!nl) break;
+        p = nl + 1;
+      }
+    }
+  }
+  Serial.print("  iccid: ");
+  if (gIccid[0]) {
+    Serial.print(gIccid);
+    if (gTrack.iccidMs) {
+      uint32_t age = (uint32_t)(millis() - gTrack.iccidMs) / 1000UL;
+      Serial.print("  age ");
+      Serial.print((unsigned long)age);
+      Serial.print(" s");
+    }
+    Serial.println();
+  } else {
+    Serial.println("(none)");
+  }
+  Serial.print("  sim fails: ");
+  Serial.println((unsigned)gTrack.failCount);
+  if (gTrack.lastReadyMs) {
+    uint32_t ago = (uint32_t)(millis() - gTrack.lastReadyMs) / 1000UL;
+    Serial.print("  sim ready: ");
+    Serial.print((unsigned long)ago);
+    Serial.println(" s ago");
+  }
+  if (gTrack.cme >= 0) {
+    Serial.print("  sim cme: ");
+    Serial.println(gTrack.cme);
+  }
+  if (gIccidNote[0]) {
+    Serial.print("  ");
+    Serial.println(gIccidNote);
+  }
+  {
+    char flap[96];
+    if (simTrackFlapLine(&gTrack, millis(), flap, sizeof(flap)) > 0) {
+      Serial.print("  ");
+      Serial.println(flap);
+      Serial.print("  ");
+      Serial.println(simTrackHint());
+    }
+  }
+  Serial.print("  simdet pref: ");
+  Serial.println(simDetName(gSimDet));
+  if (gSimDetNote) Serial.println("  SIM detect disabled; modem reboot needed");
   if (gModemFw[0]) {
     Serial.print("  fw: ");
     Serial.println(gModemFw);
@@ -3609,8 +4906,9 @@ static void printLteStatus() {
   } else {
     Serial.print("(none)");
   }
-  Serial.print("  low: ");
-  Serial.println((gLastMv > 0 && gLastMv < gMinV) ? "yes" : "no");
+  Serial.print("  minv: ");
+  Serial.print((unsigned)gMinV);
+  Serial.println(" mV (ignored)");
   Serial.print("  gps: ");
   Serial.print(gGpsOn ? "on" : "off");
   Serial.print("  int ");
@@ -3639,28 +4937,68 @@ static void printLteStatus() {
     Serial.print((long)gn);
     Serial.println(" s");
   }
+  {
+    char pf[24];
+    if (pushStatusField(pf, sizeof(pf), gPushUp ? 1 : 0, gPushPort) > 0) {
+      Serial.print("  push: ");
+      Serial.println(pf);
+    }
+  }
 }
 
 static bool queueAtCmd(const char* cmd, uint32_t timeoutMs, char* reply) {
-  while (*cmd == ' ') cmd++;
-  if (*cmd == 0) return putReply(reply, "Err - empty AT");
-  if (strlen(cmd) >= sizeof(gAtPending)) return putReply(reply, "Err - AT too long");
+  AtUser u;
+  atCopyTyped(cmd, &u);
+  if (!u.ok) {
+    if (u.tooLong) return putReply(reply, "Err - AT too long");
+    return putReply(reply, "Err - empty AT");
+  }
   if (timeoutMs < 1000) timeoutMs = 1000;
   if (timeoutMs > 180000) timeoutMs = 180000;
   if (lteBusy() && !atIdle()) return putReply(reply, "Err - lte busy");
   gAtTimeoutMs = timeoutMs;
-  copyClip(gAtPending, sizeof(gAtPending), cmd);
-  atNoteWaiting(cmd);
+  memcpy(gAtPending, u.text, u.len);
+  gAtPending[u.len] = 0;
+  gAtLen = u.len;
+  atNoteWaiting(gAtPending);
   if (atIdle()) {
     gAtIdleDeadline = millis() + gAtIdleMs;
     return putReply(reply, "OK sent - read: lte last");
   }
   if (!startBench(BenchKind::At)) {
-    gAtPending[0] = 0;
+    clearAtPending();
     lastSetHead("at: %.40s (fail)", gAtShown[0] ? gAtShown : "AT");
     return putReply(reply, "Err - power on");
   }
   return putReply(reply, "OK sent - read: lte last");
+}
+
+static bool startModemReset(char* reply) {
+  gSimGateDone = false;
+  gCpinArmed = false;
+  gSimSub = 0;
+  gResetCycled = 0;
+  gResetLeft = 0;
+  gResetProbing = 0;
+  gResetProbeOk = 0;
+  gResetT0 = millis();
+  clearAtPending();
+  if (!gModem.isReady() && !(gModem.isOff() && (gPhase == Phase::Idle || gPhase == Phase::Bench))) {
+    return putReply(reply, "Err - lte busy");
+  }
+  if (gModem.isOff()) {
+    gResetCycled = 1;
+    gResetStep = 3;
+    lastBegin("reset", "modem reset: power on");
+  } else {
+    gResetStep = 0;
+    lastBegin("reset", "modem reset: CFUN=1,1");
+  }
+  if (!startBench(BenchKind::Reset)) {
+    lastSetHead("modem reset: power on failed");
+    return putReply(reply, "Err - power on");
+  }
+  return putReply(reply, "OK");
 }
 
 bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth) {
@@ -3700,7 +5038,7 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
   }
   if (strcmp(command, "lte gps auto") == 0) {
     if (lteBusy()) return putReply(reply, "Err - lte busy");
-    if (gLastMv > 0 && gLastMv < gMinV) return putReply(reply, "Err - low battery");
+    if (lteBatteryBlocksSession(gLastMv, gMinV)) return putReply(reply, "Err - low battery");
     if (!startGpsAuto(GpsRunKind::Locate)) return putReply(reply, "Err - power on");
     return putReply(reply, "OK started (up to 5 min) - read: lte last");
   }
@@ -3719,69 +5057,89 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
       lteOtaRequestAbort();
       return putReply(reply, "OK - aborting");
     }
-    if (gOtaHold) gOtaHold = false;
 #endif
-    if (gPhase == Phase::Idle && gModem.isOff()) return putReply(reply, "Err - nothing running");
+    if (gPhase == Phase::Idle && gBench == BenchKind::None && gGoal == Goal::None) {
+#if defined(LTE_OTA) && LTE_OTA
+      gOtaHold = false;
+#endif
+      return putReply(reply, "Err - nothing running");
+    }
     gAborting = true;
-    gAtPending[0] = 0;
+    clearAtPending();
     gForceCheckin = false;
     lastMarkAborted();
-    gGoal = Goal::None;
     Serial.println("lte: abort");
-    beginShutdown();
+    if (modemNextAfterAbort() == MODEM_NEXT_STAY) endSessionStay();
+    if (gModem.isOff()) {
+      schedulePowerRetry();
+      gModem.startPowerOn();
+    }
     return putReply(reply, "OK - aborting");
   }
   if (strcmp(command, "lte off") == 0) {
+    // Alias of lte modem reset. Same guards. The reply says so.
+    if (gWorkerCli || (remote && !gAdminAuth)) return putReply(reply, "Err - not allowed remotely");
 #if defined(LTE_OTA) && LTE_OTA
-    if (lteOtaBusy()) {
-      lteOtaRequestAbort();
-      return putReply(reply, "OK - aborting");
-    }
-    if (gOtaHold) gOtaHold = false;
+    if (lteOtaBusy()) return putReply(reply, "Err - ota busy");
 #endif
-    if (gModem.isOff() && gPhase == Phase::Idle) return putReply(reply, "OK - already off");
-    if (gBench != BenchKind::None || gGoal != Goal::None || gUserCheckin || gPhase != Phase::Idle) {
-      gAborting = true;
-      lastMarkAborted();
-    }
-    gAtPending[0] = 0;
-    gGoal = Goal::None;
-    beginShutdown();
-    return putReply(reply, "OK");
+    if (lteBusy() && !atIdle()) return putReply(reply, "Err - lte busy");
+    startModemReset(reply);
+    if (reply && strncmp(reply, "OK", 2) == 0 && strncmp(reply, lteOffAliasReply(), 8) != 0)
+      return putReply(reply, lteOffAliasReply());
+    return true;
+  }
+  if (strcmp(command, "lte modem reset") == 0) {
+    if (gWorkerCli || (remote && !gAdminAuth)) return putReply(reply, "Err - not allowed remotely");
+#if defined(LTE_OTA) && LTE_OTA
+    if (lteOtaBusy()) return putReply(reply, "Err - ota busy");
+#endif
+    if (lteBusy() && !atIdle()) return putReply(reply, "Err - lte busy");
+    return startModemReset(reply);
   }
   if (strncmp(command, "lte timeout", 11) == 0 && (command[11] == 0 || command[11] == ' ')) {
     const char* v = (command[11] == ' ') ? command + 12 : "";
-    while (*v == ' ') v++;
-    char* end = nullptr;
-    long s = (*v >= '0' && *v <= '9') ? strtol(v, &end, 10) : 0;
-    if (end == v || (end && *end) || s < 1 || s > 180) return putReply(reply, "Err - 1..180");
+    long s = 0;
+    if (!cliParseLong(v, 1, 180, &s)) return putReply(reply, "Err - 1..180");
     gAtTimeoutMs = (uint32_t)s * 1000UL;
+    noteLteSettingChanged();
     return putReply(reply, "OK");
   }
   if (strncmp(command, "lte idle", 8) == 0 && (command[8] == 0 || command[8] == ' ')) {
     const char* v = (command[8] == ' ') ? command + 9 : "";
-    while (*v == ' ') v++;
-    char* end = nullptr;
-    long s = (*v >= '0' && *v <= '9') ? strtol(v, &end, 10) : 0;
-    if (end == v || (end && *end) || s < 10 || s > 600) return putReply(reply, "Err - 10..600");
+    long s = 0;
+    if (!cliParseLong(v, 10, 600, &s)) return putReply(reply, "Err - 10..600");
     gAtIdleMs = (uint32_t)s * 1000UL;
+    noteLteSettingChanged();
     return putReply(reply, "OK");
   }
-  if (strncmp(command, "lte at! ", 8) == 0) {
-    char* end = nullptr;
-    long s = strtol(command + 8, &end, 10);
-    if (end == command + 8 || s < 1 || s > 180) return putReply(reply, "Err - lte at! <sec> <cmd>");
-    while (*end == ' ') end++;
-    if (!exactAllowed(remote) && atAsksPosition(end))
-      return putReply(reply, "Err - position is serial/LTE only");
-    if (lteBusy() && !atIdle()) return putReply(reply, "Err - lte busy");
-    return queueAtCmd(end, (uint32_t)s * 1000UL, reply);
+  if (strncmp(command, "lte simdet", 10) == 0 && (command[10] == 0 || command[10] == ' ')) {
+    if (gWorkerCli || (remote && !gAdminAuth)) return putReply(reply, "Err - not allowed remotely");
+    const char* v = (command[10] == ' ') ? command + 11 : "";
+    while (*v == ' ') v++;
+    if (*v == 0) return putReply(reply, simDetName(gSimDet));
+    SimDetMode mode = SIMDET_AUTO;
+    if (!simDetParse(v, &mode)) return putReply(reply, "Err - auto|on|off");
+    gSimDet = mode;
+    if (!saveCfg()) return putReply(reply, "Err - prefs");
+    noteLteSettingChanged();
+    return putReply(reply, "OK");
   }
-  if (strncmp(command, "lte at ", 7) == 0) {
-    if (!exactAllowed(remote) && atAsksPosition(command + 7))
-      return putReply(reply, "Err - position is serial/LTE only");
-    if (lteBusy() && !atIdle()) return putReply(reply, "Err - lte busy");
-    return queueAtCmd(command + 7, gAtTimeoutMs, reply);
+  {
+    AtUser u;
+    int sec = -1;
+    AtCliKind kind = atParseCli(command, &sec, &u);
+    if (kind != AT_CLI_NONE) {
+      if (kind == AT_CLI_BANG && (sec < 1 || sec > 180)) return putReply(reply, "Err - lte at! <sec> <cmd>");
+      if (!u.ok) {
+        if (u.tooLong) return putReply(reply, "Err - AT too long");
+        return putReply(reply, kind == AT_CLI_BANG ? "Err - lte at! <sec> <cmd>" : "Err - empty AT");
+      }
+      if (!exactAllowed(remote) && atAsksPosition(u.text))
+        return putReply(reply, "Err - position is serial/LTE only");
+      if (lteBusy() && !atIdle()) return putReply(reply, "Err - lte busy");
+      uint32_t ms = (kind == AT_CLI_BANG) ? (uint32_t)sec * 1000UL : gAtTimeoutMs;
+      return queueAtCmd(u.text, ms, reply);
+    }
   }
   if (strcmp(command, "lte ver") == 0) {
 #ifdef FORK_BUILD_ID
@@ -3807,17 +5165,40 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
   if (strcmp(command, "lte checkin") == 0) {
     if (gMode == Mode::Off) return putReply(reply, "Err - mode off");
     if (!sessionWanted()) return putReply(reply, "Err - not configured");
-    if (lteBusy()) return putReply(reply, "Err - lte busy");
+    // Idempotent while an enroll or check-in is already in progress.
+    if (lteBusy()) {
+      if (strcmp(busyWord(), "checkin") == 0) return putReply(reply, "OK");
+      if (strcmp(busyWord(), "push") == 0) {
+        gPushYield = 1;
+        gForceCheckin = true;
+        gUserCheckin = true;
+        lastBegin("checkin", "checkin: running");
+        return putReply(reply, "OK");
+      }
+      return putReply(reply, "Err - lte busy");
+    }
     gForceCheckin = true;
     gUserCheckin = true;
     lastBegin("checkin", "checkin: running");
     if (gPhase == Phase::Idle) gNextDue = millis();
     return putReply(reply, "OK");
   }
+  if (strcmp(command, "lte unenroll") == 0) {
+    if (remote && !adminAuth) return putReply(reply, "Err - not allowed remotely");
+    gUserCheckin = false;
+    gFailCount = 0;
+    gBackoffMs = 0;
+    bool saved = clearPortalCreds();
+    gNextDue = millis() + gInterval * 1000UL;
+    lastBegin("unenrolled", "unenrolled");
+    stopLteSession();
+    if (!saved) return putReply(reply, "Err - prefs");
+    return putReply(reply, "OK - unenrolled; set lte.enroll <key> to enroll again");
+  }
   if (strcmp(command, "get lte") == 0) {
     char line[160];
-    snprintf(line, sizeof(line), "m=%s i=%lu v=%u id=%s",
-             modeName(), (unsigned long)gInterval, (unsigned)gMinV, gId);
+    snprintf(line, sizeof(line), "m=%s i=%lu v=%u id=%s modem=%s",
+             modeName(), (unsigned long)gInterval, (unsigned)gMinV, gId, modemName());
     return putReply(reply, line);
   }
   if (strncmp(command, "get lte.", 8) == 0) {
@@ -3872,6 +5253,20 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
       if (exactAllowed(remote) && gExactSummary[0]) return putReply(reply, gExactSummary);
       return putReply(reply, gGpsAutoSummary[0] ? gGpsAutoSummary : "(none)");
     }
+    if (strcmp(k, "simdet") == 0) {
+      if (gWorkerCli || (remote && !gAdminAuth)) return putReply(reply, "Err - not allowed remotely");
+      return putReply(reply, simDetName(gSimDet));
+    }
+    if (strcmp(k, "push") == 0) {
+      if (gWorkerCli || (remote && !gAdminAuth)) return putReply(reply, "Err - not allowed remotely");
+      return putReply(reply, gPushOn ? "on" : "off");
+    }
+    if (strcmp(k, "push.port") == 0) {
+      if (gWorkerCli || (remote && !gAdminAuth)) return putReply(reply, "Err - not allowed remotely");
+      char b[8];
+      snprintf(b, sizeof(b), "%u", (unsigned)gPushPort);
+      return putReply(reply, b);
+    }
     return putReply(reply, "Err - unknown lte key");
   }
   if (strcmp(command, "lte") == 0 || strncmp(command, "lte ", 4) == 0) {
@@ -3880,6 +5275,7 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
   if (strncmp(command, "set lte.", 8) != 0) return false;
   const char* rest = command + 8;
   bool ok = false;
+  bool kickEnroll = false;
   if (strncmp(rest, "url ", 4) == 0) {
     if (remote) return putReply(reply, "Err - serial only");
     char tmp[120];
@@ -3916,9 +5312,14 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
     const char* v = (rest[6] == ' ') ? rest + 7 : "";
     char tmp[68];
     trimCopy(tmp, sizeof(tmp), v);
-    if (!tmp[0]) gEnroll[0] = 0;
-    else if (!lteEnrollKeyOk(tmp)) return putReply(reply, "Err - bad enroll key");
-    else copyClip(gEnroll, sizeof(gEnroll), tmp);
+    if (lteEnrollClearValue(tmp)) {
+      gEnroll[0] = 0;
+    } else if (!lteEnrollKeyOk(tmp)) {
+      return putReply(reply, "Err - bad enroll key");
+    } else {
+      copyClip(gEnroll, sizeof(gEnroll), tmp);
+      kickEnroll = true;
+    }
     gLoggedCfg = false;
     ok = true;
   } else if (strncmp(rest, "loc", 3) == 0 && (rest[3] == 0 || rest[3] == ' ')) {
@@ -3938,13 +5339,14 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
     copyClip(gApn, sizeof(gApn), tmp);
     ok = true;
   } else if (strncmp(rest, "interval ", 9) == 0) {
-    long sec = strtol(rest + 9, nullptr, 10);
-    if (sec < kMinInterval || sec > kMaxInterval) return putReply(reply, "Err - 60..604800");
+    long sec = 0;
+    if (!cliParseLong(rest + 9, kMinInterval, kMaxInterval, &sec))
+      return putReply(reply, "Err - 60..604800");
     gInterval = (uint32_t)sec;
     ok = true;
   } else if (strncmp(rest, "minv ", 5) == 0) {
-    long mv = strtol(rest + 5, nullptr, 10);
-    if (mv < 3000 || mv > 4300) return putReply(reply, "Err - 3000..4300");
+    long mv = 0;
+    if (!cliParseLong(rest + 5, 3000, 4300, &mv)) return putReply(reply, "Err - 3000..4300");
     gMinV = (uint16_t)mv;
     ok = true;
   } else if (strncmp(rest, "mode ", 5) == 0) {
@@ -3964,26 +5366,34 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
     gExactSummary[0] = 0;
     gExactHead[0] = 0;
     gExactOverlay = false;
+    noteLteSettingChanged();
     return putReply(reply, "OK");
+  } else if (strncmp(rest, "simdet", 6) == 0 && (rest[6] == 0 || rest[6] == ' ')) {
+    if (gWorkerCli || (remote && !gAdminAuth)) return putReply(reply, "Err - not allowed remotely");
+    const char* v = (rest[6] == ' ') ? rest + 7 : "";
+    char tmp[8];
+    trimCopy(tmp, sizeof(tmp), v);
+    SimDetMode mode = SIMDET_AUTO;
+    if (!simDetParse(tmp, &mode)) return putReply(reply, "Err - auto|on|off");
+    gSimDet = mode;
+    ok = true;
   } else if (strncmp(rest, "timeout", 7) == 0 && (rest[7] == 0 || rest[7] == ' ')) {
     const char* v = (rest[7] == ' ') ? rest + 8 : "";
-    while (*v == ' ') v++;
-    char* end = nullptr;
-    long s = (*v >= '0' && *v <= '9') ? strtol(v, &end, 10) : 0;
-    if (end == v || (end && *end) || s < 1 || s > 180) return putReply(reply, "Err - 1..180");
+    long s = 0;
+    if (!cliParseLong(v, 1, 180, &s)) return putReply(reply, "Err - 1..180");
     gAtTimeoutMs = (uint32_t)s * 1000UL;
+    noteLteSettingChanged();
     return putReply(reply, "OK");
   } else if (strncmp(rest, "idle", 4) == 0 && (rest[4] == 0 || rest[4] == ' ')) {
     const char* v = (rest[4] == ' ') ? rest + 5 : "";
-    while (*v == ' ') v++;
-    char* end = nullptr;
-    long s = (*v >= '0' && *v <= '9') ? strtol(v, &end, 10) : 0;
-    if (end == v || (end && *end) || s < 10 || s > 600) return putReply(reply, "Err - 10..600");
+    long s = 0;
+    if (!cliParseLong(v, 10, 600, &s)) return putReply(reply, "Err - 10..600");
     gAtIdleMs = (uint32_t)s * 1000UL;
+    noteLteSettingChanged();
     return putReply(reply, "OK");
   } else if (strncmp(rest, "gps.interval ", 13) == 0) {
-    long h = strtol(rest + 13, nullptr, 10);
-    if (h < 0 || h > 168) return putReply(reply, "Err - 0..168");
+    long h = 0;
+    if (!cliParseLong(rest + 13, 0, 168, &h)) return putReply(reply, "Err - 0..168");
     gGpsIntHours = (uint32_t)h;
     if (gGpsOn && gGpsIntHours == 0) {
       // keep any pending boot run; no periodic after that
@@ -3993,8 +5403,8 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
     }
     ok = true;
   } else if (strncmp(rest, "gps.move ", 9) == 0) {
-    long m = strtol(rest + 9, nullptr, 10);
-    if (m < 10 || m > 20000) return putReply(reply, "Err - 10..20000");
+    long m = 0;
+    if (!cliParseLong(rest + 9, 10, 20000, &m)) return putReply(reply, "Err - 10..20000");
     gGpsMoveM = (uint32_t)m;
     ok = true;
   } else if (strncmp(rest, "gps.mesh ", 9) == 0) {
@@ -4034,6 +5444,33 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
       gGpsNextMs = 0;
     } else return putReply(reply, "Err - on|off");
     ok = true;
+  } else if (strncmp(rest, "push.port", 9) == 0 && (rest[9] == 0 || rest[9] == ' ')) {
+    if (gWorkerCli || (remote && !gAdminAuth)) return putReply(reply, "Err - not allowed remotely");
+    const char* v = (rest[9] == ' ') ? rest + 10 : "";
+    long port = 0;
+    if (!cliParseLong(v, PUSH_PORT_MIN, PUSH_PORT_MAX, &port))
+      return putReply(reply, "Err - 1024..65535");
+    if ((uint16_t)port != gPushPort) {
+      gPushPort = (uint16_t)port;
+      gPushUp = 0;
+      gPushCloseFirst = 1;
+      gPushRetry = 0;
+    }
+    ok = true;
+  } else if (strncmp(rest, "push", 4) == 0 && (rest[4] == 0 || rest[4] == ' ')) {
+    if (gWorkerCli || (remote && !gAdminAuth)) return putReply(reply, "Err - not allowed remotely");
+    const char* v = (rest[4] == ' ') ? rest + 5 : "";
+    int on = 0;
+    if (!cliParseOnOff(v, &on)) return putReply(reply, "Err - on|off");
+    if ((uint8_t)on != gPushOn) {
+      gPushOn = (uint8_t)on;
+      if (!gPushOn) {
+        if (gPushUp) gPushCloseFirst = 1;
+        gPushUp = 0;
+      }
+      gPushRetry = 0;
+    }
+    ok = true;
   } else if (strncmp(rest, "tls", 3) == 0 && (rest[3] == 0 || rest[3] == ' ')) {
     if (remote) return putReply(reply, "Err - serial only");
     const char* v = (rest[3] == ' ') ? rest + 4 : "";
@@ -4047,6 +5484,15 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
     return putReply(reply, "Err - unknown lte key");
   }
   if (ok && !saveCfg()) return putReply(reply, "Err - prefs");
+  if (ok) noteLteSettingChanged();
+  // A valid key in periodic mode with a usable URL checks in now. A clear, a
+  // bad key, mode off, or an unusable URL does not schedule one.
+  if (kickEnroll && gMode == Mode::Periodic && urlUsable()) {
+    gFailCount = 0;
+    gBackoffMs = 0;
+    gForceCheckin = true;
+    gNextDue = millis();
+  }
   return putReply(reply, "OK");
 }
 
@@ -4067,7 +5513,7 @@ void lteBridgeReleaseIdle() {
   if (atIdle() && gAtPending[0] == 0) {
     gBench = BenchKind::None;
     gBenchStep = 0;
-    gAtPending[0] = 0;
+    clearAtPending();
     gAwait = false;
     gGoal = Goal::None;
     gPhase = Phase::Idle;
@@ -4090,8 +5536,8 @@ void lteBridgeLastAdd(const char* line) { lastBodyAdd(line); }
 bool lteBridgeSaveCfg() { return saveCfg(); }
 void lteBridgeShutdown() {
   gOtaHold = false;
-  if (gPhase == Phase::Shutting) return;
-  beginShutdown();
+  if (gPhase == Phase::Idle && gBench == BenchKind::None && gGoal == Goal::None) return;
+  endSessionStay();
 }
 void lteBridgeHoldModem(uint32_t ms) {
   gOtaHold = true;

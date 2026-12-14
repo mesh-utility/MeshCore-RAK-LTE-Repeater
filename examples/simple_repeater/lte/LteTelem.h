@@ -36,12 +36,16 @@ constexpr uint8_t LTE_TELEM_CH_FAILS = 113;
 constexpr uint8_t LTE_TELEM_CH_BATTLOW = 114;
 constexpr uint8_t LTE_TELEM_CH_GPS = 115;
 
-// Modem state on channel 111 (digital input).
-// 0 off: driver is Off and no session is running.
-// 1 on: powered, no session. Includes the OTA "hold" that leaves the BG77 up.
-// 2 running: a session is in progress (check-in, GNSS, test, AT, OTA,
-//    power-on, shutdown), even if the driver still reads Off during
-//    the PWRKEY pulse.
+// Modem state on channel 111 (digital input, one byte).
+// 0 Off, 1 On (idle), 2 Running are the old profile words. The encoder still
+// writes whatever the snapshot holds, so those codes stay valid.
+// Firmware no longer emits 1 or 2. It fills modemReportState() from ModemPolicy.h:
+//   0 Off       only if a caller sets reportOff (the firmware passes 0)
+//   3 Registered  CEREG 1 or 5 and the SIM is usable
+//   4 Searching   booting, recovering, or not registered yet
+//   5 No SIM
+//   6 Error       PIN/PUK, registration denied, or a failed power-on retry
+// A failed recover is 6, not 0, and the firmware retries power-on every 60 s.
 constexpr uint8_t LTE_TELEM_MODEM_OFF = 0;
 constexpr uint8_t LTE_TELEM_MODEM_ON = 1;
 constexpr uint8_t LTE_TELEM_MODEM_RUNNING = 2;
@@ -55,11 +59,11 @@ constexpr size_t kLteTelemMaxBytes = 4 + 3 + 6 + 3 + 3 + 11;
 
 struct LteTelemSnapshot {
   int csq;                  // last session CSQ; 99 if none
-  uint8_t modem;            // LTE_TELEM_MODEM_*
+  uint8_t modem;            // firmware: 3 Registered, 4 Searching, 5 No SIM, 6 Error
   bool have_checkin;        // a check-in has succeeded since boot
   uint32_t checkin_age_s;   // seconds since that success (uint32 millis delta)
   uint8_t fails;            // consecutive check-in failures, saturates at 250
-  bool batt_low;            // cached sample present and below lte.minv
+  bool batt_low;            // channel 114. Firmware always writes false (gate removed)
   bool gps_valid;           // cached exact fix is valid
   double gps_lat;
   double gps_lon;

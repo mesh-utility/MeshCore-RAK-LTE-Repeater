@@ -1,0 +1,185 @@
+#pragma once
+
+// Beta.1 modem power policy. Pure C++11. No Arduino. Host-tested.
+//
+// FORK_POWER_SAVING=0: stock MeshCore powersaving pref stays at its struct
+// default (off). The fork does not default it on and does not duty-cycle RX.
+// FORK_POWER_SAVING=1 compiles the old default-on pref. It does not power the
+// modem off. Stay-off was removed for both values.
+//
+// FORK_MODEM_LIGHT_SLEEP=0: do not send AT+QSCLK. The modem stays in idle
+// (about 20 mA) at CFUN=1. Flag 1 may send AT+QSCLK=1; beta.1 leaves it at 0.
+//
+// After a session, abort, idle timeout, GPS end, or OTA end the next action
+// is stay on. A dead AT answer is one recover (CFUN=1,1 or a PWRKEY off-then-on
+// that always ends with power-on), then a 60 s retry. Low battery does not
+// block a session. lte.mode off stops the check-in timer only.
+
+#ifndef FORK_POWER_SAVING
+#define FORK_POWER_SAVING 0
+#endif
+#ifndef FORK_MODEM_LIGHT_SLEEP
+#define FORK_MODEM_LIGHT_SLEEP 0
+#endif
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+enum ModemNext : uint8_t {
+  MODEM_NEXT_STAY = 0,
+  MODEM_NEXT_RECOVER = 1
+};
+
+// CPIN kinds. Same numbers as SimCpinKind.
+enum ModemCpin : uint8_t {
+  MODEM_CPIN_NONE = 0,
+  MODEM_CPIN_READY = 1,
+  MODEM_CPIN_PIN = 2,
+  MODEM_CPIN_PUK = 3,
+  MODEM_CPIN_MISSING = 4,
+  MODEM_CPIN_RETRY = 5,
+  MODEM_CPIN_ERROR = 6
+};
+
+// Channel 111. 0 stays "Off" so an old profile label still matches that code.
+// 1 and 2 were "On (idle)" and "Running" and are not emitted. New states are
+// 3..6 so those old words are not reused.
+enum ModemReport : uint8_t {
+  MODEM_REPORT_OFF = 0,
+  MODEM_REPORT_REGISTERED = 3,
+  MODEM_REPORT_SEARCHING = 4,
+  MODEM_REPORT_NOSIM = 5,
+  MODEM_REPORT_ERROR = 6
+};
+
+enum : uint32_t {
+  MODEM_POWER_RETRY_MS = 60000u,
+  LTE_BACKOFF_START_MS = 300000u,
+  LTE_BACKOFF_CAP_SEC = 3600u,
+  LTE_ENROLL_FAIL_MIN_MS = 3600000u
+};
+
+// Normal failure ladder: 5 min, then double, capped at min(interval, 3600 s).
+// A 24 h heartbeat must not push this wait out to a day. Fast SIM and
+// pending-enroll ladders do not use this helper.
+inline uint32_t lteNextBackoffMs(uint32_t intervalSec, uint8_t failCount) {
+  uint32_t capSec = intervalSec;
+  if (capSec > LTE_BACKOFF_CAP_SEC) capSec = LTE_BACKOFF_CAP_SEC;
+  if (capSec < 1u) capSec = 1u;
+  uint32_t cap = capSec * 1000u;
+  uint32_t b = LTE_BACKOFF_START_MS;
+  if (b > cap) b = cap;
+  for (uint8_t i = 0; i < failCount; i++) {
+    if (b >= cap) {
+      b = cap;
+      break;
+    }
+    uint32_t n = b * 2u;
+    b = (n < b || n > cap) ? cap : n;
+  }
+  return b;
+}
+
+// A 404 or a bad enroll body waits at least an hour. The interval part is
+// capped at 3600 s so a 24 h heartbeat does not stretch this to a day.
+inline uint32_t lteEnrollFailWaitMs(uint32_t intervalSec) {
+  uint32_t capSec = intervalSec;
+  if (capSec > LTE_BACKOFF_CAP_SEC) capSec = LTE_BACKOFF_CAP_SEC;
+  uint32_t wait = capSec * 1000u;
+  if (wait < LTE_ENROLL_FAIL_MIN_MS) wait = LTE_ENROLL_FAIL_MIN_MS;
+  return wait;
+}
+
+inline ModemNext modemNextAfterSession() { return MODEM_NEXT_STAY; }
+inline ModemNext modemNextAfterAbort() { return MODEM_NEXT_STAY; }
+inline ModemNext modemNextAfterIdle() { return MODEM_NEXT_STAY; }
+
+// alreadyCycled: the PWRKEY off-then-on for this attempt already ran.
+// Still dead -> stay in the retry wait (the caller powers on again after 60 s).
+// Not yet cycled -> recover now. Never a stay-off.
+inline ModemNext modemNextAfterNoAt(int alreadyCycled) {
+  return alreadyCycled ? MODEM_NEXT_STAY : MODEM_NEXT_RECOVER;
+}
+
+// lte.minv / lte.ota.minv no longer block anything.
+inline int lteBatteryBlocksSession(int mv, int minv) {
+  (void)mv;
+  (void)minv;
+  return 0;
+}
+
+// lte.mode off stops check-ins. It does not power the modem down.
+inline int lteModeOffPowersModem() { return 0; }
+
+inline const char* lteOffAliasReply() { return "OK - lte off is modem reset"; }
+
+// Fresh CEREG this session wins. A power fault with no fresh stat must not
+// reuse the last snapshot: that would still say Registered after AT died.
+inline int modemReportCereg(int sawReg, int reg, int snapCereg, int fault) {
+  if (sawReg) return reg;
+  if (fault) return -1;
+  return snapCereg;
+}
+
+// driverOff: BG77Modem::isOff(). driverReady: isReady().
+// fault: last power-on/recover failed and the 60 s retry is pending.
+// reportOff: 1 only for a powered-down modem that will not be retried.
+// The firmware passes 0. A failed recover is Error, not Off.
+inline uint8_t modemReportState(int driverOff, int driverReady, int cpinKind, int cereg, int fault,
+                                int reportOff) {
+  if (driverOff && reportOff && !fault) return MODEM_REPORT_OFF;
+  if (!driverReady) {
+    if (driverOff && fault) return MODEM_REPORT_ERROR;
+    return MODEM_REPORT_SEARCHING;
+  }
+  if (cpinKind == MODEM_CPIN_MISSING) return MODEM_REPORT_NOSIM;
+  if (cpinKind == MODEM_CPIN_PIN || cpinKind == MODEM_CPIN_PUK || cpinKind == MODEM_CPIN_ERROR)
+    return MODEM_REPORT_ERROR;
+  if (cereg == 3) return MODEM_REPORT_ERROR;
+  if ((cereg == 1 || cereg == 5) &&
+      (cpinKind == MODEM_CPIN_READY || cpinKind == MODEM_CPIN_NONE || cpinKind == MODEM_CPIN_RETRY))
+    return MODEM_REPORT_REGISTERED;
+  if (fault && cereg != 1 && cereg != 5) return MODEM_REPORT_ERROR;
+  return MODEM_REPORT_SEARCHING;
+}
+
+inline const char* modemReportWord(uint8_t code) {
+  switch (code) {
+    case MODEM_REPORT_OFF: return "Off";
+    case MODEM_REPORT_REGISTERED: return "Registered";
+    case MODEM_REPORT_SEARCHING: return "Searching";
+    case MODEM_REPORT_NOSIM: return "No SIM";
+    case MODEM_REPORT_ERROR: return "Error";
+    default: return "Error";
+  }
+}
+
+inline const char* ltePowerLine() {
+#if FORK_POWER_SAVING
+  return "power: fork power saving";
+#else
+  return "power: stock (modem always on)";
+#endif
+}
+
+// nullptr: do not send the command at all.
+inline const char* modemLightSleepAt() {
+#if FORK_MODEM_LIGHT_SLEEP
+  return "AT+QSCLK=1";
+#else
+  return nullptr;
+#endif
+}
+
+// Append the power phrase when it fits. cap includes the NUL. Returns length.
+inline int lteStatusAddPower(char* dst, size_t cap) {
+  if (!dst || cap < 2) return -1;
+  const char* p = ltePowerLine();
+  size_t n = strlen(dst);
+  size_t pn = strlen(p);
+  if (n + 1 + pn >= cap) return (int)n;
+  dst[n] = ' ';
+  memcpy(dst + n + 1, p, pn + 1);
+  return (int)(n + 1 + pn);
+}

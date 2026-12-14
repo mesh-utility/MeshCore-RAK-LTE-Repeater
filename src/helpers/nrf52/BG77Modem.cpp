@@ -10,11 +10,21 @@
 // Datasheet windows (RAK5860): ON high 500-1000 ms, OFF high 650-1500 ms.
 // RAK's published TCP example uses a longer pulse that sits outside those windows.
 // This driver follows the datasheet. Idle level is LOW (RAK active-high).
+// BG77 HW design (hwd.txt Figure 7): PWRKEY low 500-1000 ms, UART active
+// >= 2.5 s after the pulse starts. RDY is the UART-active event. The USIM
+// interface is up only after the module has booted; +CPIN / +QUSIM settle
+// after RDY, so Ready is held kSettleMs past RDY before the first AT.
 static const uint32_t kPwrOnMs = 800;
-static const uint32_t kPwrOffMs = 1000;
+// Off pulse sits above the ON window (500-1000 ms) and inside the OFF window
+// (650-1500 ms), so it turns an on module off and does not turn an off module on.
+static const uint32_t kRecoverOffMs = 1200;
 static const uint32_t kReadyMs = 25000;
-static const uint32_t kQpowdMs = 15000;
-static const uint32_t kOnLatchMs = 450;
+static const uint32_t kSettleMs = 2000;
+static const uint32_t kProbeMs = 2500;
+// After POWERED DOWN or the end of the off pulse, wait before PWRKEY high.
+// An immediate re-power can leave the USIM interface half initialised.
+// Quectel suggests at least 1 s after POWERED DOWN; this floor is 3 s.
+static const uint32_t kMinOffMs = 3000;
 
 #if defined(LTE_RI_PIN)
 static volatile uint8_t g_riFlag = 0;
@@ -35,6 +45,89 @@ void BG77Modem::clearRx() {
   _rx[0] = 0;
 }
 
+// Same rule as pushRecvDataLen in PushWake.cpp. Kept here so the modem
+// driver does not include the example headers. -1 is not a recv URC.
+// 0 is buffer mode (no length). Otherwise the direct-push byte count.
+static int recvPayloadLen(const char* line) {
+  if (!line) return -1;
+  const char* u = strstr(line, "+QIURC:");
+  if (!u) return -1;
+  u += 7;
+  while (*u == ' ' || *u == '\t') u++;
+  if (strncmp(u, "\"recv\"", 6) != 0) return -1;
+  u += 6;
+  while (*u == ' ') u++;
+  if (*u != ',') return 0;
+  u++;
+  while (*u == ' ') u++;
+  if (*u < '0' || *u > '9') return 0;
+  while (*u >= '0' && *u <= '9') u++;
+  while (*u == ' ') u++;
+  if (*u != ',') return 0;
+  u++;
+  while (*u == ' ') u++;
+  if (*u < '0' || *u > '9') return 0;
+  int n = 0;
+  while (*u >= '0' && *u <= '9') {
+    n = n * 10 + (*u - '0');
+    if (n > 1500) return 1500;
+    u++;
+  }
+  return n;
+}
+
+void BG77Modem::noteIdleLine(const char* line) {
+  if (!line || !line[0]) return;
+  if (!strstr(line, "+QIURC:") && !strstr(line, "+QIOPEN:") && !strstr(line, "+CEREG:")) return;
+  int raw = recvPayloadLen(line);
+  if (raw > 0) _rawLeft = (uint16_t)raw;
+  size_t L = strlen(line);
+  while (_idleN + L + 2 >= sizeof(_idle) && _idleN > 0) {
+    char* nl = strchr(_idle, '\n');
+    if (!nl) {
+      _idleN = 0;
+      _idle[0] = 0;
+      break;
+    }
+    uint16_t drop = (uint16_t)(nl - _idle + 1);
+    memmove(_idle, _idle + drop, _idleN - drop);
+    _idleN = (uint16_t)(_idleN - drop);
+    _idle[_idleN] = 0;
+  }
+  if (_idleN + L + 2 >= sizeof(_idle)) return;
+  memcpy(_idle + _idleN, line, L);
+  _idleN = (uint16_t)(_idleN + L);
+  _idle[_idleN++] = '\n';
+  _idle[_idleN] = 0;
+}
+
+bool BG77Modem::takeIdleUrc(char* dst, size_t cap) {
+  if (!dst || cap == 0) return false;
+  dst[0] = 0;
+  if (_idleN == 0) return false;
+  size_t n = _idleN;
+  if (n >= cap) n = cap - 1;
+  memcpy(dst, _idle, n);
+  dst[n] = 0;
+  _idleN = 0;
+  _idle[0] = 0;
+  return true;
+}
+
+void BG77Modem::consumeIdle() {
+  // Parse complete lines already in the UART before the next AT clears them.
+  for (int i = 0; i < 40 && (Serial1.available() || _rawLeft); i++) {
+    if (!Serial1.available()) break;
+    feed();
+  }
+  int drain = 0;
+  while (Serial1.available() && drain++ < 1600) {
+    char c = (char)Serial1.read();
+    if (_rawLeft) _rawLeft--;
+    (void)c;
+  }
+}
+
 void BG77Modem::setGnssBias(bool on) {
   pinMode(LTE_GNSS_PWR_PIN, OUTPUT);
   digitalWrite(LTE_GNSS_PWR_PIN, on ? HIGH : LOW);
@@ -50,6 +143,22 @@ void BG77Modem::begin() {
   _st = St::Off;
   _status = Status::None;
   _readyUrc = false;
+  _rebootWait = false;
+  _offMs = 0;
+  _idleN = 0;
+  _idle[0] = 0;
+  _rawLeft = 0;
+  clearRx();
+}
+
+void BG77Modem::beginPulse(uint32_t now) {
+  pinMode(LTE_PWRKEY_PIN, OUTPUT);
+  digitalWrite(LTE_PWRKEY_PIN, HIGH);
+  _t0 = now;
+  _readyUrc = false;
+  _rebootWait = false;
+  _status = Status::Pending;
+  _st = St::PulseOn;
   clearRx();
 }
 
@@ -104,93 +213,99 @@ bool BG77Modem::isBusy() const {
 
 void BG77Modem::finish(Status s) {
   _status = s;
-  if (_st == St::QpowdWait || _st == St::PulseOff || _st == St::Off) return;
+  if (_st == St::PulseOff || _st == St::Off || _st == St::OffGap || _st == St::Probe) return;
   _st = St::Ready;
 }
 
 bool BG77Modem::startPowerOn() {
-  if (_st != St::Off && _st != St::Ready) return false;
+  if (_st == St::Ready) return true;
+  if (_st == St::Probe || _st == St::OffGap || _st == St::PulseOn || _st == St::PulseOff ||
+      _st == St::WaitRdy || _st == St::Settle)
+    return true;
+  if (_st != St::Off) return false;
   enableRiWake(false);
-  // GNSS bias stays as the caller left it. Check-in and lte test keep it LOW
-  // (set in begin / shutdown). lte gps drives it HIGH after RDY.
+  // GNSS bias stays as the caller left it. lte gps drives it HIGH after RDY.
   pinMode(LTE_PWRKEY_PIN, OUTPUT);
-  digitalWrite(LTE_PWRKEY_PIN, HIGH);
-  _t0 = millis();
-  _readyUrc = false;
-  _status = Status::Pending;
-  _st = St::PulseOn;
+  digitalWrite(LTE_PWRKEY_PIN, LOW);
+  uint32_t now = millis();
+  if (_offMs != 0) {
+    uint32_t elapsed = (uint32_t)(now - _offMs);
+    if (elapsed < kMinOffMs) {
+      _readyUrc = false;
+      _rebootWait = false;
+      _status = Status::Pending;
+      _st = St::OffGap;
+      _t0 = now + (kMinOffMs - elapsed);
+      clearRx();
+      return true;
+    }
+  }
+  // Module may already be on (MCU reset, previous session never powered it
+  // down). An on-pulse would toggle it off. Ask AT first.
+  uartBegin();
   clearRx();
+  Serial1.print("AT\r");
+  _readyUrc = false;
+  _rebootWait = false;
+  _status = Status::Pending;
+  _st = St::Probe;
+  _t0 = now;
+  _deadline = now + kProbeMs;
   return true;
 }
 
-void BG77Modem::sendQpowd() {
-  if (!_uartOn) uartBegin();
-  int drain = 0;
-  while (Serial1.available() && drain++ < 64) Serial1.read();
-  clearRx();
-  Serial1.print("AT+QPOWD=1\r");
-  _urc[0] = 0;
-  _st = St::QpowdWait;
-  _status = Status::Pending;
-  _deadline = millis() + kQpowdMs;
-}
-
-void BG77Modem::requestShutdown() {
-  if (_st == St::Off || _st == St::PulseOff || _st == St::QpowdWait) return;
-  setGnssBias(false);
+void BG77Modem::startRecoverCycle() {
+  if (_st == St::PulseOff || _st == St::OffGap || _st == St::PulseOn) return;
   enableRiWake(false);
-  if (_st == St::PulseOn && (uint32_t)(millis() - _t0) < kOnLatchMs) {
-    // Released before the on-latch. Do not send AT.
-    digitalWrite(LTE_PWRKEY_PIN, LOW);
-    pinsQuiet();
-    _st = St::Off;
-    _status = Status::PowerDown;
-    return;
-  }
-  if (_st == St::DrainData) {
-    _st = St::DrainThenOff;
-    _t0 = millis();
-    return;
-  }
-  // Drop a binary QFREAD capture and power off. The UART is back in command mode
-  // after OK; if we are still in the body, QPOWD may be ignored and the pump's
-  // off-pulse is the fallback.
-  sendQpowd();
-}
-
-void BG77Modem::forceOff() {
-  if (_st == St::Off || _st == St::PulseOff) return;
   setGnssBias(false);
-  enableRiWake(false);
-  // Module is still up. Datasheet off-pulse, then release LOW.
-  // Do not use this after POWERED DOWN: a high pulse would turn the module back on.
   pinMode(LTE_PWRKEY_PIN, OUTPUT);
   digitalWrite(LTE_PWRKEY_PIN, HIGH);
   _t0 = millis();
   _st = St::PulseOff;
+  _rebootWait = false;
+  _readyUrc = false;
   _status = Status::Pending;
+  clearRx();
 }
 
-bool BG77Modem::startAt(const char* cmd, uint32_t timeoutMs) {
-  if (_st != St::Ready) return false;
+void BG77Modem::armRebootWait() {
+  _rebootWait = true;
+  _readyUrc = false;
   if (!_uartOn) uartBegin();
-  int drain = 0;
-  while (Serial1.available() && drain++ < 64) Serial1.read();
+  clearRx();
+  _st = St::WaitRdy;
+  _deadline = millis() + kReadyMs;
+  _status = Status::None;
+}
+
+void BG77Modem::expectReboot() {
+  _rebootWait = true;
+  _readyUrc = false;
+}
+
+bool BG77Modem::startAtN(const char* cmd, size_t n, uint32_t timeoutMs) {
+  if (_st != St::Ready || !cmd || n == 0) return false;
+  if (!_uartOn) uartBegin();
+  consumeIdle();
   clearRx();
   _urc[0] = 0;
   _status = Status::Pending;
   _st = St::WaitAt;
   _deadline = millis() + timeoutMs;
-  Serial1.print(cmd);
+  Serial1.write((const uint8_t*)cmd, n);
   Serial1.print('\r');
   return true;
+}
+
+bool BG77Modem::startAt(const char* cmd, uint32_t timeoutMs) {
+  if (!cmd || !cmd[0]) return false;
+  return startAtN(cmd, strlen(cmd), timeoutMs);
 }
 
 bool BG77Modem::startAtUrc(const char* cmd, uint32_t timeoutMs, const char* urcPrefix) {
   if (_st != St::Ready || !urcPrefix || !urcPrefix[0]) return false;
   if (!_uartOn) uartBegin();
-  int drain = 0;
-  while (Serial1.available() && drain++ < 64) Serial1.read();
+  consumeIdle();
   clearRx();
   strncpy(_urc, urcPrefix, sizeof(_urc) - 1);
   _urc[sizeof(_urc) - 1] = 0;
@@ -317,8 +432,7 @@ void BG77Modem::feedCapture() {
 bool BG77Modem::startCapture(const char* cmd, uint8_t* dest, uint16_t cap, uint32_t timeoutMs) {
   if (_st != St::Ready || !cmd || !dest || cap == 0) return false;
   if (!_uartOn) uartBegin();
-  int drain = 0;
-  while (Serial1.available() && drain++ < 64) Serial1.read();
+  consumeIdle();
   clearRx();
   _urc[0] = 0;
   _capDst = dest;
@@ -342,8 +456,7 @@ bool BG77Modem::startCapture(const char* cmd, uint8_t* dest, uint16_t cap, uint3
 bool BG77Modem::startRaw(const uint8_t* data, size_t len, uint32_t timeoutMs, const char* urcPrefix) {
   if (_st != St::Ready) return false;
   if (!_uartOn) uartBegin();
-  int drain = 0;
-  while (Serial1.available() && drain++ < 64) Serial1.read();
+  consumeIdle();
   clearRx();
   // One blocking write. See the header note on duration.
   Serial1.write(data, len);
@@ -379,22 +492,49 @@ BG77Modem::Status BG77Modem::takeStatus() {
 
 void BG77Modem::handleLine(const char* line) {
   if (!line[0]) return;
+  // Noted in Ready, Settle, and while an AT command is in flight. OK is
+  // still the command result. The payload after a direct-push recv is
+  // dropped in feed() via _rawLeft.
+  noteIdleLine(line);
 
-  // POWERED DOWN can arrive after AT+QPOWD (ours or `lte at`) or as a URC.
+  // POWERED DOWN can arrive after a typed AT+QPOWD or as a URC.
+  // A CFUN=1,1 reboot waits for RDY. Anything else is powered straight back on.
   if (strstr(line, "POWERED DOWN")) {
+    if (_rebootWait) {
+      digitalWrite(LTE_PWRKEY_PIN, LOW);
+      _readyUrc = false;
+      if (!_uartOn) uartBegin();
+      _st = St::WaitRdy;
+      _deadline = millis() + kReadyMs;
+      _status = Status::Ok;
+      return;
+    }
     digitalWrite(LTE_PWRKEY_PIN, LOW);
     setGnssBias(false);
-    pinsQuiet();
-    _st = St::Off;
+    uint32_t now = millis();
+    _offMs = now ? now : 1;
+    _readyUrc = false;
+    _rebootWait = false;
+    _st = St::OffGap;
+    _t0 = now + kMinOffMs;
     _status = Status::PowerDown;
     return;
   }
 
-  if (_st == St::WaitRdy) {
-    if (strstr(line, "RDY")) _readyUrc = true;
+  if (_st == St::Probe) {
+    if (strcmp(line, "OK") == 0 || strstr(line, "ERROR") || strstr(line, "RDY")) {
+      if (strstr(line, "RDY")) _readyUrc = true;
+      _st = St::Ready;
+      _status = Status::None;
+    }
     return;
   }
-  if (_st == St::QpowdWait) {
+
+  if (_st == St::WaitRdy) {
+    if (strstr(line, "RDY")) {
+      _readyUrc = true;
+      _rebootWait = false;
+    }
     return;
   }
   if (_st != St::WaitAt && _st != St::DrainData) return;
@@ -426,6 +566,10 @@ void BG77Modem::feed() {
   while (Serial1.available() && nread < 64) {
     nread++;
     char c = (char)Serial1.read();
+    if (_rawLeft) {
+      _rawLeft--;
+      continue;
+    }
     if (_rxLen + 2 >= sizeof(_rx)) {
       uint16_t drop = 256;
       if (drop > _rxLen) drop = _rxLen;
@@ -458,6 +602,13 @@ void BG77Modem::poll() {
     case St::Ready:
       feed();
       break;
+    case St::Probe:
+      feed();
+      if (_st == St::Probe && (int32_t)(now - _deadline) >= 0) startRecoverCycle();
+      break;
+    case St::OffGap:
+      if ((int32_t)(now - _t0) >= 0) beginPulse(now);
+      break;
     case St::PulseOn:
       if ((uint32_t)(now - _t0) >= kPwrOnMs) {
         digitalWrite(LTE_PWRKEY_PIN, LOW);
@@ -470,7 +621,19 @@ void BG77Modem::poll() {
       break;
     case St::WaitRdy:
       feed();
-      if (_readyUrc || (int32_t)(now - _deadline) >= 0) {
+      if (_readyUrc) {
+        // +CPIN / +QUSIM follow RDY. Hold AT until they can settle.
+        _st = St::Settle;
+        _t0 = now;
+      } else if ((int32_t)(now - _deadline) >= 0) {
+        // No RDY in 25 s. The extra settle would only delay a dead modem.
+        _st = St::Ready;
+        _status = Status::None;
+      }
+      break;
+    case St::Settle:
+      feed();
+      if ((uint32_t)(now - _t0) >= kSettleMs) {
         _st = St::Ready;
         _status = Status::None;
       }
@@ -484,29 +647,13 @@ void BG77Modem::poll() {
       feedCapture();
       if (_st == St::Capture && (int32_t)(now - _deadline) >= 0) finishCapture(false);
       break;
-    case St::DrainThenOff: {
-      if (_uartOn) {
-        for (int i = 0; i < 64 && Serial1.available(); i++) Serial1.read();
-      }
-      if ((uint32_t)(now - _t0) >= 400) sendQpowd();
-      break;
-    }
-    case St::QpowdWait:
-      feed();
-      if (_st == St::QpowdWait && (int32_t)(now - _deadline) >= 0) {
-        // No POWERED DOWN. Hardware off-pulse while the module is still on.
-        digitalWrite(LTE_PWRKEY_PIN, HIGH);
-        _t0 = now;
-        _st = St::PulseOff;
-      }
-      break;
     case St::PulseOff:
-      if ((uint32_t)(now - _t0) >= kPwrOffMs) {
+      if ((uint32_t)(now - _t0) >= kRecoverOffMs) {
         digitalWrite(LTE_PWRKEY_PIN, LOW);
-        setGnssBias(false);
-        pinsQuiet();
-        _st = St::Off;
-        _status = Status::PowerDown;
+        _offMs = now ? now : 1;
+        _st = St::OffGap;
+        _t0 = now + kMinOffMs;
+        _status = Status::Pending;
       }
       break;
   }

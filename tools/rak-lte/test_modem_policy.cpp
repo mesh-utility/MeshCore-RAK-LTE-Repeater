@@ -1,0 +1,103 @@
+#include "ModemPolicy.h"
+
+#include <cstdio>
+#include <cstring>
+
+static int gFail = 0;
+
+static void expect(const char* name, bool ok) {
+  if (ok) {
+    std::printf("PASS %s\n", name);
+    return;
+  }
+  std::printf("FAIL %s\n", name);
+  gFail++;
+}
+
+int main() {
+  expect("session stays", modemNextAfterSession() == MODEM_NEXT_STAY);
+  expect("abort stays", modemNextAfterAbort() == MODEM_NEXT_STAY);
+  expect("idle stays", modemNextAfterIdle() == MODEM_NEXT_STAY);
+  expect("no at recovers", modemNextAfterNoAt(0) == MODEM_NEXT_RECOVER);
+  expect("no at after cycle waits", modemNextAfterNoAt(1) == MODEM_NEXT_STAY);
+  expect("retry is 60s", MODEM_POWER_RETRY_MS == 60000u);
+
+  expect("low batt no block", lteBatteryBlocksSession(3000, 3400) == 0);
+  expect("zero batt no block", lteBatteryBlocksSession(0, 3400) == 0);
+  expect("high batt no block", lteBatteryBlocksSession(4200, 3900) == 0);
+  expect("mode off keeps modem", lteModeOffPowersModem() == 0);
+  expect("lte off alias", std::strcmp(lteOffAliasReply(), "OK - lte off is modem reset") == 0);
+
+  expect("registered home",
+         modemReportState(0, 1, MODEM_CPIN_READY, 1, 0, 0) == MODEM_REPORT_REGISTERED);
+  expect("registered roam",
+         modemReportState(0, 1, MODEM_CPIN_READY, 5, 0, 0) == MODEM_REPORT_REGISTERED);
+  expect("searching cereg 2",
+         modemReportState(0, 1, MODEM_CPIN_READY, 2, 0, 0) == MODEM_REPORT_SEARCHING);
+  expect("searching unknown",
+         modemReportState(0, 1, MODEM_CPIN_NONE, -1, 0, 0) == MODEM_REPORT_SEARCHING);
+  expect("no sim", modemReportState(0, 1, MODEM_CPIN_MISSING, 0, 0, 0) == MODEM_REPORT_NOSIM);
+  expect("pin is error", modemReportState(0, 1, MODEM_CPIN_PIN, 0, 0, 0) == MODEM_REPORT_ERROR);
+  expect("puk is error", modemReportState(0, 1, MODEM_CPIN_PUK, 2, 0, 0) == MODEM_REPORT_ERROR);
+  expect("denied is error", modemReportState(0, 1, MODEM_CPIN_READY, 3, 0, 0) == MODEM_REPORT_ERROR);
+  expect("booting is searching",
+         modemReportState(1, 0, MODEM_CPIN_NONE, -1, 0, 0) == MODEM_REPORT_SEARCHING);
+  expect("pulse is searching",
+         modemReportState(0, 0, MODEM_CPIN_READY, 1, 0, 0) == MODEM_REPORT_SEARCHING);
+  expect("recover fail is error",
+         modemReportState(1, 0, MODEM_CPIN_NONE, -1, 1, 0) == MODEM_REPORT_ERROR);
+  expect("off only if abandoned",
+         modemReportState(1, 0, MODEM_CPIN_NONE, -1, 0, 1) == MODEM_REPORT_OFF);
+  expect("fault does not say off",
+         modemReportState(1, 0, MODEM_CPIN_NONE, -1, 1, 1) == MODEM_REPORT_ERROR);
+  expect("stale cereg dropped on fault", modemReportCereg(0, -1, 1, 1) == -1);
+  expect("fresh cereg kept", modemReportCereg(1, 2, 1, 1) == 2);
+  expect("snap cereg when healthy", modemReportCereg(0, -1, 1, 0) == 1);
+  int stale = modemReportCereg(0, -1, 1, 1);
+  expect("dead at is error not registered",
+         modemReportState(0, 1, MODEM_CPIN_READY, stale, 1, 0) == MODEM_REPORT_ERROR);
+  expect("words", std::strcmp(modemReportWord(MODEM_REPORT_REGISTERED), "Registered") == 0 &&
+                      std::strcmp(modemReportWord(MODEM_REPORT_SEARCHING), "Searching") == 0 &&
+                      std::strcmp(modemReportWord(MODEM_REPORT_NOSIM), "No SIM") == 0 &&
+                      std::strcmp(modemReportWord(MODEM_REPORT_ERROR), "Error") == 0 &&
+                      std::strcmp(modemReportWord(MODEM_REPORT_OFF), "Off") == 0);
+
+  expect("codes skip old on/running",
+         MODEM_REPORT_OFF == 0 && MODEM_REPORT_REGISTERED == 3 && MODEM_REPORT_SEARCHING == 4 &&
+             MODEM_REPORT_NOSIM == 5 && MODEM_REPORT_ERROR == 6);
+
+#if FORK_POWER_SAVING
+  expect("power line fork", std::strcmp(ltePowerLine(), "power: fork power saving") == 0);
+#else
+  expect("power line stock", std::strcmp(ltePowerLine(), "power: stock (modem always on)") == 0);
+#endif
+#if FORK_MODEM_LIGHT_SLEEP
+  expect("qsclk sent", modemLightSleepAt() && std::strcmp(modemLightSleepAt(), "AT+QSCLK=1") == 0);
+#else
+  expect("qsclk not sent", modemLightSleepAt() == nullptr);
+#endif
+
+  char line[160];
+  std::snprintf(line, sizeof(line), "mode=periodic modem=Registered");
+  int n = lteStatusAddPower(line, sizeof(line));
+  expect("status power fits", n > 0 && std::strstr(line, ltePowerLine()) != nullptr);
+  char full[32];
+  std::memset(full, 'a', sizeof(full));
+  full[sizeof(full) - 1] = 0;
+  int n2 = lteStatusAddPower(full, sizeof(full));
+  expect("status power no room", n2 == (int)std::strlen(full) && std::strchr(full, ' ') == nullptr);
+
+  expect("backoff start", lteNextBackoffMs(86400u, 0) == 300000u);
+  expect("backoff doubles", lteNextBackoffMs(86400u, 1) == 600000u && lteNextBackoffMs(86400u, 2) == 1200000u &&
+                               lteNextBackoffMs(86400u, 3) == 2400000u);
+  expect("backoff caps at 1h", lteNextBackoffMs(86400u, 4) == 3600000u && lteNextBackoffMs(86400u, 9) == 3600000u);
+  expect("short interval clamps", lteNextBackoffMs(60u, 0) == 60000u);
+  expect("enroll fail stays 1h", lteEnrollFailWaitMs(86400u) == 3600000u && lteEnrollFailWaitMs(60u) == 3600000u);
+
+  if (gFail) {
+    std::printf("FAIL test_modem_policy %d\n", gFail);
+    return 1;
+  }
+  std::printf("PASS test_modem_policy\n");
+  return 0;
+}
