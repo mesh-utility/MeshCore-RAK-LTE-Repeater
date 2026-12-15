@@ -123,6 +123,16 @@ int main() {
     expect("fail text connect", std::strcmp(b, "enroll http url connect failed") == 0);
   }
 
+  {
+    char a[20], b[20];
+    int n = lteParseContRdpDns("\r\n+CGCONTRDP: 1,5,\"hologram\",10.1.2.3,,8.8.4.4,208.67.222.222\r\nOK\r\n", a, sizeof(a), b, sizeof(b));
+    expect("dns parse 2", n == 2 && std::strcmp(a, "8.8.4.4") == 0 && std::strcmp(b, "208.67.222.222") == 0);
+    n = lteParseContRdpDns("+CGCONTRDP: 1,5,\"x\",10.1.2.3.255.255.255.0,10.1.2.1,172.16.0.1,0.0.0.0\r\n", a, sizeof(a), b, sizeof(b));
+    expect("dns parse skips 0.0.0.0", n == 1 && std::strcmp(a, "172.16.0.1") == 0 && b[0] == 0);
+    n = lteParseContRdpDns("ERROR", a, sizeof(a), b, sizeof(b));
+    expect("dns parse none", n == 0 && a[0] == 0 && b[0] == 0);
+  }
+
   // Enroll phase is not terminal (beta.1 bug: phase 5 >= 4 ended the job before the enroll POST).
   expect("http enroll first", lteHttpFirstPhase(1) == LTE_HTTP_ENROLL);
   expect("http no enroll first", lteHttpFirstPhase(0) == LTE_HTTP_DEFERRED);

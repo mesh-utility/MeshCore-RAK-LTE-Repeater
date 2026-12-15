@@ -288,5 +288,38 @@ int main() {
     expect("ntp error waits 0", errWait == 0);
   }
 
+  // Clock-only mode (the RAK check-in: TLS runs on the nRF52): the clock check runs, then done.
+  // No QFLST, QFUPL, PEM or QSSLCFG.
+  {
+    TlsDrive c;
+    tlsDriveInit(&c, true, true);
+    tlsDriveClockOnly(&c);
+    int cmds = 0, ssl = 0, file = 0, pem = 0;
+    for (int guard = 0; guard < 20 && tlsDriveNext(&c); guard++) {
+      if (c.send == TLS_SEND_PEM) pem = 1;
+      if (strstr(c.cmd, "QSSLCFG")) ssl = 1;
+      if (strstr(c.cmd, "AT+QF")) file = 1;
+      cmds++;
+      const char* resp = (strcmp(c.cmd, "AT+QLTS=2") == 0) ? "+QLTS: \"2026/01/02,03:04:05\"" : "OK";
+      if (!tlsDriveResult(&c, TLS_RES_OK, resp)) break;
+    }
+    expect("clock only: ctzu + qlts then done", cmds == 2 && !c.failed && c.send == TLS_SEND_DONE);
+    expect("clock only: no sslcfg, file or pem", !ssl && !file && !pem && !c.did_upload);
+
+    // Bad clock still fails closed in clock-only mode (no mesh epoch: NTP rescue, then no time).
+    tlsDriveInit(&c, true, true);
+    tlsDriveClockOnly(&c);
+    const char* bad[] = {"OK", "+QLTS: \"2024/01/01,00:00:00\"", "+QLTS: \"2024/01/01,00:00:00\"",
+                         "+QLTS: \"2024/01/01,00:00:00\"", "+CCLK: \"24/06/01,00:00:00-20\"", "OK",
+                         "+QLTS: \"2024/01/01,00:00:00\"", "+CCLK: \"24/06/01,00:00:00-20\""};
+    driveUntil(&c, bad, 8);
+    expect("clock only: bad clock fails closed", c.failed && strcmp(c.err, "tls: no valid time") == 0);
+
+    // verify off skips the clock check and, in clock-only mode, everything else.
+    tlsDriveInit(&c, false, false);
+    tlsDriveClockOnly(&c);
+    expect("clock only: verify off sends nothing", !tlsDriveNext(&c) && !c.failed && c.send == TLS_SEND_DONE);
+  }
+
   return gFail ? 1 : 0;
 }

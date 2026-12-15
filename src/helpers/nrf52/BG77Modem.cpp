@@ -78,7 +78,7 @@ static int recvPayloadLen(const char* line) {
 
 void BG77Modem::noteIdleLine(const char* line) {
   if (!line || !line[0]) return;
-  if (!strstr(line, "+QIURC:") && !strstr(line, "+QIOPEN:") && !strstr(line, "+CEREG:")) return;
+  if (!strstr(line, "+QIURC:") && !strstr(line, "+QIOPEN:") && !strstr(line, "+CEREG:") && !strstr(line, "+QPING:")) return;
   int raw = recvPayloadLen(line);
   if (raw > 0) _rawLeft = (uint16_t)raw;
   size_t L = strlen(line);
@@ -355,9 +355,9 @@ void BG77Modem::capByte(uint8_t c) {
       finishCapture(false);
       return;
     }
-    char* conn = strstr(_capHead, "CONNECT");
+    char* conn = strstr(_capHead, _capKey);
     if (!conn) return;
-    char* p = conn + 7;
+    char* p = conn + strlen(_capKey);
     while (*p == ' ') p++;
     if (*p == 0) return;
     if (*p < '0' || *p > '9') {
@@ -429,8 +429,15 @@ void BG77Modem::feedCapture() {
   }
 }
 
+bool BG77Modem::startCaptureKey(const char* cmd, uint8_t* dest, uint16_t cap, uint32_t timeoutMs, const char* key) {
+  if (!startCapture(cmd, dest, cap, timeoutMs)) return false;
+  _capKey = (key && key[0]) ? key : "CONNECT";
+  return true;
+}
+
 bool BG77Modem::startCapture(const char* cmd, uint8_t* dest, uint16_t cap, uint32_t timeoutMs) {
   if (_st != St::Ready || !cmd || !dest || cap == 0) return false;
+  _capKey = "CONNECT";
   if (!_uartOn) uartBegin();
   consumeIdle();
   clearRx();
@@ -539,7 +546,8 @@ void BG77Modem::handleLine(const char* line) {
   }
   if (_st != St::WaitAt && _st != St::DrainData) return;
 
-  if (strstr(line, "+CME ERROR") || strstr(line, "+CMS ERROR") || strcmp(line, "ERROR") == 0) {
+  if (strstr(line, "+CME ERROR") || strstr(line, "+CMS ERROR") || strcmp(line, "ERROR") == 0 ||
+      strcmp(line, "SEND FAIL") == 0) {
     finish(Status::Error);
     return;
   }

@@ -223,6 +223,20 @@ void tlsDriveInit(TlsDrive* d, bool verify, bool cfgMatch) {
   if (d->ssl_n == 0) failDrive(d, "tls: sslcfg");
 }
 
+void tlsDriveClockOnly(TlsDrive* d) {
+  if (d) d->clock_only = true;
+}
+
+// After a valid clock: the CA file and modem SSL setup, or done in clock-only mode.
+static void afterClock(TlsDrive* d) {
+  if (d->clock_only) {
+    d->ph = PH_DONE;
+    d->send = TLS_SEND_DONE;
+  } else {
+    d->ph = PH_QFLST;
+  }
+}
+
 void tlsDriveSetMeshEpoch(TlsDrive* d, uint32_t epoch) {
   if (!d) return;
   char tmp[64];
@@ -241,7 +255,7 @@ bool tlsDriveNext(TlsDrive* d) {
   d->send = TLS_SEND_AT;
   d->cmd[0] = 0;
   if (d->ph == PH_START) {
-    d->ph = d->verify ? PH_CTZU : PH_SSL;
+    d->ph = d->verify ? PH_CTZU : (d->clock_only ? PH_DONE : PH_SSL);
   }
   if (d->ph == PH_CTZU) {
     memcpy(d->cmd, "AT+CTZU=1", 10);
@@ -326,7 +340,7 @@ bool tlsDriveResult(TlsDrive* d, TlsRes res, const char* resp) {
   }
   if (d->ph == PH_QLTS) {
     if (res == TLS_RES_OK && yearFrom(resp)) {
-      d->ph = PH_QFLST;
+      afterClock(d);
       return true;
     }
     d->time_tries++;
@@ -339,7 +353,7 @@ bool tlsDriveResult(TlsDrive* d, TlsRes res, const char* resp) {
   }
   if (d->ph == PH_CCLK) {
     if (res == TLS_RES_OK && yearFrom(resp)) {
-      d->ph = PH_QFLST;
+      afterClock(d);
       return true;
     }
     // Mesh clock and NTP are alternatives. A valid mesh epoch is not followed by NTP.
@@ -359,7 +373,7 @@ bool tlsDriveResult(TlsDrive* d, TlsRes res, const char* resp) {
   }
   if (d->ph == PH_RQLTS) {
     if (res == TLS_RES_OK && yearFrom(resp)) {
-      d->ph = PH_QFLST;
+      afterClock(d);
       return true;
     }
     d->ph = PH_RCCLK;
@@ -367,7 +381,7 @@ bool tlsDriveResult(TlsDrive* d, TlsRes res, const char* resp) {
   }
   if (d->ph == PH_RCCLK) {
     if (res == TLS_RES_OK && yearFrom(resp)) {
-      d->ph = PH_QFLST;
+      afterClock(d);
       return true;
     }
     failDrive(d, "tls: no valid time");

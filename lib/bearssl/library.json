@@ -1,0 +1,12 @@
+{
+  "name": "bearssl",
+  "version": "0.6.0+7bea48e",
+  "description": "BearSSL (https://www.bearssl.org), MIT licence. Used by the RAK LTE repeater TLS-over-socket check-in route.",
+  "frameworks": "*",
+  "platforms": "*",
+  "build": {
+    "srcDir": "src",
+    "includeDir": "include",
+    "flags": ["-Isrc", "-O2", "-DBR_USE_URANDOM=0", "-DBR_USE_GETENTROPY=0", "-DBR_USE_UNIX_TIME=0", "-DBR_USE_WIN32_TIME=0", "-DBR_USE_WIN32_RAND=0", "-DBR_RDRAND=0", "-DBR_ARMEL_CORTEXM_GCC=1"]
+  }
+}

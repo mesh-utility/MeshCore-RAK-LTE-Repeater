@@ -14,6 +14,7 @@
 #include "TlsSetup.h"
 #include "ModemPolicy.h"
 #include "PushWake.h"
+#include "TlsSock.h"
 #include "CliParse.h"
 #include "LteCliTable.h"
 #include <nrf.h>
@@ -152,17 +153,20 @@ enum class LocRes : uint8_t {
 };
 enum class HSub : uint8_t {
   Prep,
-  UrlWait,
-  UrlPause,
-  UrlWrite,
-  VerbWait,
-  VerbPause,
-  VerbWrite,
-  CodeWait,
-  ReadWait,
-  ReadArm,
-  ReadDone,
-  RedirWait
+  TlsWait,
+  DnsPause,
+  PdpDeact,
+  PdpDeactWait,
+  PdpAct,
+  PdpActWait,
+  PdpQ,
+  PdpQWait,
+  PdpReg,
+  PdpRegWait,
+  PdpAtt,
+  PdpAttWait,
+  PdpAttSet,
+  PdpAttSetWait
 };
 
 static Adafruit_LittleFS* gFs = nullptr;
@@ -366,11 +370,10 @@ static uint16_t gHttpLen = 0;
 static char gJson[960];
 // One URL for check-in and OTA (redirects up to 2048). Not on the stack.
 static char gActiveUrl[HTTP_URL_MAX + 1];
-// QHTTPREAD capture for a redirect body. OTA uses the same buffer.
+// Response buffer for the TLS job (status line, headers and body). OTA uses the same buffer.
 static uint8_t gCap[2560];
 static int gHops = 0;
 static bool gUseAbs = false;
-static int gRedirCode = 0;
 static bool gTlsVerify = true;
 static uint32_t gCaLen = 0;
 static uint16_t gCaXor = 0;
@@ -380,6 +383,20 @@ static bool gTlsSaw = false;
 static int gCfgStep = 0;
 static_assert(sizeof(gJson) + 400 <= sizeof(gHttp), "HTTP buffer must fit headers+JSON");
 static HSub gHsub = HSub::Prep;
+static uint8_t gPdpRebuilds = 0;  // data-context rebuilds this session (max 1)
+static uint8_t gPdpActTry = 0;
+static uint8_t gPdpRegWaits = 0;
+static bool gPdpPrecheck = false;  // the pre-request registration check (not a rebuild yet)
+static bool gRegChecked = false;   // once per HTTP job
+static bool gPrepHold = false;     // a result handler went back to Prep: run the Prep checks, not prepHttp
+static bool gDnsSettled = false;
+// Check-in route: live UDP DNS to the network DNS servers, modem TCP socket, TLS on the nRF52.
+static TlsSockJob gTlsJob;
+static bool gTlsPending = false;
+static uint8_t gTlsRetry = 0;
+static bool startTlsJob();
+static void tlsDeliver();
+static uint8_t gDnsCount = 0;  // DNS retries this check-in (lookup retries, rebuilds, request retries)
 static int gHttpPhase = 0; // 0 deferred, 1 status, 2 get, 3 acks, 4 done, 5 enroll
 static int gHttpIndex = 0;
 static bool gHttpOk = false;
@@ -401,15 +418,12 @@ struct Ack {
 static Ack gAcks[kMaxAcks];
 static int gAckN = 0;
 
-// After the TLS drive: context, SSL id, custom request headers, response headers
-// so a 3xx Location can be read. Certificate check is seclevel 1 unless lte.tls off.
+// After the clock check: numeric +CME error codes (the SIM-failure handling reads them).
+// There is no modem SSL or HTTP setup: TLS runs on the nRF52 (TlsSock.cpp).
 static const char* kHttpCfg[] = {
-    "AT+QHTTPCFG=\"contextid\",1",
-    "AT+QHTTPCFG=\"sslctxid\",1",
-    "AT+QHTTPCFG=\"requestheader\",1",
-    "AT+QHTTPCFG=\"responseheader\",1",
+    "AT+CMEE=1",
 };
-static const int kHttpCfgN = 4;
+static const int kHttpCfgN = 1;
 
 // Set when this session wrote a result, so a failed finish never shows a stale one.
 static bool gSessResult = false;
@@ -433,6 +447,8 @@ static void gpsBodyWrite(const char* extra);
 static void noteUserCheckinResult(bool ok);
 static bool startBench(BenchKind k);
 static bool issueN(const char* cmd, uint16_t n, uint32_t timeoutMs);
+static void crumbTouch(uint8_t where);
+static void crumbAt(const char* cmd);
 static void clearAtPending();
 static bool retrySimQuery(const char* buf);
 static void noteIccidFail(const char* buf);
@@ -859,7 +875,7 @@ static void snapFromSession() {
 
 static void appendSimLast() {
   snapFromSession();
-  char lines[280];
+  static char lines[280];
   if (simFormatLines(&gSnap, lines, sizeof(lines)) < 0) return;
   char* p = lines;
   while (*p) {
@@ -1133,7 +1149,7 @@ static bool saveCfg() {
   // periodic. enroll= is omitted when empty so a cleared key does not linger
   // as a blank.
   const char* mode = lteCfgModeName(gMode == Mode::Off ? LteCfgMode::Off : LteCfgMode::Periodic);
-  char buf[1920];
+  static char buf[1920];
   int n = snprintf(buf, sizeof(buf),
                    "id=%s\ntoken=%s\napn=%s\ninterval=%lu\nminv=%u\nmode=%s\n"
                    "tls=%s\nca_len=%lu\nca_xor=%u\n"
@@ -1196,7 +1212,7 @@ static bool readCfgBuf(char* buf, size_t cap) {
 
 static bool cfgFileHas(const char* key, const char* val) {
   if (!key || !val) return false;
-  char buf[1920];
+  static char buf[1920];
   if (!readCfgBuf(buf, sizeof(buf))) return false;
   char* save = nullptr;
   for (char* line = strtok_r(buf, "\n", &save); line; line = strtok_r(nullptr, "\n", &save)) {
@@ -1211,7 +1227,7 @@ static bool cfgFileHas(const char* key, const char* val) {
 
 static bool cfgHasKey(const char* key) {
   if (!key) return false;
-  char buf[1920];
+  static char buf[1920];
   if (!readCfgBuf(buf, sizeof(buf))) return false;
   char* save = nullptr;
   for (char* line = strtok_r(buf, "\n", &save); line; line = strtok_r(nullptr, "\n", &save)) {
@@ -1275,7 +1291,7 @@ static void loadCfg() {
   if (!gFs->exists(kCfgPath)) return;
   File f = gFs->open(kCfgPath, FILE_O_READ);
   if (!f) return;
-  char buf[1920];
+  static char buf[1920];
   size_t n = 0;
   bool sawCaLen = false;
   bool sawCaXor = false;
@@ -1355,6 +1371,8 @@ static void loadCfg() {
     } else if (strcmp(line, "gps_move") == 0) {
       unsigned long m = strtoul(v, nullptr, 10);
       if (m >= 10UL && m <= 20000UL) gGpsMoveM = (uint32_t)m;
+    } else if (strcmp(line, "dns_ip") == 0) {
+      // Legacy key from test builds (cached portal IP). Ignored; the next save drops it.
     } else if (strcmp(line, "gps_mesh") == 0) {
       if (strcmp(v, "off") == 0) gGpsMesh = GpsMesh::Off;
       else if (strcmp(v, "coarse") == 0) gGpsMesh = GpsMesh::Coarse;
@@ -1442,7 +1460,7 @@ static void loadPending() {
   if (!gFs || !gFs->exists(kPendPath)) return;
   File f = gFs->open(kPendPath, FILE_O_READ);
   if (!f) return;
-  char buf[700];
+  static char buf[700];
   size_t n = 0;
   while (f.available() && n + 1 < sizeof(buf)) buf[n++] = (char)f.read();
   f.close();
@@ -1475,6 +1493,7 @@ static void clearAtPending() {
 }
 
 static bool issueN(const char* cmd, uint16_t n, uint32_t timeoutMs) {
+  crumbAt(cmd);
   if (!gModem.startAtN(cmd, n, timeoutMs)) return false;
   gAwait = true;
   return true;
@@ -1486,6 +1505,7 @@ static bool issue(const char* cmd, uint32_t timeoutMs) {
 }
 
 static bool issueUrc(const char* cmd, uint32_t timeoutMs, const char* urc) {
+  crumbAt(cmd);
   if (!gModem.startAtUrc(cmd, timeoutMs, urc)) return false;
   gAwait = true;
   return true;
@@ -1814,10 +1834,30 @@ static bool appendFwFields(char* dst, size_t cap, size_t* u) {
   return jbAdd(dst, cap, u, FORK_BUILD_ID);
 }
 
+// Cheap guard: strings closed, braces balanced, ends with }. A body that fails is never posted.
+static bool jsonShapeOk(const char* j) {
+  bool inStr = false, esc = false;
+  int depth = 0;
+  size_t n = strlen(j);
+  for (size_t i = 0; i < n; i++) {
+    char c = j[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c == '\\') esc = true;
+      else if (c == '"') inStr = false;
+    } else if (c == '"') inStr = true;
+    else if (c == '{') depth++;
+    else if (c == '}') depth--;
+  }
+  return !inStr && depth == 0 && n > 1 && j[n - 1] == '}';
+}
+
 static bool buildStatusJson() {
   size_t u = 0;
   gJson[0] = 0;
-  char num[24];
+  // 64, not 24: ,"battery_v":4.03,"battery_pct":98 is 34 chars and was cut to
+  // ,"battery_v":4.03,"batt, which made invalid JSON that the portal answered 200 and dropped.
+  char num[64];
   if (!jbAdd(gJson, sizeof(gJson), &u, "{\"type\":\"status\",\"fw\":\"")) return false;
   if (!appendFwFields(gJson, sizeof(gJson), &u)) return false;
   snprintf(num, sizeof(num), "\",\"uptime\":%lu,\"wake\":%d", (unsigned long)(millis() / 1000UL), gWakeCode);
@@ -1916,6 +1956,16 @@ static bool buildStatusJson() {
   }
   // push, then int, then iccid. Each rolls back on its own so a tight buffer
   // keeps the listener field ahead of the ICCID.
+  if (gDnsCount) {
+    // Extra field: the portal ignores unknown keys. Dropped if the buffer is tight.
+    size_t m0 = u;
+    char dn[32];
+    snprintf(dn, sizeof(dn), ",\"dns_retries\":%u", (unsigned)gDnsCount);
+    if (!jbAdd(gJson, sizeof(gJson), &u, dn) || u + 80 >= sizeof(gJson)) {
+      u = m0;
+      gJson[u] = 0;
+    }
+  }
   {
     size_t mark = u;
     char extra[48];
@@ -1945,7 +1995,7 @@ static bool buildStatusJson() {
     }
   }
   if (!jbAdd(gJson, sizeof(gJson), &u, "}")) return false;
-  return true;
+  return jsonShapeOk(gJson);
 }
 
 static bool buildCmdJson(const char* id, const char* cmd, const char* output, const char* error) {
@@ -1965,7 +2015,7 @@ static bool buildCmdJson(const char* id, const char* cmd, const char* output, co
     if (!appendEsc(gJson, sizeof(gJson), &u, error)) return false;
     if (!jbAdd(gJson, sizeof(gJson), &u, "\"")) return false;
   }
-  return jbAdd(gJson, sizeof(gJson), &u, "}");
+  return jbAdd(gJson, sizeof(gJson), &u, "}") && jsonShapeOk(gJson);
 }
 
 static bool buildHttp(const char* verbPath, bool isGet) {
@@ -2219,6 +2269,10 @@ static bool maybeOtaAfter(bool checkinOk) {
 }
 
 static void httpFinished() {
+  if (gDnsCount) {
+    Serial.print("lte dns: retries ");
+    Serial.println((int)gDnsCount);
+  }
   finishCheckin(gHttpOk);
 }
 
@@ -2311,7 +2365,7 @@ static bool prepHttp() {
       return false;
     }
   } else {
-    // Path can be ~1.4 KB. gCap is free until the next QHTTPREAD capture.
+    // Path can be ~1.4 KB. gCap is free until the next TLS job.
     if (!httpSplitHttps(gActiveUrl, gHost, sizeof(gHost), (char*)gCap, sizeof(gCap))) {
       failHttp("url");
       return false;
@@ -2323,10 +2377,7 @@ static bool prepHttp() {
     failHttp("Err - redirect url too long");
     return false;
   }
-  char at[48];
-  snprintf(at, sizeof(at), "AT+QHTTPURL=%u,80", (unsigned)strlen(gActiveUrl));
-  gHsub = HSub::UrlWait;
-  return issue(at, 20000);
+  return startTlsJob();
 }
 
 static void advanceHttpJob(bool ok) {
@@ -2373,6 +2424,50 @@ static bool isHttpRedirect(int code) {
   return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
 }
 
+static bool startPdpRebuild(const char* why) {
+  if (gPdpRebuilds >= 1) return false;  // one rebuild per check-in; after that wait and retry
+  gPdpRebuilds++;
+  gDnsCount++;
+  gPdpActTry = 0;
+  gPdpRegWaits = 0;
+  Serial.print("lte pdp: rebuild ");
+  Serial.print((int)gPdpRebuilds);
+  Serial.print(" (");
+  Serial.print(why);
+  Serial.println(")");
+  gPushUp = 0;
+  gPushCloseFirst = 0;
+  gDnsSettled = false;
+  gHsub = HSub::PdpReg;
+  gAwait = false;
+  return true;
+}
+
+// 200 reply to POST /enroll. The buffer holds the token. Do not print it.
+static void enrollFromReply(const char* buf) {
+  char id[40];
+  char tok[88];
+  if (!lteParseEnrollReply(buf, id, sizeof(id), tok, sizeof(tok))) {
+    failEnroll("enroll bad reply", true);
+    return;
+  }
+  Serial.print("lte enroll: ok id=");
+  Serial.print(id);
+  logLast4(" token ..", tok);
+  if (!commitEnroll(id, tok)) {
+    failEnroll("enroll save", false);
+    return;
+  }
+  copySess();
+  gDoEnroll = false;
+  gHttpPhase = lteHttpPhaseAfterEnrollOk();
+  gHttpIndex = 0;
+  gHsub = HSub::Prep;
+  gAwait = false;
+  gUseAbs = false;
+  gHops = 0;
+}
+
 static void httpOnResult(BG77Modem::Status st) {
   // CME 13/14 after the session has started ends it. Credentials stay.
   {
@@ -2383,103 +2478,176 @@ static void httpOnResult(BG77Modem::Status st) {
       return;
     }
   }
-  if (gHsub == HSub::UrlWait) {
-    if (st != BG77Modem::Status::Connect) {
-      if (st == BG77Modem::Status::Error && strlen(gActiveUrl) > 255) {
-        failHttp("Err - redirect url too long");
-        return;
-      }
-      Serial.println("lte http: url connect failed");
-      copyClip(gHttpWhy, sizeof(gHttpWhy), "url connect failed");
-      advanceHttpJob(false);
+  if (gHsub == HSub::PdpRegWait) {
+    // +CEREG: <n>,<stat>[,...]
+    const char* c = strstr(gModem.response(), "+CEREG:");
+    int stat = -1;
+    if (c) {
+      const char* q = strchr(c, ',');
+      if (q && q[1] >= '0' && q[1] <= '9') stat = q[1] - '0';
+    }
+    Serial.print("lte pdp: cereg ");
+    Serial.println(stat);
+    gAwait = false;
+    bool regd = (stat == 1 || stat == 5);
+    if (gPdpPrecheck && regd && gPdpRegWaits == 0) {
+      gPdpPrecheck = false;  // healthy: no rebuild
+      gPrepHold = true;
+      gHsub = HSub::Prep;
       return;
     }
-    gWaitUntil = millis() + 30; // short pause after CONNECT before the payload
-    gHsub = HSub::UrlPause;
+    if (!regd && gPdpRegWaits < 25) {
+      // Not registered (searching): a POST now would just sit in its 90 s timeout. Poll up to
+      // 75 s for the network to come back before rebuilding the context.
+      gPdpRegWaits++;
+      gWaitUntil = millis() + 3000UL;
+      gHsub = HSub::PdpReg;
+      return;
+    }
+    if (gPdpPrecheck) {
+      gPdpPrecheck = false;
+      gPdpRebuilds++;
+      gDnsCount++;
+      gPdpActTry = 0;
+      Serial.println("lte pdp: registration was lost, rebuilding context");
+    }
+    gHsub = HSub::PdpAtt;
+    return;
+  }
+  if (gHsub == HSub::PdpAttWait) {
+    const char* c = strstr(gModem.response(), "+CGATT:");
+    int att = (c && c[8] >= '0' && c[8] <= '9') ? c[8] - '0' : -1;
+    Serial.print("lte pdp: cgatt ");
+    Serial.println(att);
+    gHsub = (att == 0) ? HSub::PdpAttSet : HSub::PdpDeact;
     gAwait = false;
     return;
   }
-  if (gHsub == HSub::UrlWrite) {
-    if (st != BG77Modem::Status::Ok) {
-      advanceHttpJob(false);
-      return;
-    }
-    char at[48];
-    if (gHttpPhase == 2) {
-      // GUESS: QHTTPGET custom-header form is timeout first, then header length.
-      snprintf(at, sizeof(at), "AT+QHTTPGET=80,%u", (unsigned)gHttpLen);
-    } else {
-      snprintf(at, sizeof(at), "AT+QHTTPPOST=%u,80,80", (unsigned)gHttpLen);
-    }
-    gHsub = HSub::VerbWait;
-    issue(at, 90000);
-    return;
-  }
-  if (gHsub == HSub::VerbWait) {
-    if (st != BG77Modem::Status::Connect) {
-      advanceHttpJob(false);
-      return;
-    }
-    gWaitUntil = millis() + 30;
-    gHsub = HSub::VerbPause;
+  if (gHsub == HSub::PdpAttSetWait) {
+    gPdpRegWaits = 0;  // wait for registration again after the attach
+    gHsub = HSub::PdpReg;
     gAwait = false;
     return;
   }
-  if (gHsub == HSub::VerbWrite) {
-    int err = -1, code = 0;
-    const char* key = (gHttpPhase == 2) ? "+QHTTPGET:" : "+QHTTPPOST:";
-    const char* p = strstr(gModem.response(), key);
-    bool parsed = p && sscanf(strchr(p, ':') ? strchr(p, ':') + 1 : p, " %d,%d", &err, &code) == 2;
-    if (st != BG77Modem::Status::Urc || !parsed || err != 0) {
-      Serial.println("lte http: bad status");
-      advanceHttpJob(false);
-      return;
-    }
-    if (isHttpRedirect(code)) {
-      gRedirCode = code;
-      memset(gCap, 0, sizeof(gCap));
-      if (!gModem.startCapture("AT+QHTTPREAD=80", gCap, (uint16_t)(sizeof(gCap) - 1), 30000)) {
-        failHttp("redirect");
-        return;
-      }
-      gAwait = true;
-      gHsub = HSub::RedirWait;
-      return;
-    }
-    // 410 on ingest or commands means the portal removed this device.
-    // Enroll (phase 5) keeps the 1-hour "enroll denied" path.
-    if (code == 410 && gHttpPhase != 5) {
-      onPortalGone();
-      return;
-    }
-    if (code != 200) {
-      snprintf(gHttpWhy, sizeof(gHttpWhy), "http%d", code);
-      if (gHttpPhase == 5) {
-        char why[40];
-        lteHttpFailText(why, sizeof(why), "enroll denied", gHttpWhy);
-        failEnroll(why, true);
-        return;
-      }
-      Serial.print("lte http: bad status ");
-      Serial.println(code);
-      advanceHttpJob(false);
-      return;
-    }
-    gHsub = HSub::ReadWait;
-    issue("AT+QHTTPREAD=80", 30000);
+  if (gHsub == HSub::PdpDeactWait) {
+    gHsub = HSub::PdpAct;
+    gAwait = false;
     return;
   }
-  if (gHsub == HSub::RedirWait) {
-    if (st != BG77Modem::Status::Ok) {
-      failHttp("redirect");
+  if (gHsub == HSub::PdpActWait) {
+    gHsub = HSub::PdpQ;
+    gAwait = false;
+    return;
+  }
+  if (gHsub == HSub::PdpQWait) {
+    bool ip = strstr(gModem.response(), "+QIACT: 1,1,1,\"") != nullptr;
+    Serial.println(ip ? "lte pdp: context active, ip ok" : "lte pdp: context has no ip");
+    gAwait = false;
+    if (!ip && gPdpActTry < 2) {
+      gPdpActTry++;
+      Serial.println("lte pdp: no ip, activate again");
+      gHsub = HSub::PdpAct;
       return;
     }
+    if (!ip) Serial.println("lte pdp: still no ip");
+    gPrepHold = true;
+    gHsub = HSub::Prep;
+    return;
+  }
+}
+
+static void tlsNote(const char* tag) {
+  TlsSockJob& j = gTlsJob;
+  char ip1[8];
+  ip1[0] = 0;
+  if (j.ip[0]) {
+    const char* d = strchr(j.ip, '.');
+    size_t n = d ? (size_t)(d - j.ip) : 0;
+    if (n > 3) n = 3;
+    memcpy(ip1, j.ip, n);
+    ip1[n] = 0;
+  }
+  char line[176];
+  snprintf(line, sizeof(line), "%s: http %d len %u%s dns %s ip %s.x.x.x | dns %lu ms tcp %lu ms tls %lu ms total %lu ms%s%s",
+           tag, j.status, (unsigned)j.respLen, j.truncated ? " (trunc)" : "", j.dns[0] ? j.dns : "-",
+           ip1[0] ? ip1 : "-", (unsigned long)j.dnsMs, (unsigned long)j.tcpMs, (unsigned long)j.tlsMs,
+           (unsigned long)j.totalMs, j.why[0] ? " | " : "", j.why);
+  Serial.println(line);
+}
+
+static bool startTlsJob() {
+  tsReqTo10(gHttp, gHttpLen);
+  crumbAt("tls job");
+  Serial.print("lte tls: start ");
+  Serial.println(gHost);
+  gHsub = HSub::TlsWait;
+  gAwait = false;
+  TlsSockJob& j = gTlsJob;
+  memset(&j, 0, sizeof(j));
+  copyClip(j.host, sizeof(j.host), gHost);
+  j.req = gHttp;
+  j.reqLen = gHttpLen;
+  j.epoch = gClockGet ? gClockGet() : 0;
+  j.resp = (char*)gCap;
+  j.respCap = (uint16_t)sizeof(gCap);
+  j.limitMs = 90000UL;
+  j.allowRebuild = false;  // check-in rebuilds the data context itself (tlsDeliver)
+  gTlsPending = true;
+  if (!tlsSockStart(&gModem, &j)) {
+    gTlsPending = false;
+    failHttp("tls start");
+  }
+  return true;
+}
+
+static void tlsBackToPrep() {
+  if (gPhase == Phase::Http) {
+    gHsub = HSub::Prep;
+    gAwait = false;
+  }
+}
+
+static void tlsDeliver() {
+  TlsSockJob& j = gTlsJob;
+  tlsNote("lte tls");
+  if (gPhase != Phase::Http || gHsub != HSub::TlsWait) return;
+  if (j.status <= 0) {
+    snprintf(gHttpWhy, sizeof(gHttpWhy), "%s", j.why);
+    uint32_t el = (uint32_t)(millis() - gSessionT0);
+    if (gTlsRetry < 3 && el < kSessionMs - 45000UL) {
+      gTlsRetry++;
+      // First failure: rebuild the data context once (QIDEACT/QIACT, no modem restart). On the
+      // bench (rc5c soak, 8 of 8) the first lookup after a carrier change never answered on either
+      // network DNS server, and every check-in worked right after one rebuild.
+      if (gTlsRetry == 1 && gPdpRebuilds < 1 && startPdpRebuild("tls")) {
+        Serial.println("lte tls: retry after context rebuild");
+        return;
+      }
+      Serial.print("lte tls: retry ");
+      Serial.println((int)gTlsRetry);
+      gWaitUntil = millis() + 3000UL;
+      gHsub = HSub::DnsPause;
+      gAwait = false;
+      return;
+    }
+    if (gHttpPhase == 5) {
+      char why[48];
+      lteHttpFailText(why, sizeof(why), "enroll http", gHttpWhy);
+      failEnroll(why, false);
+      return;
+    }
+    advanceHttpJob(false);
+    tlsBackToPrep();
+    return;
+  }
+  gTlsRetry = 0;
+  int code = j.status;
+  const char* resp = (const char*)gCap;
+  if (isHttpRedirect(code)) {
     HttpParsed* hp = httpParsedScratch();
     HttpDecision* dec = httpDecisionScratch();
-    const char* body = (const char*)gCap;
-    httpParseResponse(body, strlen(body), hp);
-    int status = hp->saw_status ? hp->status : gRedirCode;
-    httpDecideRedirect(status, hp->location, hp->has_location, gActiveUrl, gHops, dec);
+    httpParseResponse(resp, j.respLen, hp);
+    httpDecideRedirect(code, hp->location, hp->has_location, gActiveUrl, gHops, dec);
     if (dec->act != HTTP_ACT_FOLLOW) {
       failHttp(dec->err ? dec->err : "redirect");
       return;
@@ -2487,53 +2655,37 @@ static void httpOnResult(BG77Modem::Status st) {
     copyClip(gActiveUrl, sizeof(gActiveUrl), dec->next);
     gHops++;
     gUseAbs = true;
-    gHsub = HSub::Prep;
-    gAwait = false;
+    tlsBackToPrep();
     return;
   }
-  if (gHsub == HSub::ReadWait) {
-    if (st != BG77Modem::Status::Connect) {
-      advanceHttpJob(false);
-      return;
-    }
-    gModem.armData(30000, "+QHTTPREAD:");
-    gAwait = true;
-    gHsub = HSub::ReadArm;
+  if (code == 410 && gHttpPhase != 5) {
+    onPortalGone();
     return;
   }
-  if (gHsub == HSub::ReadArm) {
+  if (code != 200) {
+    snprintf(gHttpWhy, sizeof(gHttpWhy), "http%d", code);
     if (gHttpPhase == 5) {
-      if (st != BG77Modem::Status::Urc && st != BG77Modem::Status::Ok) {
-        failEnroll("enroll http", false);
-        return;
-      }
-      char id[40];
-      char tok[88];
-      // The modem buffer holds the token. Do not print it.
-      if (!lteParseEnrollReply(gModem.response(), id, sizeof(id), tok, sizeof(tok))) {
-        failEnroll("enroll bad reply", true);
-        return;
-      }
-      Serial.print("lte enroll: ok id=");
-      Serial.print(id);
-      logLast4(" token ..", tok);
-      if (!commitEnroll(id, tok)) {
-        failEnroll("enroll save", false);
-        return;
-      }
-      copySess();
-      gDoEnroll = false;
-      gHttpPhase = lteHttpPhaseAfterEnrollOk();
-      gHttpIndex = 0;
-      gHsub = HSub::Prep;
-      gAwait = false;
-      gUseAbs = false;
-      gHops = 0;
+      char why[40];
+      lteHttpFailText(why, sizeof(why), "enroll denied", gHttpWhy);
+      failEnroll(why, true);
       return;
     }
-    if (st == BG77Modem::Status::Urc && gHttpPhase == 2) parseCommandBody(gModem.response());
-    advanceHttpJob(st == BG77Modem::Status::Urc || st == BG77Modem::Status::Ok);
+    Serial.print("lte http: bad status ");
+    Serial.println(code);
+    advanceHttpJob(false);
+    tlsBackToPrep();
+    return;
   }
+  if (gHttpPhase == 5) {
+    enrollFromReply(resp);
+    return;
+  }
+  if (gHttpPhase == 2) {
+    int b = tsHttpBodyOffset(resp, j.respLen);
+    parseCommandBody(b >= 0 ? resp + b : resp);
+  }
+  advanceHttpJob(true);
+  tlsBackToPrep();
 }
 
 static void ensureSnap() {
@@ -2553,8 +2705,8 @@ static void noteIccidFrom(const char* buf) {
   // USB serial gets the full digit string. The mesh reply and the portal
   // status body keep the shapes they already had (last 4, and the full
   // cached digits in the existing "iccid" JSON field).
-  Serial.print("lte: iccid ");
-  Serial.println(gIccid);
+  Serial.print("lte: iccid ..");
+  Serial.println(gSnap.iccid4);
 }
 
 static void noteDetFrom(const char* buf) {
@@ -2748,6 +2900,8 @@ static void onSimSub(BG77Modem::Status st) {
   failSession(simFailReason(gSimFailKind == SIM_CPIN_NONE ? SIM_CPIN_MISSING : gSimFailKind));
 }
 
+static uint8_t gGnssSub = 0;
+
 static void startBringupStep() {
   const uint32_t t = 8000;
   switch (gStep) {
@@ -2759,7 +2913,13 @@ static void startBringupStep() {
       break;
     case 4: issue("AT+QCFG=\"nwscanseq\",0203,1", t); break;
     case 5: issue("AT+QCFG=\"iotopmode\",0,1", t); break;
-    case 6: issue("AT+CPSMS=0", t); break;
+    case 6:
+      // GNSS left running (a GPS run cut short by a reset) or with priority 0 blocks
+      // LTE completely (no service, csq 99). Stop it and give LTE the radio first.
+      if (gGnssSub == 0) issue("AT+QGPSEND", t);
+      else if (gGnssSub == 1) issue("AT+QGPSCFG=\"priority\",1", t);
+      else issue("AT+CPSMS=0", t);
+      break;
     default: issue("AT+CEREG?", 5000); break;
   }
 }
@@ -2832,6 +2992,7 @@ static void onBringup(BG77Modem::Status st) {
         return;
       }
     }
+    // No radio restart while searching (owner rule: the modem is never rebooted). Keep polling.
     gWaitUntil = millis() + 2000;
     return;
   } else if (st != BG77Modem::Status::Ok && !optional) {
@@ -2842,6 +3003,11 @@ static void onBringup(BG77Modem::Status st) {
       return;
     }
   }
+  if (gStep == 6 && gGnssSub < 2) {
+    gGnssSub++;
+    return;
+  }
+  gGnssSub = 0;
   gStep++;
   gAtTries = 0;
 }
@@ -2863,21 +3029,31 @@ static void enterHttpPhase() {
   gHops = 0;
   gUseAbs = false;
   gTlsSaw = false;
+  gPdpRebuilds = 0;
+  gPdpActTry = 0;
+  gDnsCount = 0;
+  gRegChecked = false;
+  gPdpPrecheck = false;
+  gDnsSettled = false;
+  gTlsRetry = 0;
 }
 
-// Step 100 is the TLS drive (clock, CA file, seclevel). Step 101 is QHTTPCFG.
-// A bad clock or any SSL error fails the session before the first HTTPS request.
+// Step 100 is the network-time check (CTZU, QLTS, CCLK, mesh-clock or NTP rescue). Step 101 is
+// AT+CMEE=1. A bad clock fails the session before the first HTTPS request. TLS itself runs on the
+// nRF52 (TlsSock.cpp): no modem CA upload, QSSLCFG or QHTTPCFG.
+static uint8_t gPdpSub = 0;
+
 static void startCheckinStep() {
   if (gStep == 100) {
     if (!gTlsSaw) {
-      bool match = gCaHave && tlsCaMatches(gCaLen, gCaXor);
-      tlsDriveInit(&gTls, gTlsVerify, match);
+      tlsDriveInit(&gTls, gTlsVerify, false);
+      tlsDriveClockOnly(&gTls);
       if (gClockGet) tlsDriveSetMeshEpoch(&gTls, gClockGet());
       gTlsSaw = true;
     }
     if (!tlsDriveNext(&gTls)) {
       if (gTls.failed) {
-        failSession(gTls.err[0] ? gTls.err : "tls: sslcfg");
+        failSession(gTls.err[0] ? gTls.err : "tls: clock");
         return;
       }
       gStep = 101;
@@ -2885,23 +3061,13 @@ static void startCheckinStep() {
       if (!issue(kHttpCfg[0], 8000)) failSession("httpcfg");
       return;
     }
-    if (gTls.send == TLS_SEND_PEM) {
-      const char* pem = tlsCaPem();
-      size_t n = tlsCaLen();
-      if (!pem || !n || !gModem.startRaw((const uint8_t*)pem, n, 30000, nullptr)) {
-        failSession("tls: cacert");
-        return;
-      }
-      gAwait = true;
-      return;
-    }
     if (!gTls.cmd[0]) {
-      failSession("tls: sslcfg");
+      failSession("tls: clock");
       return;
     }
     uint32_t ms = (gTls.at_ms > 0) ? (uint32_t)gTls.at_ms : 8000UL;
     bool started = gTls.urc[0] ? issueUrc(gTls.cmd, ms, gTls.urc) : issue(gTls.cmd, ms);
-    if (!started) failSession("tls: sslcfg");
+    if (!started) failSession("tls: clock");
     return;
   }
   if (gStep == 101) {
@@ -2912,14 +3078,23 @@ static void startCheckinStep() {
     if (!issue(kHttpCfg[gCfgStep], 8000)) failSession("httpcfg");
     return;
   }
-  if (gStep == 0) issue("AT+CEDRXS=0", 5000);
-  else if (gStep == 1) issue("AT+CSQ", 5000);
+  if (gStep == 0) {
+    gPdpSub = 0;
+    issue("AT+CEDRXS=0", 5000);
+  } else if (gStep == 1) issue("AT+CSQ", 5000);
   else if (gStep == 2) issue("AT+QCSQ", 5000);
   else if (gStep == 3) issue("AT+COPS?", 8000);
   else if (gStep == 4) issue("AT+CGMR", 5000);
   else if (gStep == 5) {
-    snprintf(gCmd, sizeof(gCmd), "AT+QICSGP=1,1,\"%s\",\"\",\"\",0", gSessApn);
-    issue(gCmd, 8000);
+    if (gPdpSub == 0) {
+      // A context left from before a network loss or re-attach keeps a stale IP and QIACT
+      // then just answers ERROR ("already active"), so DNS and HTTP fail. RAK's own BG77
+      // examples start with AT+QIDEACT=1. Drop it, then configure and activate fresh.
+      issue("AT+QIDEACT=1", 40000);
+    } else {
+      snprintf(gCmd, sizeof(gCmd), "AT+QICSGP=1,1,\"%s\",\"\",\"\",0", gSessApn);
+      issue(gCmd, 8000);
+    }
   } else if (gStep == 6) issue("AT+QIACT=1", 60000);
   else if (gStep == 7) issue("AT+CGPADDR=1", 8000);
   else if (gStep == 8) issue("AT+QCCID", 5000);
@@ -2974,15 +3149,8 @@ static void onCheckin(BG77Modem::Status st) {
     if (st == BG77Modem::Status::Ok || st == BG77Modem::Status::Urc)
       lteCheckinOfferNetTime(gModem.response());
     if (!tlsDriveResult(&gTls, tlsResOf(st), gModem.response())) {
-      failSession(gTls.err[0] ? gTls.err : "tls: sslcfg");
+      failSession(gTls.err[0] ? gTls.err : "tls: clock");
       return;
-    }
-    if (gTls.did_upload) {
-      gCaLen = (uint32_t)tlsCaLen();
-      gCaXor = tlsCaXor();
-      gCaHave = true;
-      gTls.did_upload = false;
-      if (!saveCfg()) Serial.println("lte tls: ca note not saved");
     }
     if (gTls.wait_ms > 0) {
       gWaitUntil = millis() + (uint32_t)gTls.wait_ms;
@@ -2991,10 +3159,7 @@ static void onCheckin(BG77Modem::Status st) {
     return;
   }
   if (gStep == 101) {
-    if (st != BG77Modem::Status::Ok) {
-      failSession("httpcfg");
-      return;
-    }
+    // AT+CMEE=1 is best-effort: a miss must not fail the session.
     gCfgStep++;
     if (gCfgStep >= kHttpCfgN) enterHttpPhase();
     return;
@@ -3038,9 +3203,16 @@ static void onCheckin(BG77Modem::Status st) {
     }
     gSimCmdTries = 0;
   }
+  if (gStep == 5 && gPdpSub == 0) {
+    gPdpSub = 1;
+    // The UDP push socket lived on that context; reopen it later in this session.
+    gPushUp = 0;
+    gPushCloseFirst = 0;
+    return;
+  }
   bool requiredFail = (st != BG77Modem::Status::Ok);
   // eDRX off, signal, COPS, CGMR, QCCID, and an already-active QIACT are optional.
-  // TLS (step 100) and QHTTPCFG (step 101) are not: those return above.
+  // The clock check (step 100) and CMEE (step 101) return above.
   bool optional = (gStep == 0 || gStep == 2 || gStep == 3 || gStep == 4 || gStep == 6 || gStep == 8);
   if (gStep == 5 && requiredFail) {
     failSession("qicsgp");
@@ -3050,6 +3222,7 @@ static void onCheckin(BG77Modem::Status st) {
     failSession("checkin at");
     return;
   }
+  gPdpSub = 0;
   gStep++;
   if (gStep == 9) {
     // Open the UDP listener before TLS and the status POST when it is not
@@ -3134,8 +3307,24 @@ static void applyPushNotes(const char* text) {
 }
 
 static void drainIdleUrc() {
-  char buf[480];
+  static char buf[480];
   if (!gModem.takeIdleUrc(buf, sizeof(buf))) return;
+  // Report the network dropping the data context, and bench ping results (lte at AT+QPING).
+  for (const char* q = buf; q && *q;) {
+    const char* e = strpbrk(q, "\r\n");
+    size_t n = e ? (size_t)(e - q) : strlen(q);
+    bool gipHead = n > 18 && strncmp(q, "+QIURC: \"dnsgip\",", 17) == 0 && q[17] >= '0' && q[17] <= '9';
+    if ((n > 7 && strncmp(q, "+QPING:", 7) == 0) || (n > 18 && strncmp(q, "+QIURC: \"pdpdeact\"", 18) == 0) || gipHead) {
+      char ln[72];
+      if (n >= sizeof(ln)) n = sizeof(ln) - 1;
+      memcpy(ln, q, n);
+      ln[n] = 0;
+      Serial.print("lte urc: ");
+      Serial.println(ln);
+    }
+    if (!e) break;
+    q = e + 1;
+  }
   applyPushNotes(buf);
 }
 
@@ -3205,7 +3394,8 @@ static void startPushStep() {
 static void notePushListening() {
   Serial.print("lte push: listening udp ");
   Serial.println((unsigned)gPushPort);
-  if (gHaveCheckin && !gPushReported && gMode != Mode::Off && sessionWanted()) gForceCheckin = true;
+  // No follow-up check-in here: it started a second session right after every finished one,
+  // success or failure. The next regular check-in reports the listener.
 }
 
 static void onPush(BG77Modem::Status st) {
@@ -3339,7 +3529,16 @@ static void beginDueCheckin() {
   else if (gModem.isOff()) startPower(Goal::Checkin);
 }
 
+// After lte abort no automatic session starts for 5 min (a user lte checkin starts one at
+// once). Without this the pending due time restarted the check-in right after the abort.
+static uint32_t gAbortHoldUntil = 0;
+
 static void idleTick(uint32_t now) {
+  {
+    bool hold = gAbortHoldUntil && (int32_t)(gAbortHoldUntil - now) > 0;
+    if (hold && !gForceCheckin) return;
+    if (gForceCheckin) gAbortHoldUntil = 0;
+  }
   if (gForceCheckin) {
     gForceCheckin = false;
     gNextDue = now ? now : 1;
@@ -3392,10 +3591,8 @@ static void idleTick(uint32_t now) {
     servicePush(now);
     return;
   }
-  if (gGpsOn && gGpsNextMs && due(gGpsNextMs, now)) {
-    startGpsAuto(gGpsSchedKind);
-    return;
-  }
+  // No automatic or periodic GPS. GPS runs only on request: "lte gps", "lte gps auto", or a
+  // portal gps/locate command at check-in (gLocReq above).
   servicePush(now);
 }
 
@@ -3450,7 +3647,8 @@ static void gpsApplyAcceptedFix() {
   const GpsFix& f = gGpsCurFix;
   bool haveExact = gExactValid && gpsCoordValid(gExactLat, gExactLon);
   double dist = 0;
-  GpsApplyKind ak = (gGpsRunKind == GpsRunKind::Boot) ? GPS_APPLY_BOOT : GPS_APPLY_PERIODIC;
+  // A requested fix is always saved (flash prefs) and reported from storage.
+  GpsApplyKind ak = GPS_APPLY_BOOT;
   bool should = gpsShouldApply(ak, haveExact, gExactLat, gExactLon, f.lat, f.lon, gGpsMoveM, &dist);
   if (!haveExact) dist = 0;
   unsigned moved = (dist < 0) ? 0 : (unsigned)(dist + 0.5);
@@ -3507,6 +3705,11 @@ static void gpsApplyAcceptedFix() {
 static void gpsScheduleAfterRun(bool failed) {
   uint32_t now = millis();
   if (gGpsRunKind == GpsRunKind::Locate) gLocEndedMs = now;
+  (void)failed;
+  gGpsNextMs = 0;  // never schedule another run
+  gGpsRetryLeft = 0;
+  return;
+  /*unreachable legacy schedule below*/
   if (failed) {
     if (gGpsRetryLeft > 0) {
       gGpsRetryLeft--;
@@ -3761,7 +3964,7 @@ static void atNoteWaiting(const char* cmd) {
 }
 
 static void atNoteResult(BG77Modem::Status st) {
-  char exact[512];
+  static char exact[512];
   respSummary(gModem.response(), exact, sizeof(exact), true);
   if (!exact[0]) {
     copyClip(exact, sizeof(exact), st == BG77Modem::Status::Timeout ? "timeout" : "OK");
@@ -4464,28 +4667,52 @@ static void pump(mesh::MainBoard& board) {
   }
   if (gPhase == Phase::Http) {
     if (!have) {
-      if (gHsub == HSub::Prep) {
+      if (gHsub == HSub::DnsPause) {
+        gHsub = HSub::Prep;
+      } else if (gHsub == HSub::Prep) {
+        gPrepHold = false;
         if (lteHttpPhaseDone(gHttpPhase)) {
           httpFinished();
+          return;
+        }
+        if (!gRegChecked) {
+          // Before the first request: is the modem registered? If not, wait for the network and
+          // rebuild the context instead of sending into a 90 s timeout.
+          gRegChecked = true;
+          gPdpPrecheck = true;
+          gPdpRegWaits = 0;
+          gHsub = HSub::PdpReg;
+          return;
+        }
+        if (!gDnsSettled) {
+          // Let the context settle before the first lookup.
+          gDnsSettled = true;
+          gWaitUntil = millis() + 2000UL;
+          gHsub = HSub::DnsPause;
           return;
         }
         if (!prepHttp() && gPhase == Phase::Http) {
           failSession("http build");
         }
-      } else if (gHsub == HSub::UrlPause) {
-        gModem.startRaw((const uint8_t*)gActiveUrl, strlen(gActiveUrl), 20000, nullptr);
-        gAwait = true;
-        gHsub = HSub::UrlWrite;
-      } else if (gHsub == HSub::VerbPause) {
-        const char* urc = (gHttpPhase == 2) ? "+QHTTPGET:" : "+QHTTPPOST:";
-        gModem.startRaw((const uint8_t*)gHttp, gHttpLen, 90000, urc);
-        gAwait = true;
-        gHsub = HSub::VerbWrite;
+      } else if (gHsub == HSub::PdpReg) {
+        gHsub = issue("AT+CEREG?", 5000) ? HSub::PdpRegWait : HSub::PdpAtt;
+      } else if (gHsub == HSub::PdpAtt) {
+        gHsub = issue("AT+CGATT?", 8000) ? HSub::PdpAttWait : HSub::PdpDeact;
+      } else if (gHsub == HSub::PdpAttSet) {
+        gHsub = issue("AT+CGATT=1", 60000) ? HSub::PdpAttSetWait : HSub::PdpDeact;
+      } else if (gHsub == HSub::PdpDeact) {
+        gHsub = issue("AT+QIDEACT=1", 40000) ? HSub::PdpDeactWait : HSub::PdpAct;
+      } else if (gHsub == HSub::PdpAct) {
+        gHsub = issue("AT+QIACT=1", 60000) ? HSub::PdpActWait : HSub::PdpQ;
+      } else if (gHsub == HSub::PdpQ) {
+        gHsub = issue("AT+QIACT?", 8000) ? HSub::PdpQWait : HSub::Prep;
       }
       return;
     }
     httpOnResult(st);
-    if (gPhase == Phase::Http && !gAwait && gHsub == HSub::Prep) {
+    if (gPhase == Phase::Http && !gAwait && gHsub == HSub::Prep && gPrepHold) {
+      gPrepHold = false;  // the next pass runs the Prep branch (registration check, settle, request)
+    } else if (gPhase == Phase::Http && !gAwait && gHsub == HSub::Prep) {
       if (lteHttpPhaseDone(gHttpPhase)) httpFinished();
       else if (!prepHttp() && gPhase == Phase::Http) {
         failSession("http build");
@@ -4566,9 +4793,125 @@ bool lteCheckinIsCli(const char* command) {
   return strncmp(command, "set lte.", 8) == 0;
 }
 
+// ---- Breadcrumb: survives NVIC_SystemReset in a 64-byte window beside the OTA record
+// (boards/nrf52840_s140_v6_ota.ld). RAM only, no flash writes. Written every loop pass and
+// before each AT command, printed at boot as "lte crumb: prev ..." and by "lte crumb".
+struct LteCrumb {
+  uint32_t magic, boots, ms, loopMs, loops;
+  uint8_t phase, step, hsub, hphase, push, gnss, where, gps;
+  uint16_t stkMin, aux;
+  char at[16];
+};
+static const uint32_t kCrumbMagic = 0x4C435242UL;  // "LCRB"
+extern "C" {
+__attribute__((section(".persistent_crumb"), used)) LteCrumb g_lte_crumb;
+}
+static LteCrumb gPrevCrumb;
+static bool gHavePrevCrumb = false;
+static uint32_t gResetReas = 0;
+static bool gCrumbPrinted = false;
+
+static void crumbTouch(uint8_t where) {
+  LteCrumb& c = g_lte_crumb;
+  if (c.magic != kCrumbMagic) return;
+  uint32_t now = millis();
+  c.ms = now;
+  c.where = where;
+  c.phase = (uint8_t)gPhase;
+  c.step = (uint8_t)gStep;
+  c.hsub = (uint8_t)gHsub;
+  c.hphase = (uint8_t)gHttpPhase;
+  c.push = (uint8_t)gPushStep;
+  c.gnss = gGnssSub;
+  c.gps = (uint8_t)((gGpsFix ? 1 : 0) | (gGpsAuto ? 2 : 0) | (gBench == BenchKind::Gps ? 4 : 0));
+  if (where == 1) {
+    c.loopMs = now;
+    c.loops++;
+    uint16_t hw = (uint16_t)uxTaskGetStackHighWaterMark(NULL);  // words never used, loop task
+    if (c.stkMin == 0xFFFF || hw < c.stkMin) c.stkMin = hw;
+  }
+}
+
+static void crumbAt(const char* cmd) {
+  LteCrumb& c = g_lte_crumb;
+  if (c.magic != kCrumbMagic) return;
+  size_t i = 0;
+  if (cmd) {
+    for (; i < sizeof(c.at) - 1 && cmd[i] && cmd[i] != '\r' && cmd[i] != '\n'; i++) c.at[i] = cmd[i];
+  }
+  c.at[i] = 0;
+  crumbTouch(20);
+}
+
+static void crumbInit() {
+  gResetReas = NRF_POWER->RESETREAS;
+  LteCrumb& c = g_lte_crumb;
+  if (c.magic == kCrumbMagic) {
+    gPrevCrumb = c;
+    gHavePrevCrumb = true;
+    c.boots++;
+  } else {
+    memset(&c, 0, sizeof(c));
+    c.magic = kCrumbMagic;
+    c.boots = 1;
+    gHavePrevCrumb = false;
+  }
+  c.loops = 0;
+  c.stkMin = 0xFFFF;
+  c.at[0] = 0;
+  c.where = 0;
+}
+
+static void crumbPrint(const char* tag, const LteCrumb& c, uint32_t now) {
+  Serial.print("lte crumb: ");
+  Serial.print(tag);
+  Serial.print(" boot=");
+  Serial.print((unsigned long)c.boots);
+  Serial.print(" ph=");
+  Serial.print((unsigned)c.phase);
+  Serial.print(" step=");
+  Serial.print((unsigned)c.step);
+  Serial.print(" hsub=");
+  Serial.print((unsigned)c.hsub);
+  Serial.print(" hp=");
+  Serial.print((unsigned)c.hphase);
+  Serial.print(" push=");
+  Serial.print((unsigned)c.push);
+  Serial.print(" gnss=");
+  Serial.print((unsigned)c.gnss);
+  Serial.print(" gps=");
+  Serial.print((unsigned)c.gps);
+  Serial.print(" where=");
+  Serial.print((unsigned)c.where);
+  Serial.print(" at=");
+  Serial.print(c.at);
+  Serial.print(" t=");
+  Serial.print((unsigned long)c.ms);
+  Serial.print(" loop=");
+  Serial.print((unsigned long)c.loopMs);
+  Serial.print(" loops=");
+  Serial.print((unsigned long)c.loops);
+  Serial.print(" stkmin=");
+  Serial.print((unsigned)c.stkMin);
+  if (now) {
+    Serial.print(" now=");
+    Serial.print((unsigned long)now);
+  }
+  Serial.println();
+}
+
+static void crumbPrintAll() {
+  if (gHavePrevCrumb) crumbPrint("prev", gPrevCrumb, 0);
+  else Serial.println("lte crumb: prev none (power-on)");
+  Serial.print("lte crumb: resetreas=0x");
+  Serial.println((unsigned long)gResetReas, HEX);
+  crumbPrint("now", g_lte_crumb, millis());
+}
+
 void lteCheckinBegin(Adafruit_LittleFS* fs, const char* meshVersion) {
   gFs = fs;
   if (meshVersion && meshVersion[0]) copyClip(gMeshVer, sizeof(gMeshVer), meshVersion);
+  crumbInit();
   loadCfg();
   loadPending();
   // Fast SIM retries are measured from boot until an lte.* change moves the epoch.
@@ -4580,10 +4923,10 @@ void lteCheckinBegin(Adafruit_LittleFS* fs, const char* meshVersion) {
   // Pending enroll (key stored, no token) tries about 10 s after boot.
   // A real token keeps the 60 s first delay. GPS stays on the 60 s + 30 s schedule.
   gNextDue = now + lteBootDelayMs(enrollPending() ? 1 : 0);
-  gGpsWaitBoot = true;
-  gGpsSchedKind = GpsRunKind::Boot;
-  gGpsRetryLeft = 3;
-  gGpsNextMs = gGpsOn ? (now + kBootDelayMs + 30000UL) : 0;
+  gGpsWaitBoot = false;
+  gGpsSchedKind = GpsRunKind::Locate;
+  gGpsRetryLeft = 0;
+  gGpsNextMs = 0;
   gPhase = Phase::Idle;
   // due(0) is false. Arm a register pass now, including mode off and unconfigured.
   gMaintainNext = now ? now : 1;
@@ -4606,8 +4949,20 @@ bool lteCheckinActive() {
   return gPhase != Phase::Idle;
 }
 
+
 void lteCheckinLoop(mesh::MainBoard& board) {
   gBoard = &board;
+  // The TLS task owns the modem UART until it finishes.
+  if (tlsSockActive()) return;
+  if (gTlsPending && gTlsJob.done) {
+    gTlsPending = false;
+    tlsDeliver();
+  }
+  crumbTouch(1);
+  if (!gCrumbPrinted && millis() > 8000UL) {
+    gCrumbPrinted = true;
+    crumbPrintAll();
+  }
   // A reboot or power cycle drops the UDP socket. Re-arm once the modem is Ready.
   if (!gModem.isReady()) gPushUp = 0;
 #if defined(LTE_OTA) && LTE_OTA
@@ -4632,13 +4987,20 @@ void lteCheckinLoop(mesh::MainBoard& board) {
 #endif
   if (gPhase == Phase::Idle) {
     gModem.poll();
+    crumbTouch(2);
     drainIdleUrc();
+    crumbTouch(3);
     sampleBatt(board, millis());
+    crumbTouch(4);
     idleTick(millis());
+    crumbTouch(5);
   } else {
     pump(board);
+    crumbTouch(6);
     drainIdleUrc();
+    crumbTouch(7);
   }
+  crumbTouch(9);
 }
 
 static bool putReply(char* reply, const char* s) {
@@ -4883,7 +5245,7 @@ static void printLteStatus() {
   Serial.print("  imei: ");
   Serial.println(gImei[0] ? gImei : "(none)");
   {
-    char lines[280];
+    static char lines[280];
     if (simFormatLines(&gSnap, lines, sizeof(lines)) > 0) {
       char* p = lines;
       while (*p) {
@@ -4898,7 +5260,8 @@ static void printLteStatus() {
   }
   Serial.print("  iccid: ");
   if (gIccid[0]) {
-    Serial.print(gIccid);
+    Serial.print("..");
+    Serial.print(gSnap.iccid4);
     if (gTrack.iccidMs) {
       uint32_t age = (uint32_t)(millis() - gTrack.iccidMs) / 1000UL;
       Serial.print("  age ");
@@ -5050,6 +5413,7 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
 #if defined(LTE_OTA) && LTE_OTA
   if (lteOtaHandleCli(command, reply, remote, adminAuth)) return true;
 #endif
+  if (tlsSockActive() || gTlsPending) return putReply(reply, "Err - lte busy (tls)");
   if (strcmp(command, "lte") == 0 || strcmp(command, "lte help") == 0 || strcmp(command, "lte help 1") == 0) {
     return replyHelp(reply, remote, 1);
   }
@@ -5057,6 +5421,13 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
   if (strcmp(command, "lte status") == 0) {
     if (!remote) printLteStatus();
     return replyStatus(reply);
+  }
+  if (strcmp(command, "lte crumb") == 0) {
+    if (!remote) crumbPrintAll();
+    char b[120];
+    snprintf(b, sizeof(b), "crumb boot=%lu ph=%u step=%u at=%.15s prev=%s", (unsigned long)g_lte_crumb.boots,
+             (unsigned)gPrevCrumb.phase, (unsigned)gPrevCrumb.step, gPrevCrumb.at, gHavePrevCrumb ? "yes" : "none");
+    return putReply(reply, b);
   }
   if (strcmp(command, "lte last") == 0) return replyLastPage(1, reply, remote);
   if (strncmp(command, "lte last ", 9) == 0) {
@@ -5108,6 +5479,7 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
       return putReply(reply, "Err - nothing running");
     }
     gAborting = true;
+    gAbortHoldUntil = (millis() + 300000UL) ? (millis() + 300000UL) : 1;
     clearAtPending();
     gForceCheckin = false;
     lastMarkAborted();
@@ -5201,7 +5573,7 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
     if (!sessionWanted()) return putReply(reply, "Err - not configured");
     // Idempotent while an enroll or check-in is already in progress.
     if (lteBusy()) {
-      if (strcmp(busyWord(), "checkin") == 0) return putReply(reply, "OK");
+      if (strcmp(busyWord(), "checkin") == 0) return putReply(reply, "Err - lte busy (check-in running)");
       if (strcmp(busyWord(), "push") == 0) {
         gPushYield = 1;
         gForceCheckin = true;
@@ -5585,16 +5957,9 @@ void lteBridgeHoldModem(uint32_t ms) {
 }
 void lteBridgeClearHold() { gOtaHold = false; }
 bool lteBridgeReply(char* reply, const char* s) { return putReply(reply, s); }
-bool lteBridgeTlsVerify() { return gTlsVerify; }
-bool lteBridgeCaMatch() { return gCaHave && tlsCaMatches(gCaLen, gCaXor); }
-void lteBridgeCaNote(uint32_t len, uint16_t xor16) {
-  gCaLen = len;
-  gCaXor = xor16;
-  gCaHave = true;
-  if (!saveCfg()) Serial.println("lte tls: ca note not saved");
-}
 char* lteBridgeUrlBuf() { return gActiveUrl; }
 size_t lteBridgeUrlCap() { return sizeof(gActiveUrl); }
+uint32_t lteBridgeClockNow() { return gClockGet ? gClockGet() : 0; }
 uint8_t* lteBridgeCap() { return gCap; }
 size_t lteBridgeCapCap() { return sizeof(gCap); }
 #endif

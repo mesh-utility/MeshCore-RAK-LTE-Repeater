@@ -5,7 +5,7 @@
 #include "HttpRedirect.h"
 #include "OtaFlasher.h"
 #include "OtaManifest.h"
-#include "TlsSetup.h"
+#include "TlsSock.h"
 #include "LteCheckin.h"
 #include "LteCliTable.h"
 #include "SimDetect.h"
@@ -38,13 +38,11 @@ extern void lteBridgeShutdown();
 extern bool lteBridgeReply(char* reply, const char* s);
 extern void lteBridgeHoldModem(uint32_t ms);
 extern void lteBridgeClearHold();
-extern bool lteBridgeTlsVerify();
-extern bool lteBridgeCaMatch();
-extern void lteBridgeCaNote(uint32_t len, uint16_t xor16);
 extern char* lteBridgeUrlBuf();
 extern size_t lteBridgeUrlCap();
 extern uint8_t* lteBridgeCap();
 extern size_t lteBridgeCapCap();
+extern uint32_t lteBridgeClockNow();
 
 static const uint32_t kSessionMs = 900000UL;
 static const int kUrlMax = 255;
@@ -76,7 +74,7 @@ static bool gRegDeniedSeen = false;  // CEREG 3 seen this job (reported only at 
 static bool gPendingDelete = false;
 
 enum class Job : uint8_t { None, Check, Start, Local, Clear, Ls, Rm };
-enum class Ph : uint8_t { Power, At, Del, Net, Tls, Man, Hash, Dl, Local, Ver, Clean };
+enum class Ph : uint8_t { Power, At, Del, Net, Man, Hash, Dl, Local, Ver, Clean };
 enum class Pol : uint8_t { Manual, Force, Auto };
 
 static Job gJob = Job::None;
@@ -94,8 +92,7 @@ static uint32_t gT0 = 0;
 static int gAtTries = 0;
 static bool gPw = false;
 static uint32_t gPwT0 = 0;
-static int gHttpSecs = 300;
-static bool gHttpFellBack = false;
+static int gOtaTlsTry = 0;
 
 static char gPhaseWord[24] = "idle";
 static char gResult[96] = "none";
@@ -103,15 +100,11 @@ static char gVer[32];
 static char gBuild[20];
 static char gFile[44];
 static int gHops = 0;
-static int gRedirCode = 0;
 static bool gAutoOn = false;
 static uint16_t gAutoHours = 24;
 static uint32_t gAutoAt = 0;
 static bool gAutoHave = false;
 static char gAutoLast[48] = "none";
-static TlsDrive gTls;
-static bool gTlsSaw = false;
-static int gHttpCfg = 0;
 static char gShaHex[65];
 static uint8_t gExpect[32];
 static bool gHaveSha = false;
@@ -359,18 +352,6 @@ static bool issue(const char* cmd, uint32_t ms) {
   return true;
 }
 
-static bool issueUrc(const char* cmd, uint32_t ms, const char* urc) {
-  if (!lteBridgeModem().startAtUrc(cmd, ms, urc)) return false;
-  gWait = true;
-  return true;
-}
-
-static bool issueRaw(const uint8_t* data, size_t len, uint32_t ms) {
-  if (!lteBridgeModem().startRaw(data, len, ms, nullptr)) return false;
-  gWait = true;
-  return true;
-}
-
 // Snapshot of the modem text taken before the next AT command clears it.
 // httpStageBuf is also the redirect scratch; followRedirect runs only after
 // this snapshot has already been parsed.
@@ -436,15 +417,6 @@ static bool haveIp(const char* buf) {
   return true;
 }
 
-static bool httpPair(const char* buf, const char* key, int* err, int* code) {
-  const char* p = strstr(buf ? buf : "", key);
-  if (!p) return false;
-  p = strchr(p, ':');
-  if (!p) return false;
-  if (code) return sscanf(p + 1, " %d,%d", err, code) == 2;
-  return sscanf(p + 1, " %d", err) == 1;
-}
-
 static bool qflstSize(const char* buf, uint32_t* sz) {
   const char* p = strstr(buf ? buf : "", "+QFLST:");
   if (!p) return false;
@@ -464,27 +436,6 @@ static bool qfopenHandle(const char* buf, int* h) {
   long v = strtol(p + 8, &end, 10);
   if (end == p + 8 || v < 0 || v > 65535) return false;
   *h = (int)v;
-  return true;
-}
-
-static bool extractBody(const char* rx, char* dst, size_t cap) {
-  const char* p = strstr(rx ? rx : "", "CONNECT");
-  if (!p) return false;
-  const char* nl = strchr(p, '\n');
-  if (!nl) return false;
-  p = nl + 1;
-  const char* end = strstr(p, "+QHTTPREAD");
-  if (!end) end = p + strlen(p);
-  size_t n = (size_t)(end - p);
-  while (n && (p[n - 1] == '\r' || p[n - 1] == '\n' || p[n - 1] == ' ')) n--;
-  if (n >= 4 && p[n - 2] == 'O' && p[n - 1] == 'K') {
-    size_t k = n - 2;
-    while (k && (p[k - 1] == '\r' || p[k - 1] == '\n')) k--;
-    n = k;
-  }
-  if (n == 0 || n >= cap) return false;
-  memcpy(dst, p, n);
-  dst[n] = 0;
   return true;
 }
 
@@ -598,13 +549,6 @@ static void noteProgress() {
     Serial.println("%");
   }
 }
-
-static const char* kHttpCfg[] = {
-    "AT+QHTTPCFG=\"contextid\",1",
-    "AT+QHTTPCFG=\"sslctxid\",1",
-    "AT+QHTTPCFG=\"requestheader\",0",
-    "AT+QHTTPCFG=\"responseheader\",1",
-};
 
 static void pumpPower() {
   BG77Modem& m = lteBridgeModem();
@@ -725,6 +669,8 @@ static bool otaGateStop(SimGateAct act) {
   return true;
 }
 
+static void enterMan();
+
 static void pumpNet() {
   BG77Modem::Status st;
   if (gWaitUntil && !gWait && (int32_t)(millis() - gWaitUntil) < 0) return;
@@ -778,10 +724,9 @@ static void pumpNet() {
         fail("no ip");
         return;
       }
-      gPh = Ph::Tls;
-      gStep = 0;
-      gTlsSaw = false;
-      gHttpCfg = 0;
+      // TLS runs on the nRF52 (TlsSock.cpp). The modem's QSSLCFG / QHTTPCFG setup is not needed.
+      gOtaTlsTry = 0;
+      enterMan();
       return;
     } else if (st != BG77Modem::Status::Ok) {
       bool optional = (gStep == 2 || gStep == 3 || gStep == 4 || gStep == 6 || gStep == 7 || gStep == 8 ||
@@ -805,76 +750,11 @@ static void pumpNet() {
   if (!issueNet()) fail("bringup");
 }
 
-static TlsRes tlsResOf(BG77Modem::Status st) {
-  if (st == BG77Modem::Status::Ok) return TLS_RES_OK;
-  if (st == BG77Modem::Status::Connect) return TLS_RES_CONNECT;
-  return TLS_RES_ERR;
-}
-
 static void enterMan() {
   gPh = Ph::Man;
   gStep = 0;
   gHops = 0;
-  gHttpSecs = 80;
-  gHttpFellBack = false;
   gWait = false;
-}
-
-static void pumpTls() {
-  BG77Modem::Status st;
-  if (gWaitUntil && !gWait && (int32_t)(millis() - gWaitUntil) < 0) return;
-  if (!gWait) gWaitUntil = 0;
-  if (!gTlsSaw) {
-    tlsDriveInit(&gTls, lteBridgeTlsVerify(), lteBridgeCaMatch());
-    gTlsSaw = true;
-  }
-  if (gWait) {
-    if (!take(&st)) return;
-    if (gStep == 1) {
-      if (st != BG77Modem::Status::Ok) {
-        fail("httpcfg");
-        return;
-      }
-      gHttpCfg++;
-      if (gHttpCfg >= 4) {
-        enterMan();
-        return;
-      }
-      if (!issue(kHttpCfg[gHttpCfg], 8000)) fail("httpcfg");
-      return;
-    }
-    if (st == BG77Modem::Status::Ok) lteCheckinOfferNetTime(httpStageBuf());
-    if (!tlsDriveResult(&gTls, tlsResOf(st), httpStageBuf())) {
-      fail(gTls.err[0] ? gTls.err : "tls: sslcfg");
-      return;
-    }
-    if (gTls.did_upload) {
-      lteBridgeCaNote((uint32_t)tlsCaLen(), tlsCaXor());
-      gTls.did_upload = false;
-    }
-    if (gTls.wait_ms > 0) {
-      gWaitUntil = millis() + (uint32_t)gTls.wait_ms;
-      gTls.wait_ms = 0;
-      return;
-    }
-  }
-  if (!tlsDriveNext(&gTls)) {
-    if (gTls.failed) {
-      fail(gTls.err[0] ? gTls.err : "tls: sslcfg");
-      return;
-    }
-    gStep = 1;
-    gHttpCfg = 0;
-    if (!issue(kHttpCfg[0], 8000)) fail("httpcfg");
-    return;
-  }
-  if (gTls.send == TLS_SEND_PEM) {
-    const char* pem = tlsCaPem();
-    size_t n = tlsCaLen();
-    if (!pem || !n || !issueRaw((const uint8_t*)pem, n, 30000)) fail("tls: cacert");
-    return;
-  }
-  if (!gTls.cmd[0] || !issue(gTls.cmd, 8000)) fail("tls: sslcfg");
 }
 
 static void beginHash() {
@@ -919,11 +799,10 @@ static void finishHash() {
   }
   copyClip(urlBuf(), urlCap(), gMan.url);
   gHops = 0;
+  gOtaTlsTry = 0;
   gPh = Ph::Dl;
   gStep = 0;
   gWait = false;
-  gHttpSecs = 300;
-  gHttpFellBack = false;
   setWord("downloading");
 }
 
@@ -937,25 +816,6 @@ static void pumpHash() {
   const uint8_t* p = (const uint8_t*)(kOtaAppBase + gOff);
   shaUpdate(&gRun, p, n);
   gOff += n;
-}
-
-static void failUrl(BG77Modem::Status st) {
-  const char* u = urlBuf();
-  if (st == BG77Modem::Status::Error && u && strlen(u) > 255) {
-    fail("Err - redirect url too long");
-    return;
-  }
-  fail("url");
-}
-
-static bool issueCap(const char* cmd, uint32_t ms) {
-  uint8_t* b = lteBridgeCap();
-  size_t cap = lteBridgeCapCap();
-  if (!b || cap < 2) return false;
-  memset(b, 0, cap);
-  if (!lteBridgeModem().startCapture(cmd, b, (uint16_t)(cap - 1), ms)) return false;
-  gWait = true;
-  return true;
 }
 
 // True when the caller should issue the URL again. False when fail() already ran.
@@ -982,212 +842,213 @@ static bool isRedirect(int code) {
   return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
 }
 
+// ---- Manifest and image download over the TLS-socket route (TlsSock.cpp). ----
+// The modem's own resolver and QHTTP are not used: the nRF52 resolves the host with a live UDP query
+// to the network DNS servers, opens a modem TCP socket to that address, and runs TLS 1.2 itself with
+// the URL host as SNI and the public roots checked. The signature checks below are unchanged.
+static TlsSockJob gOtaTls;
+static bool gOtaTlsRun = false;
+static char gOtaReq[1400];
+static char gOtaPath[1100];
+
+static bool otaTlsStart(const char* url, const char* ufs, uint32_t limitMs) {
+  char host[96];
+  if (!url || !httpSplitHttps(url, host, sizeof(host), gOtaPath, sizeof(gOtaPath))) {
+    fail("url");
+    return false;
+  }
+  int n = snprintf(gOtaReq, sizeof(gOtaReq),
+                   "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: MeshCore-RAK-LTE/" FORK_VERSION
+                   "\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+                   gOtaPath, host);
+  if (n <= 0 || n >= (int)sizeof(gOtaReq)) {
+    fail("Err - redirect url too long");
+    return false;
+  }
+  memset(&gOtaTls, 0, sizeof(gOtaTls));
+  copyClip(gOtaTls.host, sizeof(gOtaTls.host), host);
+  gOtaTls.req = gOtaReq;
+  gOtaTls.reqLen = (uint16_t)n;
+  gOtaTls.epoch = lteBridgeClockNow();
+  gOtaTls.resp = (char*)lteBridgeCap();
+  gOtaTls.respCap = (uint16_t)lteBridgeCapCap();
+  gOtaTls.ufsFile = ufs;
+  gOtaTls.allowRebuild = true;
+  uint32_t left = kSessionMs - (uint32_t)(millis() - gT0);
+  if (left > 10000UL) left -= 5000UL;
+  gOtaTls.limitMs = limitMs < left ? limitMs : left;
+  Serial.print("lte ota tls: GET ");
+  Serial.println(host);
+  if (!tlsSockStart(&lteBridgeModem(), &gOtaTls)) {
+    fail("tls start");
+    return false;
+  }
+  gOtaTlsRun = true;
+  return true;
+}
+
+static void otaTlsNote() {
+  const TlsSockJob& j = gOtaTls;
+  char ip1[8];
+  ip1[0] = 0;
+  const char* d = strchr(j.ip, '.');
+  if (d) {
+    size_t n = (size_t)(d - j.ip);
+    if (n > 3) n = 3;
+    memcpy(ip1, j.ip, n);
+    ip1[n] = 0;
+  }
+  Serial.print("lte ota tls: http ");
+  Serial.print(j.status);
+  Serial.print(" body ");
+  Serial.print((unsigned long)j.bodyLen);
+  Serial.print(" dns ");
+  Serial.print(j.dns[0] ? j.dns : "-");
+  Serial.print(" ip ");
+  Serial.print(ip1[0] ? ip1 : "-");
+  Serial.print(".x.x.x tls ");
+  Serial.print((unsigned long)j.tlsMs);
+  Serial.print(" ms total ");
+  Serial.print((unsigned long)j.totalMs);
+  Serial.print(" ms");
+  if (j.rebuilt) Serial.print(" rebuilt");
+  if (j.why[0]) {
+    Serial.print(" | ");
+    Serial.print(j.why);
+  }
+  Serial.println();
+}
+
+// True once the job has finished and the modem is ours again.
+static bool otaTlsFinished() {
+  if (!gOtaTlsRun) return false;
+  if (!gOtaTls.done || tlsSockActive()) return false;
+  gOtaTlsRun = false;
+  otaTlsNote();
+  return true;
+}
+
+static void manifestText(char* man) {
+  if (!httpPayloadBody(man, strlen(man), man, 1025)) {
+    fail("manifest");
+    return;
+  }
+  char why[32];
+  if (!parseManifest(man, why, sizeof(why))) {
+    fail(why);
+    return;
+  }
+  if (!sigOkNow()) {
+    fail("sig");
+    return;
+  }
+  OtaGate gate;
+  if (!otaGate(gSize, nullptr, &gate)) {
+    fail(gate.err);
+    return;
+  }
+  OtaSeqKind sk = otaSeqClassify(gMan.have_seq, gMan.seq, (uint32_t)FW_OTA_SEQ);
+  bool automatic = (gPol == Pol::Auto);
+  bool force = (gPol == Pol::Force);
+  if (sk == OTA_SEQ_SAME) {
+    const char* b = gBuild[0] ? gBuild : "-";
+    snprintf(gResult, sizeof(gResult), "update: current %s (%s)", gVer, b);
+    succeed();
+    return;
+  }
+  if (!otaSeqAllowsApply(sk, force, automatic)) {
+    fail(sk == OTA_SEQ_ABSENT ? "no seq" : "downgrade");
+    return;
+  }
+  lteBridgeLastAdd(gVer);
+  beginHash();
+}
+
 static void pumpMan() {
-  BG77Modem::Status st;
-  if (gWaitUntil && !gWait && (int32_t)(millis() - gWaitUntil) < 0) return;
-  if (!gWait) gWaitUntil = 0;
-  if (gWait) {
-    if (!take(&st)) return;
-    if (gStep == 0) {
-      if (st != BG77Modem::Status::Connect) {
-        failUrl(st);
+  if (gStep == 10) {
+    if (!otaTlsFinished()) return;
+    const TlsSockJob& j = gOtaTls;
+    if (j.status <= 0) {
+      if (gOtaTlsTry < 1) {
+        gOtaTlsTry++;
+        gStep = 0;
+        gWaitUntil = millis() + 3000UL;
         return;
       }
-      gWaitUntil = millis() + 30;
-      gStep = 1;
+      fail(j.why[0] ? j.why : "manifest tls");
       return;
     }
-    if (gStep == 2) {
-      if (st != BG77Modem::Status::Ok) {
-        fail("url");
-        return;
-      }
-      if (!issueUrc("AT+QHTTPGET=80", 90000, "+QHTTPGET:")) fail("get");
-      gStep = 3;
-      return;
-    }
-    if (gStep == 3) {
-      int err = -1, code = 0;
-      if (st != BG77Modem::Status::Urc || !httpPair(httpStageBuf(), "+QHTTPGET:", &err, &code) || err) {
-        fail("manifest http");
-        return;
-      }
-      if (code == 200) {
-        if (!issue("AT+QHTTPREAD=80", 20000)) fail("read");
-        gStep = 4;
-        return;
-      }
-      if (isRedirect(code)) {
-        gRedirCode = code;
-        if (!issueCap("AT+QHTTPREAD=80", 20000)) fail("redirect");
-        gStep = 7;
-        return;
-      }
-      fail("manifest http");
-      return;
-    }
-    if (gStep == 7) {
-      if (st != BG77Modem::Status::Ok) {
-        fail("redirect");
-        return;
-      }
-      if (!followRedirect(gRedirCode)) return;
+    const char* resp = j.resp;
+    if (isRedirect(j.status)) {
+      if (!followRedirect(j.status)) return;
       gStep = 0;
       return;
     }
-    if (gStep == 4) {
-      if (st != BG77Modem::Status::Connect) {
-        fail("manifest read");
-        return;
-      }
-      if (!lteBridgeModem().armData(8000, "+QHTTPREAD:")) {
-        fail("manifest read");
-        return;
-      }
-      gWait = true;
-      BG77Modem::Status st2;
-      if (!spinStatus(8000, &st2)) {
-        fail("manifest read");
-        return;
-      }
-      // Manifest text goes in the shared Location buffer (free during parse).
-      // Cap stays 1025, the old gManBuf size. Source is the AT snapshot.
-      char* man = httpParsedScratch()->location;
-      if (!extractBody(httpStageBuf(), man, 1025)) {
-        fail("manifest");
-        return;
-      }
-      if (!httpPayloadBody(man, strlen(man), man, 1025)) {
-        fail("manifest");
-        return;
-      }
-      char why[32];
-      if (!parseManifest(man, why, sizeof(why))) {
-        fail(why);
-        return;
-      }
-      if (!sigOkNow()) {
-        fail("sig");
-        return;
-      }
-      OtaGate gate;
-      if (!otaGate(gSize, nullptr, &gate)) {
-        fail(gate.err);
-        return;
-      }
-      OtaSeqKind sk = otaSeqClassify(gMan.have_seq, gMan.seq, (uint32_t)FW_OTA_SEQ);
-      bool automatic = (gPol == Pol::Auto);
-      bool force = (gPol == Pol::Force);
-      if (sk == OTA_SEQ_SAME) {
-        const char* b = gBuild[0] ? gBuild : "-";
-        snprintf(gResult, sizeof(gResult), "update: current %s (%s)", gVer, b);
-        succeed();
-        return;
-      }
-      if (!otaSeqAllowsApply(sk, force, automatic)) {
-        fail(sk == OTA_SEQ_ABSENT ? "no seq" : "downgrade");
-        return;
-      }
-      lteBridgeLastAdd(gVer);
-      beginHash();
+    if (j.status != 200) {
+      fail("manifest http");
       return;
     }
-  }
-  if (gStep == 0) {
-    const char* u = urlBuf();
-    snprintf(gCmd, sizeof(gCmd), "AT+QHTTPURL=%u,80", (unsigned)(u ? strlen(u) : 0));
-    if (!issue(gCmd, 20000)) fail("url");
+    int b = tsHttpBodyOffset(resp, j.respLen);
+    if (b < 0) {
+      fail("manifest");
+      return;
+    }
+    // Manifest text goes in the shared Location buffer (free during parse). Cap stays 1025.
+    char* man = httpParsedScratch()->location;
+    size_t bl = j.respLen - (size_t)b;
+    if (bl >= 1025) {
+      fail("manifest");
+      return;
+    }
+    memcpy(man, resp + b, bl);
+    man[bl] = 0;
+    manifestText(man);
     return;
   }
-  if (gStep == 1) {
-    const char* u = urlBuf();
-    if (!u || !issueRaw((const uint8_t*)u, strlen(u), 20000)) {
-      fail("url");
-      return;
-    }
-    gStep = 2;
+  if (gWaitUntil && (int32_t)(millis() - gWaitUntil) < 0) return;
+  gWaitUntil = 0;
+  if (gStep == 0) {
+    if (!otaTlsStart(urlBuf(), nullptr, 120000UL)) return;
+    gStep = 10;
   }
 }
 
 static void pumpDl() {
   BG77Modem::Status st;
+  if (gStep == 10) {
+    if (!otaTlsFinished()) return;
+    const TlsSockJob& j = gOtaTls;
+    if (j.status <= 0) {
+      if (gOtaTlsTry < 1) {
+        gOtaTlsTry++;
+        gStep = 1;
+        gWaitUntil = millis() + 3000UL;
+        return;
+      }
+      gDelBin = true;
+      fail(j.why[0] ? j.why : "image tls");
+      return;
+    }
+    if (isRedirect(j.status)) {
+      if (!followRedirect(j.status)) return;
+      gStep = 1;
+      return;
+    }
+    if (j.status != 200) {
+      fail("image http");
+      return;
+    }
+    snprintf(gCmd, sizeof(gCmd), "AT+QFLST=\"UFS:%s\"", gFile);
+    gStep = 6;
+    if (!issue(gCmd, 8000)) fail("qflst");
+    return;
+  }
   if (gWaitUntil && !gWait && (int32_t)(millis() - gWaitUntil) < 0) return;
   if (!gWait) gWaitUntil = 0;
   if (gWait) {
     if (!take(&st)) return;
     if (gStep == 0) {
       gStep = 1;
-      return;
-    }
-    if (gStep == 1) {
-      if (st != BG77Modem::Status::Connect) {
-        failUrl(st);
-        return;
-      }
-      gWaitUntil = millis() + 30;
-      gStep = 2;
-      return;
-    }
-    if (gStep == 3) {
-      if (st != BG77Modem::Status::Ok) {
-        fail("url");
-        return;
-      }
-      // GUESS: QHTTPGET <rsptime> has to cover the whole GET. 80s is tight for
-      // ~500 KB on LTE-M, so the image uses 300. Immediate ERROR retries at 80.
-      snprintf(gCmd, sizeof(gCmd), "AT+QHTTPGET=%d", gHttpSecs);
-      if (!issueUrc(gCmd, (uint32_t)gHttpSecs * 1000UL + 20000UL, "+QHTTPGET:")) fail("get");
-      gStep = 4;
-      return;
-    }
-    if (gStep == 4) {
-      int err = -1, code = 0;
-      if (st == BG77Modem::Status::Error && gHttpSecs != 80 && !gHttpFellBack) {
-        // Immediate ERROR (not a timeout) means this firmware rejected 300.
-        gHttpSecs = 80;
-        gHttpFellBack = true;
-        snprintf(gCmd, sizeof(gCmd), "AT+QHTTPGET=%d", gHttpSecs);
-        if (!issueUrc(gCmd, (uint32_t)gHttpSecs * 1000UL + 20000UL, "+QHTTPGET:")) fail("get");
-        return;
-      }
-      if (st != BG77Modem::Status::Urc || !httpPair(httpStageBuf(), "+QHTTPGET:", &err, &code) || err) {
-        fail("image http");
-        return;
-      }
-      if (isRedirect(code)) {
-        gRedirCode = code;
-        if (!issueCap("AT+QHTTPREAD=80", 20000)) fail("redirect");
-        gStep = 7;
-        return;
-      }
-      if (code != 200) {
-        fail("image http");
-        return;
-      }
-      gHttpFellBack = false;
-      gHttpSecs = 300;
-      // GUESS: QHTTPREADFILE's second timeout is the same whole-transfer budget.
-      snprintf(gCmd, sizeof(gCmd), "AT+QHTTPREADFILE=\"UFS:%s\",%d", gFile, gHttpSecs);
-      if (!issueUrc(gCmd, (uint32_t)gHttpSecs * 1000UL + 20000UL, "+QHTTPREADFILE:")) fail("readfile");
-      gStep = 5;
-      return;
-    }
-    if (gStep == 5) {
-      int err = -1;
-      if (st == BG77Modem::Status::Error && gHttpSecs != 80 && !gHttpFellBack) {
-        gHttpSecs = 80;
-        gHttpFellBack = true;
-        snprintf(gCmd, sizeof(gCmd), "AT+QHTTPREADFILE=\"UFS:%s\",80", gFile);
-        if (!issueUrc(gCmd, 100000, "+QHTTPREADFILE:")) fail("readfile");
-        return;
-      }
-      if (st != BG77Modem::Status::Urc || !httpPair(httpStageBuf(), "+QHTTPREADFILE:", &err, nullptr) || err) {
-        fail("readfile");
-        return;
-      }
-      snprintf(gCmd, sizeof(gCmd), "AT+QFLST=\"UFS:%s\"", gFile);
-      if (!issue(gCmd, 8000)) fail("qflst");
-      gStep = 6;
       return;
     }
     if (gStep == 6) {
@@ -1203,15 +1064,7 @@ static void pumpDl() {
       beginVerify();
       return;
     }
-    if (gStep == 7) {
-      if (st != BG77Modem::Status::Ok) {
-        fail("redirect");
-        return;
-      }
-      if (!followRedirect(gRedirCode)) return;
-      gStep = 1;
-      return;
-    }
+    return;
   }
   if (gStep == 0) {
     snprintf(gCmd, sizeof(gCmd), "AT+QFDEL=\"UFS:%s\"", gFile);
@@ -1219,18 +1072,9 @@ static void pumpDl() {
     return;
   }
   if (gStep == 1) {
-    const char* u = urlBuf();
-    snprintf(gCmd, sizeof(gCmd), "AT+QHTTPURL=%u,80", (unsigned)(u ? strlen(u) : 0));
-    if (!issue(gCmd, 20000)) fail("url");
-    return;
-  }
-  if (gStep == 2) {
-    const char* u = urlBuf();
-    if (!u || !issueRaw((const uint8_t*)u, strlen(u), 20000)) {
-      fail("url");
-      return;
-    }
-    gStep = 3;
+    // Image: the modem writes the 200 body straight into UFS:<file>. 20 min covers ~580 KB on LTE-M.
+    if (!otaTlsStart(urlBuf(), gFile, 1200000UL)) return;
+    gStep = 10;
   }
 }
 
@@ -1709,7 +1553,6 @@ void lteOtaLoop() {
     case Ph::At: pumpAt(); break;
     case Ph::Del: pumpDel(); break;
     case Ph::Net: pumpNet(); break;
-    case Ph::Tls: pumpTls(); break;
     case Ph::Man: pumpMan(); break;
     case Ph::Hash: pumpHash(); break;
     case Ph::Dl: pumpDl(); break;

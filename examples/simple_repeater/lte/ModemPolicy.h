@@ -210,6 +210,48 @@ inline int lteHttpFailText(char* dst, size_t cap, const char* what, const char* 
   return n;
 }
 
+// +CGCONTRDP: <cid>,<bearer>,"<apn>",<local>,<gw>,<dns1>,<dns2>. Copies the two DNS
+// servers (dotted IPv4, not 0.0.0.0) into d1/d2. Returns how many were found (0-2).
+inline int lteParseContRdpDns(const char* resp, char* d1, size_t c1, char* d2, size_t c2) {
+  if (d1 && c1) d1[0] = 0;
+  if (d2 && c2) d2[0] = 0;
+  if (!resp || !d1 || !d2 || c1 < 8 || c2 < 8) return 0;
+  const char* p = strstr(resp, "+CGCONTRDP:");
+  if (!p) return 0;
+  p += 11;
+  int field = 0, found = 0;
+  char tok[24];
+  size_t n = 0;
+  bool inq = false;
+  for (;; p++) {
+    char c = *p;
+    bool end = (c == 0 || c == '\r' || c == '\n');
+    if (c == '"') { inq = !inq; continue; }
+    if (!end && (c != ',' || inq)) {
+      if (n + 1 < sizeof(tok)) tok[n++] = c;
+      continue;
+    }
+    tok[n] = 0;
+    if (field == 5 || field == 6) {
+      bool ok = n >= 7 && n < 16 && strcmp(tok, "0.0.0.0") != 0;
+      int dots = 0;
+      for (size_t i = 0; ok && i < n; i++) {
+        if (tok[i] == '.') dots++;
+        else if (tok[i] < '0' || tok[i] > '9') ok = false;
+      }
+      if (ok && dots == 3) {
+        if (field == 5) snprintf(d1, c1, "%s", tok);
+        else snprintf(d2, c2, "%s", tok);
+        found++;
+      }
+    }
+    n = 0;
+    field++;
+    if (end || field > 6) break;
+  }
+  return found;
+}
+
 // Check-in HTTP job phases: 0 deferred acks, 1 status, 2 commands, 3 acks,
 // 4 done, 5 enroll. Enroll runs first and is not terminal: a good reply moves
 // to phase 0 in the same session. Only phase 4 ends the job.

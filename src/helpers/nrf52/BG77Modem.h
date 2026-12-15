@@ -88,6 +88,8 @@ public:
   // length is Error. The caller must poll until takeStatus() leaves Pending;
   // a 4 KB payload does not fit the 64-byte UART ring unless poll() is spun.
   bool startCapture(const char* cmd, uint8_t* dest, uint16_t cap, uint32_t timeoutMs);
+  // Same, but the length header is "<key> <n>" (for example "+QIRD:" for socket reads).
+  bool startCaptureKey(const char* cmd, uint8_t* dest, uint16_t cap, uint32_t timeoutMs, const char* key);
   uint16_t captureLen() const { return _capGot; }
   bool captureActive() const { return _st == St::Capture; }
   // Drop unread UART bytes for up to ms (resync after a bad QFREAD frame).
@@ -151,6 +153,7 @@ private:
   uint16_t _capGot = 0;
   bool _capOverflow = false;
   CapPh _capPh = CapPh::Head;
+  const char* _capKey = "CONNECT";
   char _capHead[160];
   uint16_t _capHeadN = 0;
   char _capTail[48];

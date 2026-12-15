@@ -20,7 +20,7 @@ MEMORY
   FLASH (rx)     : ORIGIN = 0x26000, LENGTH = 0xED000 - 0x26000
 
   /* NOLOAD. Not cleared by the crt0 .bss wipe (that only covers RAM). */
-  PERSISTENT_RAM (rwx) : ORIGIN = 0x20006000, LENGTH = 32
+  PERSISTENT_RAM (rwx) : ORIGIN = 0x20006000, LENGTH = 96
 
   /* SRAM required by Softdevice depend on
    * - Attribute Table Size (Number of Services and Characteristics)
@@ -29,7 +29,7 @@ MEMORY
    * - Concurrent connection peripheral + central + secure links
    * - Event Len, HVN queue, Write CMD queue
    */
-  RAM (rwx) :  ORIGIN = 0x20006020, LENGTH = 0x20040000 - 0x20006020
+  RAM (rwx) :  ORIGIN = 0x20006060, LENGTH = 0x20040000 - 0x20006060
 }
 
 SECTIONS
@@ -57,6 +57,8 @@ SECTIONS
   .persistent 0x20006000 (NOLOAD) :
   {
     KEEP(*(.persistent_ota))
+    . = ALIGN(32);
+    KEEP(*(.persistent_crumb))
     . = ALIGN(4);
   } > PERSISTENT_RAM
   ASSERT(SIZEOF(.persistent) <= LENGTH(PERSISTENT_RAM), "persistent ram overflow")

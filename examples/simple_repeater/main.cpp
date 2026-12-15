@@ -153,7 +153,28 @@ void setup() {
   board.onBootComplete();
 }
 
+#ifdef LTE_CHECKIN
+// The Arduino core runs loop() on a 4 KB task. Its stack high-water mark reached 0 here (printf with
+// floats, JSON and CLI buffers), so the whole app loop runs on its own 12 KB task instead.
+static void appLoop();
+static void appTask(void*) {
+  for (;;) {
+    appLoop();
+    yield();
+  }
+}
 void loop() {
+  static bool started = false;
+  if (!started) {
+    started = true;
+    xTaskCreate(appTask, "app", 3072, NULL, TASK_PRIO_LOW, NULL);
+  }
+  vTaskDelay(pdMS_TO_TICKS(1000));
+}
+static void appLoop() {
+#else
+void loop() {
+#endif
   // Handle Serial CLI
   int len = strlen(command);
   // `command` must stay NUL-terminated within its bounds. If it ever isn't,

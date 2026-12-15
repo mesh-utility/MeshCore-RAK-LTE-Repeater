@@ -70,6 +70,7 @@ struct TlsDrive {
   uint8_t time_tries;
   bool verify;
   bool cfg_match;
+  bool clock_only;
   bool did_upload;
   bool failed;
   int wait_ms;
@@ -82,6 +83,10 @@ struct TlsDrive {
 };
 
 void tlsDriveInit(TlsDrive* d, bool verify, bool cfgMatch);
+// Clock check only (CTZU, QLTS, CCLK, mesh-clock or NTP rescue), then done: no CA file upload and no
+// QSSLCFG. Call right after tlsDriveInit. The check-in uses this because TLS runs on the nRF52 and
+// the modem's own SSL stack is not used. verify false still skips the clock check.
+void tlsDriveClockOnly(TlsDrive* d);
 // Stores epoch only when tlsCclkSetCmd accepts it. Otherwise mesh_epoch stays 0
 // and the drive uses NTP instead of a modem clock write.
 void tlsDriveSetMeshEpoch(TlsDrive* d, uint32_t epoch);
