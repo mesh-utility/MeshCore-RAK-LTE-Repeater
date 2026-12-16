@@ -2033,7 +2033,7 @@ bool lteOtaHandleCli(char* command, char* reply, bool remote, bool adminAuth) {
   if (strcmp(rest, "abort") == 0) {
     if (!gBusy && gDefer >= 0) {
       gDefer = -1;
-      setResult("update: queued request canceled");
+      setResult("update: queued check or start canceled");
       return lteBridgeReply(reply, "OK - canceled");
     }
     if (!gBusy) return lteBridgeReply(reply, "Err - nothing running");
