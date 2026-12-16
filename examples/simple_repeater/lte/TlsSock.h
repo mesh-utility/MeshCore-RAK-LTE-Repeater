@@ -49,7 +49,7 @@ struct TlsSockJob {
   // Optional: write a 200 body to this modem UFS file (name only, no "UFS:") instead of resp.
   // resp then holds only the status line and the few headers that matter.
   const char* ufsFile;
-  bool allowRebuild;  // on "dns no answer" twice: QIDEACT/QIACT once (no modem restart), then retry
+  bool allowRebuild;  // still no answer after the settle rounds (registration wait, lookup again): QIDEACT/QIACT once (no modem restart), then retry
   // Out
   volatile bool done;
   int status;         // HTTP status, or <= 0 on failure

@@ -12,6 +12,7 @@
 #include "LteCliTable.h"
 #include "SimDetect.h"
 #include "ModemPolicy.h"
+#include "PdpPolicy.h"
 
 #ifndef FW_OTA_SEQ
 #define FW_OTA_SEQ 0
@@ -46,6 +47,8 @@ extern size_t lteBridgeUrlCap();
 extern uint8_t* lteBridgeCap();
 extern size_t lteBridgeCapCap();
 extern uint32_t lteBridgeClockNow();
+extern bool lteBridgeCtxFresh();
+extern void lteBridgeNoteOtaFailed();
 
 static const uint32_t kSessionMs = 900000UL;
 static const int kUrlMax = 255;
@@ -96,6 +99,7 @@ static int gAtTries = 0;
 static bool gPw = false;
 static uint32_t gPwT0 = 0;
 static int gOtaTlsTry = 0;
+static bool gCtxReuse = false;  // this job may use the data context the last check-in left up
 
 static char gPhaseWord[24] = "idle";
 static char gResult[96] = "none";
@@ -340,11 +344,14 @@ static void fail(const char* why) {
   gDelBin = false;
   if (why && strncmp(why, "Err - ", 6) == 0) {
     stopJob("err", why);
+    lteBridgeNoteOtaFailed();
     return;
   }
   char line[96];
   snprintf(line, sizeof(line), "update: err %s", why ? why : "fail");
   stopJob("err", line);
+  // The result is in the "ota" status field now: have the portal told soon, not at the next scheduled check-in.
+  lteBridgeNoteOtaFailed();
 }
 
 static char* urlBuf() { return lteBridgeUrlBuf(); }
@@ -700,6 +707,11 @@ static bool issueNet() {
   switch (gStep) {
     case 0:
       gNetQcfg = 0;
+      if (gCtxReuse) {
+        // A check-in just ended well. Look at its context before any bring-up command touches it.
+        gStep = 20;
+        return issue("AT+CEREG?", 5000);
+      }
       return issue("AT+CFUN=1", 15000);
     case 1: return issue("AT+CPIN?", 5000);
     // Read first; write (effect 1 = network search now) only when the saved value differs.
@@ -717,6 +729,7 @@ static bool issueNet() {
       return issue(gCmd, 8000);
     case 12: return issue("AT+QIACT=1", 60000);
     case 13: return issue("AT+CGPADDR=1", 8000);
+    case 21: return issue("AT+QIACT?", 8000);
     default: return issue("AT", 2000);
   }
 }
@@ -738,6 +751,27 @@ static void pumpNet() {
   if (!gWait) gWaitUntil = 0;
   if (gWait) {
     if (!take(&st)) return;
+    if (gStep == 20) {
+      int reg = (st == BG77Modem::Status::Ok) ? ceregStat(httpStageBuf()) : -1;
+      if (lteRegOk(reg)) {
+        gStep = 21;
+        return;
+      }
+      gCtxReuse = false;  // not registered: the normal bring-up below
+      gStep = 0;
+      return;
+    }
+    if (gStep == 21) {
+      gCtxReuse = false;
+      if (st == BG77Modem::Status::Ok && lteCtxActiveText(httpStageBuf())) {
+        Serial.println("lte ota: using the check-in data context");
+        gOtaTlsTry = 0;
+        enterMan();
+        return;
+      }
+      gStep = 0;  // no active context: the normal bring-up below
+      return;
+    }
     if (gStep == 1 && gNetAux == 1) {
       int q = -1;
       if (simParseQinistat(httpStageBuf(), &q)) gQini = q;
@@ -1503,6 +1537,7 @@ static void startJob(Job job) {
   gWaitUntil = 0;
   gT0 = millis();
   gRegDeniedSeen = false;
+  gCtxReuse = (job == Job::Check || job == Job::Start) && lteBridgeCtxFresh();
   gAtTries = 0;
   gPw = false;
   gAbort = false;

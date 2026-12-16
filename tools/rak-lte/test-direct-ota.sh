@@ -58,6 +58,12 @@ if ! $CXX -o "$TD/otareport" "$HERE/test_ota_report.cpp"; then
 fi
 "$TD/otareport" || fail=1
 
+if ! $CXX -o "$TD/pdppolicy" "$HERE/test_pdp_policy.cpp"; then
+  say "FAIL compile pdp policy"
+  exit 1
+fi
+"$TD/pdppolicy" || fail=1
+
 if ! $CXX -o "$TD/sensorread" "$HERE/test_sensorread.cpp"; then
   say "FAIL compile sensorread"
   exit 1

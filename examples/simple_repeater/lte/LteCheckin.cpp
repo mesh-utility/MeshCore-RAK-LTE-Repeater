@@ -13,6 +13,7 @@
 #include "AtCmd.h"
 #include "TlsSetup.h"
 #include "ModemPolicy.h"
+#include "PdpPolicy.h"
 #include "PushWake.h"
 #include "TlsSock.h"
 #include "CliParse.h"
@@ -392,6 +393,9 @@ static_assert(sizeof(gJson) + 400 <= sizeof(gHttp), "HTTP buffer must fit header
 static HSub gHsub = HSub::Prep;
 static uint8_t gPdpRebuilds = 0;  // data-context rebuilds this session (max 1)
 static uint8_t gPdpActTry = 0;
+static char gCtxApn[64];  // APN the data context was configured with (check-in step 5); empty after boot
+static uint32_t gOtaFollowAt = 0;     // last follow-up check-in after a failed update
+static bool gOtaFollowHave = false;
 static uint8_t gPdpRegWaits = 0;
 static bool gPdpPrecheck = false;  // the pre-request registration check (not a rebuild yet)
 static bool gRegChecked = false;   // once per HTTP job
@@ -1925,7 +1929,9 @@ static bool buildStatusJson() {
   if (!jbAdd(gJson, sizeof(gJson), &u, ",\"msg\":\"")) return false;
   char msg[180];
   snapFromSession();
-  simFormatMsgTrack(msg, sizeof(msg), gMeshVer, gLastResult[0] ? gLastResult : "boot", &gSnap, &gTrack,
+  // The post is built mid-session: this session has no result yet, so the previous one's
+  // failure must not be reported as if it were this check-in (beta.3 rolling fix).
+  simFormatMsgTrack(msg, sizeof(msg), gMeshVer, lteMsgResultWord(gSessResult, gLastResult), &gSnap, &gTrack,
                     millis());
   if (!appendEsc(gJson, sizeof(gJson), &u, msg)) return false;
   if (!jbAdd(gJson, sizeof(gJson), &u, "\"")) return false;
@@ -3278,6 +3284,11 @@ static void startCheckinStep() {
   else if (gStep == 4) issue("AT+CGMR", 5000);
   else if (gStep == 5) {
     if (gPdpSub == 0) {
+      // Beta.3 rolling fix: look at the context before dropping it. A healthy context that the
+      // last good check-in used is kept (no QIDEACT/QIACT, no new carrier session, no first-lookup
+      // miss). Only a missing, stale or reconfigured one is rebuilt.
+      issue("AT+QIACT?", 8000);
+    } else if (gPdpSub == 3) {
       // A context left from before a network loss or re-attach keeps a stale IP and QIACT
       // then just answers ERROR ("already active"), so DNS and HTTP fail. RAK's own BG77
       // examples start with AT+QIDEACT=1. Drop it, then configure and activate fresh.
@@ -3417,10 +3428,30 @@ static void onCheckin(BG77Modem::Status st) {
     gSimCmdTries = 0;
   }
   if (gStep == 5 && gPdpSub == 0) {
-    gPdpSub = 1;
+    // AT+QIACT? answered. Keep a healthy context, skip the drop when there is none, else drop it.
+    bool probed = (st == BG77Modem::Status::Ok);
+    bool active = probed && lteCtxActiveText(gModem.response());
+    bool lastOk = gHaveCheckin && gFailCount == 0;
+    bool apnSame = gCtxApn[0] && strcmp(gCtxApn, gSessApn) == 0;
+    if (lteCtxReuseOk(active, gReg, lastOk, apnSame)) {
+      Serial.println("lte pdp: context active, kept");
+      gPdpSub = 0;
+      gStep = 7;  // skip QIDEACT, QICSGP and QIACT. The push listener keeps its state.
+      return;
+    }
     // The UDP push socket lived on that context; reopen it later in this session.
     gPushUp = 0;
     gPushCloseFirst = 0;
+    if (probed && !active) {
+      Serial.println("lte pdp: no active context");
+      gPdpSub = 1;  // nothing to drop: configure and activate
+    } else {
+      gPdpSub = 3;  // active but not trusted (or the query failed): drop it first
+    }
+    return;
+  }
+  if (gStep == 5 && gPdpSub == 3) {
+    gPdpSub = 1;
     return;
   }
   bool requiredFail = (st != BG77Modem::Status::Ok);
@@ -3428,9 +3459,11 @@ static void onCheckin(BG77Modem::Status st) {
   // The clock check (step 100) and CMEE (step 101) return above.
   bool optional = (gStep == 0 || gStep == 2 || gStep == 3 || gStep == 4 || gStep == 6 || gStep == 8);
   if (gStep == 5 && requiredFail) {
+    gCtxApn[0] = 0;
     failSession("qicsgp");
     return;
   }
+  if (gStep == 5) copyClip(gCtxApn, sizeof(gCtxApn), gSessApn);
   if (requiredFail && !optional && gStep != 5 && gStep != 7) {
     failSession("checkin at");
     return;
@@ -6195,6 +6228,21 @@ bool lteBridgeReply(char* reply, const char* s) { return putReply(reply, s); }
 char* lteBridgeUrlBuf() { return gActiveUrl; }
 size_t lteBridgeUrlCap() { return sizeof(gActiveUrl); }
 uint32_t lteBridgeClockNow() { return gClockGet ? gClockGet() : 0; }
+// True when the last check-in was good and just ended, so its data context is the one to use.
+bool lteBridgeCtxFresh() {
+  return lteOtaCtxFresh(gHaveCheckin && gFailCount == 0, gLastOkMs, millis());
+}
+// A failed update recorded its result for the "ota" field. Report it with one short check-in
+// instead of waiting for the next scheduled one. At most one per 10 minutes, never a loop.
+void lteBridgeNoteOtaFailed() {
+  uint32_t now = millis();
+  if (!lteOtaFollowAllowed(gOtaFollowHave, gOtaFollowAt, now)) return;
+  if (!sessionWanted()) return;
+  gOtaFollowHave = true;
+  gOtaFollowAt = now;
+  gNextDue = lteOtaFollowDue(gNextDue, now);
+  Serial.println("lte: check-in soon to report the failed update");
+}
 uint8_t* lteBridgeCap() { return gCap; }
 size_t lteBridgeCapCap() { return sizeof(gCap); }
 #endif

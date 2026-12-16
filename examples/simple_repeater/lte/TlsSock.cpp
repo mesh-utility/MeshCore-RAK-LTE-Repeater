@@ -210,6 +210,7 @@ void tsReqTo10(char* req, size_t len) {
 #include <nrf_soc.h>
 #include <nrf_sdm.h>
 #include "ModemPolicy.h"
+#include "PdpPolicy.h"
 #include "TlsAnchors.h"
 
 namespace {
@@ -308,7 +309,8 @@ bool networkDns(char* d1, size_t c1, char* d2, size_t c2) {
   return d1[0] != 0;
 }
 
-bool lookupOne(const char* server, uint8_t* buf, size_t cap) {
+// attempts: query sends per server (the first round sends twice, the settle rounds once).
+bool lookupOne(const char* server, uint8_t* buf, size_t cap, int attempts = 2) {
   uint16_t id = (uint16_t)(micros() ^ (millis() << 3));
   int ql = tsDnsBuildQuery(buf, cap, gJ->host, id);
   if (ql < 0) return fail("dns name");
@@ -322,7 +324,7 @@ bool lookupOne(const char* server, uint8_t* buf, size_t cap) {
     return fail("dns udp open");
   }
   bool ok = false;
-  for (int attempt = 0; attempt < 2 && !ok; attempt++) {
+  for (int attempt = 0; attempt < attempts && !ok; attempt++) {
     if (!sendHex(kUdpId, buf, (size_t)ql)) break;
     uint32_t t0 = millis();
     while ((uint32_t)(millis() - t0) < 4000UL) {
@@ -340,6 +342,28 @@ bool lookupOne(const char* server, uint8_t* buf, size_t cap) {
   if (!ok) return fail("dns no answer");
   snprintf(gJ->dns, sizeof(gJ->dns), "%s", server);
   return true;
+}
+
+// Both network DNS servers, in order. DNS comes only from the network (CGCONTRDP): no public server, no cached address.
+bool lookupBoth(const char* d1, const char* d2, uint8_t* buf, size_t cap, int attempts) {
+  bool ok = lookupOne(d1, buf, cap, attempts);
+  if (!ok && d2[0] && !overLimit()) ok = lookupOne(d2, buf, cap, attempts);
+  return ok;
+}
+
+// After a lookup miss. The first lookup on a data context often goes unanswered while the modem is
+// still searching again (a carrier change drops registration for 30-60 s) or the bearer is settling.
+// Wait for registration with the context still up, then the caller looks up again before it tears
+// the context down. False: not registered in time, or the context is gone. The caller rebuilds then.
+bool dnsSettle() {
+  uint32_t t0 = millis();
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(LTE_DNS_SETTLE_PAUSE_MS));
+    if (overLimit()) return false;
+    if (at("AT+CEREG?", 5000) == St::Ok && lteRegOk(lteParseCeregStat(gM->response()))) break;
+    if ((uint32_t)(millis() - t0) >= LTE_DNS_SETTLE_REG_MS) return false;
+  }
+  return at("AT+QIACT?", 8000) == St::Ok && lteCtxActiveText(gM->response());
 }
 
 void seedEntropy(br_ssl_engine_context* eng) {
@@ -698,8 +722,14 @@ void jobBody() {
   uint32_t t = millis();
   {
     uint8_t q[300];
-    bool ok = lookupOne(d1, q, sizeof(q));
-    if (!ok && d2[0] && !overLimit()) ok = lookupOne(d2, q, sizeof(q));
+    bool ok = lookupBoth(d1, d2, q, sizeof(q), 2);
+    // Settle and look up again before the context is torn down (beta.3 rolling fix).
+    for (int r = 0; !ok && lteDnsSettleAgain(r, (uint32_t)(millis() - gT0), j->limitMs); r++) {
+      if (!dnsSettle()) break;
+      if (!networkDns(d1, sizeof(d1), d2, sizeof(d2))) break;
+      ok = lookupBoth(d1, d2, q, sizeof(q), 1);
+    }
+    if (ok) j->why[0] = 0;
     if (!ok && j->allowRebuild && !overLimit()) {
       // A carrier change can leave the data context without traffic. Rebuild it once (no modem restart).
       j->rebuilt = true;
@@ -710,8 +740,13 @@ void jobBody() {
       }
       vTaskDelay(pdMS_TO_TICKS(2000));
       if (networkDns(d1, sizeof(d1), d2, sizeof(d2))) {
-        ok = lookupOne(d1, q, sizeof(q));
-        if (!ok && d2[0] && !overLimit()) ok = lookupOne(d2, q, sizeof(q));
+        ok = lookupBoth(d1, d2, q, sizeof(q), 2);
+        // The new context needs the same settle: wait for registration, then look up once more.
+        for (int r = 0; !ok && lteDnsSettleAgain(r, (uint32_t)(millis() - gT0), j->limitMs); r++) {
+          if (!dnsSettle()) break;
+          if (!networkDns(d1, sizeof(d1), d2, sizeof(d2))) break;
+          ok = lookupBoth(d1, d2, q, sizeof(q), 1);
+        }
       }
     }
     if (!ok) return;
