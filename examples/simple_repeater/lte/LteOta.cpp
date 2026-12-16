@@ -1,4 +1,5 @@
 #include "LteOta.h"
+#include "OtaReport.h"
 
 #if defined(LTE_OTA) && LTE_OTA
 
@@ -1643,6 +1644,8 @@ void lteOtaLoop() {
     case Ph::Clean: pumpClean(); break;
   }
 }
+
+size_t lteOtaReportText(char* out, size_t cap) { return otaReportText(gPhaseWord, gResult, out, cap); }
 
 static bool replyStatus(char* reply) {
   // Widths keep the line inside the 159-char reply. `lte update auto` has the last result.

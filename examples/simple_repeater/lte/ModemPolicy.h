@@ -281,7 +281,7 @@ inline bool lteQcfgIs(const char* resp, const char* key, const char* want) {
   return strcmp(v, w) == 0;
 }
 
-// Check-in HTTP job phases: 0 deferred acks,r 1 status, 2 commands, 3 acks,
+// Check-in HTTP job phases: 0 deferred acks, 1 status, 2 commands, 3 acks,
 // 4 done, 5 enroll. Enroll runs first and is not terminal: a good reply moves
 // to phase 0 in the same session. Only phase 4 ends the job.
 enum { LTE_HTTP_DEFERRED = 0, LTE_HTTP_STATUS = 1, LTE_HTTP_GET = 2, LTE_HTTP_ACKS = 3,

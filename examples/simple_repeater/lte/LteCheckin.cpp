@@ -1976,6 +1976,21 @@ static bool buildStatusJson() {
       gLocReqJson = LocReq::None;
     }
   }
+#if defined(LTE_OTA) && LTE_OTA
+  {
+    // Extra field: last update phase and result, so the portal can end a failed update without a
+    // status read. Left out at idle/none. Dropped if the buffer is tight, like dns_retries.
+    char ot[72];
+    if (lteOtaReportText(ot, sizeof(ot)) > 0) {
+      size_t m0 = u;
+      if (!jbAdd(gJson, sizeof(gJson), &u, ",\"ota\":\"") || !appendEsc(gJson, sizeof(gJson), &u, ot) ||
+          !jbAdd(gJson, sizeof(gJson), &u, "\"") || u + 80 >= sizeof(gJson)) {
+        u = m0;
+        gJson[u] = 0;
+      }
+    }
+  }
+#endif
   // push, then int, then iccid. Each rolls back on its own so a tight buffer
   // keeps the listener field ahead of the ICCID.
   if (gDnsCount) {

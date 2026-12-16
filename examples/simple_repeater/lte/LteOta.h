@@ -38,6 +38,9 @@ void lteOtaAutoStamp(uint32_t nowMs);
 void lteOtaSetAuto(bool on);
 bool lteOtaSetAutoHours(unsigned hours);
 
+// "<phase> | <last result>" for the status check-in "ota" field; length 0 at idle/none (OtaReport.h).
+size_t lteOtaReportText(char* out, size_t cap);
+
 void lteOtaRequestAbort();
 void lteOtaApplyDefaults();
 bool lteOtaLoadKey(const char* key, const char* val);
