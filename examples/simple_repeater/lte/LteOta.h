@@ -25,6 +25,10 @@ bool lteOtaHandleCli(char* command, char* reply, bool remote, bool adminAuth = f
 // or if kind is 3 or 4.
 // The built-in pubkey and the channel manifest URL are used when unset.
 bool lteOtaBegin(int kind);
+// Portal "lte update check|start" received during a check-in waits here.
+// RunDeferred starts it when the check-in is over and the modem is idle.
+bool lteOtaDeferredPending();
+bool lteOtaRunDeferred();
 bool lteOtaAutoEnabled();
 uint16_t lteOtaAutoHours();
 // True when auto is on and the RAM interval has elapsed. Lost on reboot, so

@@ -5172,6 +5172,8 @@ void lteCheckinLoop(mesh::MainBoard& board) {
     lteOtaLoop();
     if (lteOtaBusy()) return;
   }
+  // A portal update check/start that arrived during the last check-in.
+  if (gPhase == Phase::Idle && lteOtaDeferredPending() && lteOtaRunDeferred()) return;
   // Hold only blocks the next command from starting over a UFS session.
   // Expiry does not power the modem off. startPowerOn probes AT first.
   if (gOtaHold && gPhase == Phase::Idle && !lteOtaBusy()) {

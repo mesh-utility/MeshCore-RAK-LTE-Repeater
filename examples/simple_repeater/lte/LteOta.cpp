@@ -252,6 +252,10 @@ static void copyClip(char* dst, size_t cap, const char* src) {
 
 static void setWord(const char* s) { copyClip(gPhaseWord, sizeof(gPhaseWord), s); }
 
+// Portal check/start received inside a check-in: 0 check, 1 start, -1 none.
+// It runs once the check-in has ended and the modem is idle (lteOtaRunDeferred).
+static int8_t gDefer = -1;
+
 static void setResult(const char* s) { copyClip(gResult, sizeof(gResult), s ? s : "none"); }
 
 static bool isWord(const char* cmd, const char* lit) {
@@ -1564,7 +1568,16 @@ void lteOtaLoop() {
 
 static bool replyStatus(char* reply) {
   // Widths keep the line inside the 159-char reply. `lte update auto` has the last result.
+  // After a check, include the signed manifest URL of the latest firmware when it fits.
+  // While a job runs (download, verify, flash) the progress line below is kept.
   char line[220];
+  if (!gBusy && gDefer < 0 && gHaveMan && gMan.url[0] && gVer[0]) {
+    const char* kind = strstr(gResult, "available") ? "available" : (strstr(gResult, "current") ? "current" : nullptr);
+    if (kind) {
+      snprintf(line, sizeof(line), "update: %s %s %s", kind, gVer, gMan.url);
+      if (strlen(line) <= 159) return lteBridgeReply(reply, line);
+    }
+  }
   const char* pub = gOverride ? "override" : "default";
   const char* au = gAutoOn ? "on" : "off";
   if (gHaveMan && gVer[0]) {
@@ -1598,6 +1611,33 @@ static bool needIdle(char* reply) {
   if (gBusy || !w || (strcmp(w, "-") != 0 && strcmp(w, "hold") != 0))
     return lteBridgeReply(reply, "Err - lte busy");
   return false;
+}
+
+static bool gateNow(char* reply);
+
+// A portal command runs inside the check-in session, which owns the modem, so
+// needIdle() would refuse it. Accept a check/start there and run it after the
+// check-in ends. A job that is already running still answers busy.
+static bool deferInCheckin(int8_t kind, char* reply) {
+  if (!lteCheckinWorkerCli()) return false;
+  if (gBusy) return lteBridgeReply(reply, "Err - lte busy");
+  if (gateNow(reply)) return true;
+  if (gDefer < kind) gDefer = kind;  // start wins over check
+  setResult(gDefer == 1 ? "update: start queued after check-in" : "update: check queued after check-in");
+  return lteBridgeReply(reply, gDefer == 1 ? "OK started - read: lte update status" : "OK checking - read: lte update status");
+}
+
+bool lteOtaDeferredPending() { return gDefer >= 0 && !gBusy; }
+
+bool lteOtaRunDeferred() {
+  if (gDefer < 0 || gBusy) return false;
+  int8_t k = gDefer;
+  lteBridgeReleaseIdle();
+  const char* w = lteBridgeBusyWord();
+  if (!w || (strcmp(w, "-") != 0 && strcmp(w, "hold") != 0)) return false;
+  gDefer = -1;
+  Serial.println(k == 1 ? "lte ota: portal start after check-in" : "lte ota: portal check after check-in");
+  return lteOtaBegin(k == 1 ? 1 : 0);
 }
 
 static bool gateNow(char* reply) {
@@ -1991,12 +2031,18 @@ bool lteOtaHandleCli(char* command, char* reply, bool remote, bool adminAuth) {
     return lteBridgeReply(reply, b);
   }
   if (strcmp(rest, "abort") == 0) {
+    if (!gBusy && gDefer >= 0) {
+      gDefer = -1;
+      setResult("update: queued request canceled");
+      return lteBridgeReply(reply, "OK - canceled");
+    }
     if (!gBusy) return lteBridgeReply(reply, "Err - nothing running");
     if (strcmp(gPhaseWord, "flashing") == 0) return lteBridgeReply(reply, "Err - flashing");
     gAbort = true;
     return lteBridgeReply(reply, "OK - aborting");
   }
   if (strcmp(rest, "check") == 0) {
+    if (deferInCheckin(0, reply)) return true;
     if (needIdle(reply)) return true;
     if (gateNow(reply)) return true;
     gPol = Pol::Manual;
@@ -2013,6 +2059,7 @@ bool lteOtaHandleCli(char* command, char* reply, bool remote, bool adminAuth) {
       if (remote && !adminAuth) return lteBridgeReply(reply, "Err - serial only");
       force = true;
     }
+    if (!force && deferInCheckin(1, reply)) return true;
     if (needIdle(reply)) return true;
     if (battNow(reply)) return true;
     if (gateNow(reply)) return true;
