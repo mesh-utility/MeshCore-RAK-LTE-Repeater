@@ -88,3 +88,18 @@ static inline const char* lteMsgResultWord(bool sessionHasResult, const char* la
   if (sessionHasResult) return have ? lastResult : "boot";
   return have ? "ok" : "boot";
 }
+
+// ---- UDP wake listener around a check-in ----
+// The listener socket is lost only when the modem is off or powering up. An AT command in flight
+// (the modem driver is busy, not Ready) does not close it. Treating "busy" as "lost" marked the
+// listener down on every check-in and forced a close/open of UDP 4010 right before DNS and TLS.
+enum : int { LTE_MODEM_DOWN = 0, LTE_MODEM_IDLE = 1, LTE_MODEM_AT = 2 };
+static inline bool ltePushSocketLost(int link) { return link == LTE_MODEM_DOWN; }
+
+// Listener work (close/open) allowed before the check-in HTTPS requests. A kept data context keeps
+// its listener: nothing is closed or opened before DNS/TLS, and a listener that is really down is
+// opened again by the idle loop after the check-in. After a context rebuild in this session the
+// QIDEACT closed it, so it is opened again before the next request.
+static inline bool ltePushWorkBeforeHttp(bool ctxKept, int rebuilds) {
+  return !ctxKept || rebuilds > 0;
+}

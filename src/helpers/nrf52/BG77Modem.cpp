@@ -206,6 +206,9 @@ bool BG77Modem::takeRiWake() {
 
 bool BG77Modem::isOff() const { return _st == St::Off; }
 bool BG77Modem::isReady() const { return _st == St::Ready; }
+bool BG77Modem::isUp() const {
+  return _st == St::Ready || _st == St::WaitAt || _st == St::DrainData || _st == St::Capture;
+}
 
 bool BG77Modem::isBusy() const {
   return _st != St::Off && _st != St::Ready;

@@ -58,6 +58,8 @@ public:
 
   bool isOff() const;
   bool isReady() const;
+  // Powered and through RDY: idle or with an AT command in flight. False while off or powering.
+  bool isUp() const;
   bool isBusy() const;
   bool uartIsOn() const { return _uartOn; }
   bool gotRdy() const { return _readyUrc; }

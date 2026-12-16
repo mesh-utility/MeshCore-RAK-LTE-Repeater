@@ -227,6 +227,13 @@ static uint8_t gPushUrcCfg = 0;
 static uint8_t gPushNeedQird = 0;
 static uint8_t gPushPendingWake = 0;
 static uint8_t gPushCloseFirst = 0;
+// This check-in kept the last good data context (no QIDEACT/QIACT). Its UDP listener is left alone
+// until the HTTPS requests are done (ltePushWorkBeforeHttp).
+static bool gCtxKept = false;
+static int modemLink() {
+  if (gModem.isReady()) return LTE_MODEM_IDLE;
+  return gModem.isUp() ? LTE_MODEM_AT : LTE_MODEM_DOWN;
+}
 static uint8_t gPushYield = 0;
 static int gPushStep = 0;
 static uint32_t gPushRetry = 0;
@@ -1700,6 +1707,8 @@ static void sessionCommon(Goal goal) {
   gGoal = goal;
   gDoEnroll = (goal == Goal::Checkin) && enrollPending() && urlUsable();
   gSessionT0 = millis();
+  gCtxKept = false;
+  gPushSessTries = 0;
   gHaveRf = false;
   gReg = -1;
   gOp[0] = 0;
@@ -2598,8 +2607,12 @@ static void enrollFromReply(const char* buf) {
 // A context rebuild in this session (TLS retry, or registration lost) closed
 // the UDP listener. Open it again before the next request so the status and
 // command replies report what the repeater idles with. Capped per session.
+// Never on a kept context without a rebuild (see ltePushWorkBeforeHttp).
 static bool pushReopenInHttp() {
   if ((uint32_t)(millis() - gSessionT0) > kSessionMs - 60000UL) return false;
+  // Kept context, no rebuild: leave UDP 4010 as it is. A listener that is really down is opened
+  // by the idle loop (servicePush) after the check-in, not right before DNS/TLS.
+  if (!ltePushWorkBeforeHttp(gCtxKept, gPdpRebuilds)) return false;
   int registered = (gReg < 0 || gReg == 1 || gReg == 5) ? 1 : 0;
   int plan = pushSessionPlan(gPushOn, gPushUp, gPushCloseFirst, registered, gPushSessTries);
   if (plan == PUSH_PLAN_NONE) return false;
@@ -3435,6 +3448,7 @@ static void onCheckin(BG77Modem::Status st) {
     bool apnSame = gCtxApn[0] && strcmp(gCtxApn, gSessApn) == 0;
     if (lteCtxReuseOk(active, gReg, lastOk, apnSame)) {
       Serial.println("lte pdp: context active, kept");
+      gCtxKept = true;
       gPdpSub = 0;
       gStep = 7;  // skip QIDEACT, QICSGP and QIACT. The push listener keeps its state.
       return;
@@ -3475,7 +3489,9 @@ static void onCheckin(BG77Modem::Status st) {
     // already up. The QIDEACT at step 5 closed it, and its "closed" URC may
     // have marked the id half open: that is closed first (step 10), not left
     // for the idle re-arm, so the status reports the listener as it idles.
-    if (pushSessionPlan(gPushOn, gPushUp, gPushCloseFirst, 1, gPushSessTries) == PUSH_PLAN_NONE) {
+    // A kept context keeps its listener: no close/open before DNS and TLS (ltePushWorkBeforeHttp).
+    if (!ltePushWorkBeforeHttp(gCtxKept, 0) ||
+        pushSessionPlan(gPushOn, gPushUp, gPushCloseFirst, 1, gPushSessTries) == PUSH_PLAN_NONE) {
       gStep = 100;
       gTlsSaw = false;
     }
@@ -3583,7 +3599,7 @@ static void startPushStep() {
     return;
   }
   if (!gModem.isReady()) {
-    gPushUp = 0;
+    if (ltePushSocketLost(modemLink())) gPushUp = 0;
     pushToIdle();
     return;
   }
@@ -3738,7 +3754,7 @@ static void onPush(BG77Modem::Status st) {
 
 static void servicePush(uint32_t now) {
   if (gPhase != Phase::Idle || !gModem.isReady()) {
-    if (!gModem.isReady()) gPushUp = 0;
+    if (ltePushSocketLost(modemLink())) gPushUp = 0;
     return;
   }
 #if defined(LTE_OTA) && LTE_OTA
@@ -5230,7 +5246,8 @@ void lteCheckinLoop(mesh::MainBoard& board) {
     crumbPrintAll();
   }
   // A reboot or power cycle drops the UDP socket. Re-arm once the modem is Ready.
-  if (!gModem.isReady()) gPushUp = 0;
+  // An AT command in flight (driver busy) is not a power cycle: the socket stays up.
+  if (ltePushSocketLost(modemLink())) gPushUp = 0;
 #if defined(LTE_OTA) && LTE_OTA
   lteOtaNoteBoard(&board);
   if (lteOtaBusy()) {

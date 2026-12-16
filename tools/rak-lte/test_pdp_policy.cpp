@@ -1,4 +1,5 @@
-// Host test for PdpPolicy.h (DNS settle, context reuse, failed-update follow-up, status message word).
+// Host test for PdpPolicy.h (DNS settle, context reuse, failed-update follow-up, status message word,
+// UDP listener left alone on a kept context).
 #include <stdio.h>
 #include <string.h>
 
@@ -69,6 +70,34 @@ int main() {
   CHECK(strcmp(lteMsgResultWord(false, nullptr), "boot") == 0);
   CHECK(strcmp(lteMsgResultWord(true, "sim failure"), "sim failure") == 0);
   CHECK(strcmp(lteMsgResultWord(true, ""), "boot") == 0);
+
+  // UDP 4010 listener: an AT command in flight does not drop the socket; off/powering does.
+  CHECK(ltePushSocketLost(LTE_MODEM_DOWN));
+  CHECK(!ltePushSocketLost(LTE_MODEM_IDLE));
+  CHECK(!ltePushSocketLost(LTE_MODEM_AT));
+  // No listener close/open before the check-in HTTPS requests on a kept context.
+  CHECK(!ltePushWorkBeforeHttp(true, 0));
+  CHECK(ltePushWorkBeforeHttp(true, 1));    // the TLS-retry rebuild closed it: reopen
+  CHECK(ltePushWorkBeforeHttp(false, 0));   // fresh context: open before the status post
+  CHECK(ltePushWorkBeforeHttp(false, 1));
+
+  // Bench sequence from c69962f7 (17:42:52 / 17:44:48): the listener was up after the last
+  // check-in, the next check-in kept the context and sent AT commands (driver busy). The listener
+  // must still be up at the first request, so nothing is closed or opened before DNS/TLS.
+  {
+    int up = 1;
+    const int seq[] = {LTE_MODEM_AT, LTE_MODEM_IDLE, LTE_MODEM_AT, LTE_MODEM_AT, LTE_MODEM_IDLE};
+    for (int i = 0; i < 5; i++) if (ltePushSocketLost(seq[i])) up = 0;
+    CHECK(up == 1);
+    bool kept = true;
+    int rebuilds = 0;
+    bool reopen = ltePushWorkBeforeHttp(kept, rebuilds) && !up;
+    CHECK(!reopen);
+    // A modem power cycle does drop it; the idle loop re-arms after the check-in.
+    if (ltePushSocketLost(LTE_MODEM_DOWN)) up = 0;
+    CHECK(up == 0);
+    CHECK(!ltePushWorkBeforeHttp(kept, rebuilds));
+  }
 
   if (fails) return 1;
   printf("ok pdp policy\n");
