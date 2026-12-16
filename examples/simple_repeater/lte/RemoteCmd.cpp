@@ -92,7 +92,7 @@ static const char* afterKey(const char* s, const char* key) {
 // Read-only and harmless commands, exact text.
 static const char* const kCliExact[] = {
     "ver", "board", "clock", "neighbors", "stats-core", "stats-radio", "stats-packets",
-    "advert", "advert.zerohop", "clear stats", "sensors", "i2c scan", "i2c sensors", "sensor list",
+    "advert", "advert.zerohop", "clear stats", "sensors", "sensors read", "i2c scan", "i2c sensors", "sensor list",
     "discover.neighbors", "powersaving", "lte status", "lte ver", "lte last", "lte help",
     "lte checkin", "lte update check", "lte update start", "lte update status", "lte update abort",
     "lte update clear", "lte ufs ls", "get lte", nullptr};

@@ -20,6 +20,14 @@ static const char* kTok = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ1234567";
 
 int main() {
   expect("update check", remoteCmdAllowed("cli lte update check"));
+  expect("sensors read", remoteCmdAllowed("cli sensors read"));
+  expect("sensors still", remoteCmdAllowed("cli sensors"));
+  expect("sensors read trailing space refused", !remoteCmdAllowed("cli sensors read "));
+  expect("sensors read upper refused", !remoteCmdAllowed("cli sensors READ"));
+  expect("sensors read extra word refused", !remoteCmdAllowed("cli sensors read all"));
+  expect("sensors set refused", !remoteCmdAllowed("cli sensors set x 1"));
+  expect("sensor set refused", !remoteCmdAllowed("cli sensor set gps 0"));
+  expect("sensors readx refused", !remoteCmdAllowed("cli sensors readx"));
   expect("update start", remoteCmdAllowed("cli lte update start"));
   expect("lte status", remoteCmdAllowed("cli lte status"));
   expect("update status", remoteCmdAllowed("cli lte update status"));

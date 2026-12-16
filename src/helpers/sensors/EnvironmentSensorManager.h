@@ -42,6 +42,8 @@ public:
   // Diagnostics for the "i2c scan" / "i2c sensors" CLI. Both write one line into out.
   void formatI2CScan(char* out, size_t cap);
   void formatActiveSensors(char* out, size_t cap);
+  // Name of the active sensor that querySensors() gave this LPP channel, or null.
+  const char* getChannelSensorName(uint8_t channel) const;
   bool querySensors(uint8_t requester_permissions, CayenneLPP& telemetry) override;
   #if ENV_INCLUDE_GPS || defined(ENV_INCLUDE_BME680_BSEC)
   void loop() override;

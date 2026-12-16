@@ -1,6 +1,7 @@
 #include "MyMesh.h"
 #ifdef LTE_CHECKIN
 #include "lte/LteCheckin.h"
+#include "lte/SensorRead.h"
 #endif
 #include <algorithm>
 #include <helpers/sensors/LPPDataHelpers.h>
@@ -1472,6 +1473,18 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
     sensors.formatI2CScan(reply, 150);
   } else if (strcmp(command, "i2c sensors") == 0 || strcmp(command, "sensors") == 0) {
     sensors.formatActiveSensors(reply, 150);
+  } else if (strcmp(command, "sensors read") == 0) {
+    // Read-only. Same query as the mesh telemetry request, environment only: no GPS
+    // permission is passed, so no position. It touches I2C sensors and nothing else;
+    // the modem is not woken and no LTE session starts.
+    telemetry.reset();
+    sensors.querySensors(TELEM_PERM_ENVIRONMENT, telemetry);
+    float mcu = board.getMCUTemperature();
+    sensorReadFormat(telemetry.getBuffer(), telemetry.getSize(),
+                     [](void* ctx, uint8_t ch) -> const char* {
+                       return ((EnvironmentSensorManager*)ctx)->getChannelSensorName(ch);
+                     },
+                     &sensors, !isnan(mcu), mcu, reply, 160);
 #endif
   } else if (memcmp(command, "discover.neighbors", 18) == 0) {
     const char* sub = command + 18;

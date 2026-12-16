@@ -52,6 +52,12 @@ if ! $CXX -o "$TD/remote" "$HERE/test_remote_cmd.cpp" \
 fi
 "$TD/remote" || fail=1
 
+if ! $CXX -o "$TD/sensorread" "$HERE/test_sensorread.cpp"; then
+  say "FAIL compile sensorread"
+  exit 1
+fi
+"$TD/sensorread" || fail=1
+
 if ! $CXX -o "$TD/loc" "$HERE/test_loc.cpp"; then
   say "FAIL compile loc"
   exit 1
