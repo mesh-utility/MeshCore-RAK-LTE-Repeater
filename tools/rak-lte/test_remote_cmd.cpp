@@ -97,7 +97,80 @@ int main() {
   expect("mode refused", !remoteCmdAllowed("cli set lte.mode off"));
   expect("poweroff refused", !remoteCmdAllowed("poweroff") && !remoteCmdAllowed("shutdown"));
   expect("cli reboot refused", !remoteCmdAllowed("cli reboot"));
-  expect("non lte cli", !remoteCmdAllowed("cli advert") && !remoteCmdAllowed("cli set name foo"));
+  // Portal repeater CLI.
+  expect("cli advert", remoteCmdAllowed("cli advert"));
+  expect("cli set name", remoteCmdAllowed("cli set name foo") && remoteCmdAllowed("cli set name Bench Repeater"));
+  expect("cli read-only", remoteCmdAllowed("cli ver") && remoteCmdAllowed("cli neighbors") &&
+                              remoteCmdAllowed("cli stats-core") && remoteCmdAllowed("cli clock") &&
+                              remoteCmdAllowed("cli lte ver") && remoteCmdAllowed("cli lte last 5") &&
+                              remoteCmdAllowed("cli lte update abort") && remoteCmdAllowed("cli lte ufs ls"));
+  expect("cli get safe", remoteCmdAllowed("cli get radio") && remoteCmdAllowed("cli get tx") &&
+                             remoteCmdAllowed("cli get lte.ota.channel") && remoteCmdAllowed("cli get lte.apn"));
+  expect("cli get secret refused", !remoteCmdAllowed("cli get prv.key") && !remoteCmdAllowed("cli get guest.password") &&
+                                       !remoteCmdAllowed("cli get ro.password") && !remoteCmdAllowed("cli get bridge.secret") &&
+                                       !remoteCmdAllowed("cli get lte.token") && !remoteCmdAllowed("cli get lte.enroll") &&
+                                       !remoteCmdAllowed("cli get acl"));
+  expect("cli get position refused", !remoteCmdAllowed("cli get lat") && !remoteCmdAllowed("cli get lon") &&
+                                         !remoteCmdAllowed("cli get lte.gps.last"));
+  expect("cli set tuning", remoteCmdAllowed("cli set tx 22") && remoteCmdAllowed("cli set radio 910.525,62.5,7,5") &&
+                               remoteCmdAllowed("cli set repeat on") && remoteCmdAllowed("cli set lte.interval 86400") &&
+                               remoteCmdAllowed("cli set lte.clock.auto on"));
+  expect("cli set refused", !remoteCmdAllowed("cli set prv.key 00") && !remoteCmdAllowed("cli set guest.password x") &&
+                                !remoteCmdAllowed("cli password x") && !remoteCmdAllowed("cli set lat 1.0") &&
+                                !remoteCmdAllowed("cli set lte.apn hologram") && !remoteCmdAllowed("cli set lte.interval 59") &&
+                                !remoteCmdAllowed("cli set tx 22;reboot") && !remoteCmdAllowed("cli set allow.read.only on") &&
+                                !remoteCmdAllowed("cli set advert.loc share") && !remoteCmdAllowed("cli set bridge.secret x"));
+  expect("cli dangerous refused", !remoteCmdAllowed("cli erase") && !remoteCmdAllowed("cli start ota") &&
+                                      !remoteCmdAllowed("cli poweroff") && !remoteCmdAllowed("cli shutdown") &&
+                                      !remoteCmdAllowed("cli clkreboot") && !remoteCmdAllowed("cli lte abort") &&
+                                      !remoteCmdAllowed("cli lte test") && !remoteCmdAllowed("cli lte gps") &&
+                                      !remoteCmdAllowed("cli lte ufs rm a.bin") && !remoteCmdAllowed("cli lte ufs put a 10") &&
+                                      !remoteCmdAllowed("cli log erase") && !remoteCmdAllowed("cli setperm 00 3") &&
+                                      !remoteCmdAllowed("cli gps setloc") && !remoteCmdAllowed("cli powersaving on"));
+  // Modem AT through the firmware.
+  expect("at query", remoteCmdAllowed("cli lte at AT+CSQ") && remoteCmdAllowed("cli lte at AT+CEREG?") &&
+                         remoteCmdAllowed("cli lte at ATI") && remoteCmdAllowed("cli lte at at+cops?") &&
+                         remoteCmdAllowed("cli lte at AT+CFUN?") && remoteCmdAllowed("cli lte at AT+CFUN=?") &&
+                         remoteCmdAllowed("cli lte at AT+QNWINFO") && remoteCmdAllowed("cli lte at AT+QCFG=\"band\"") &&
+                         remoteCmdAllowed("cli lte at AT+QENG=\"servingcell\"") &&
+                         remoteCmdAllowed("cli lte at AT+QPING=1,\"8.8.8.8\""));
+  expect("at bang", remoteCmdAllowed("cli lte at! 30 AT+COPS=?") && remoteCmdAllowed("cli lte at! 60 AT+QCSQ") &&
+                        !remoteCmdAllowed("cli lte at! 61 AT+CSQ") && !remoteCmdAllowed("cli lte at! 0 AT+CSQ") &&
+                        !remoteCmdAllowed("cli lte at! AT+CSQ"));
+  expect("at power/reset refused", !remoteCmdAllowed("cli lte at AT+CFUN=0") && !remoteCmdAllowed("cli lte at AT+CFUN=1,1") &&
+                                       !remoteCmdAllowed("cli lte at AT+QPOWD") && !remoteCmdAllowed("cli lte at AT+QPOWD=1") &&
+                                       !remoteCmdAllowed("cli lte at ATZ") && !remoteCmdAllowed("cli lte at AT&F") &&
+                                       !remoteCmdAllowed("cli lte at AT&W") && !remoteCmdAllowed("cli lte at AT+QSCLK=1"));
+  expect("at erase refused", !remoteCmdAllowed("cli lte at AT+QFDEL=\"*\"") && !remoteCmdAllowed("cli lte at AT+QPRTPARA=3") &&
+                                 !remoteCmdAllowed("cli lte at AT+QFOTADL=\"http://x\"") &&
+                                 !remoteCmdAllowed("cli lte at AT+QFLST?"));
+  expect("at config writes refused", !remoteCmdAllowed("cli lte at AT+CGDCONT=1,\"IP\",\"x\"") &&
+                                         !remoteCmdAllowed("cli lte at AT+QICSGP=1,1,\"x\"") &&
+                                         !remoteCmdAllowed("cli lte at AT+QSSLCFG=\"seclevel\",1,0") &&
+                                         !remoteCmdAllowed("cli lte at AT+QCFG=\"band\",0,0,0") &&
+                                         !remoteCmdAllowed("cli lte at AT+COPS=2") && !remoteCmdAllowed("cli lte at AT+CGATT=0") &&
+                                         !remoteCmdAllowed("cli lte at AT+QIDEACT=1") && !remoteCmdAllowed("cli lte at AT+IPR=9600") &&
+                                         !remoteCmdAllowed("cli lte at ATE0") && !remoteCmdAllowed("cli lte at AT+CPIN=1234") &&
+                                         !remoteCmdAllowed("cli lte at AT+CPSMS=1") && !remoteCmdAllowed("cli lte at AT+CLCK=\"SC\",1,\"1234\""));
+  expect("at secret/position refused", !remoteCmdAllowed("cli lte at AT+QCCID") && !remoteCmdAllowed("cli lte at AT+CCID") &&
+                                           !remoteCmdAllowed("cli lte at AT+QGPSLOC=2") && !remoteCmdAllowed("cli lte at AT+QGPS?"));
+  expect("at chained refused", !remoteCmdAllowed("cli lte at AT+CSQ;+CFUN=0") && !remoteCmdAllowed("cli lte at CSQ") &&
+                                   !remoteCmdAllowed("cli lte at  AT+CSQ") && !remoteCmdAllowed("cli lte at"));
+  {
+    char t1[96];
+    snprintf(t1, sizeof(t1), "lat=40.123456 lon=-76.654321 v=4.01 ip 10.1.2.3");
+    remoteRedact(t1, sizeof(t1));
+    expect("redact coords", strcmp(t1, "lat=[pos] lon=[pos] v=4.01 ip 10.1.2.3") == 0);
+    snprintf(t1, sizeof(t1), "+QCCID: 8901260123456789012");
+    remoteRedact(t1, sizeof(t1));
+    expect("redact iccid", strcmp(t1, "+QCCID: ..9012") == 0);
+    snprintf(t1, sizeof(t1), "+QGPSLOC: 4007.4074N,07639.2593W");
+    remoteRedact(t1, sizeof(t1));
+    expect("redact ddmm", strstr(t1, "4007") == nullptr && strstr(t1, "07639") == nullptr);
+    snprintf(t1, sizeof(t1), "+CSQ: 18,99 OK");
+    remoteRedact(t1, sizeof(t1));
+    expect("redact keeps plain", strcmp(t1, "+CSQ: 18,99 OK") == 0);
+  }
   expect("update local", !remoteCmdAllowed("cli lte update local"));
   expect("update force", !remoteCmdAllowed("cli lte update start force") && !remoteCmdAllowed("cli lte update force"));
   expect("empty", !remoteCmdAllowed("") && !remoteCmdAllowed(nullptr));

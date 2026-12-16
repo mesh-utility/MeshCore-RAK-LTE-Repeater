@@ -335,27 +335,28 @@ Admin text over the mesh, and a dashboard `cli` job, both get a single-line repl
 | `get lte.enroll` | `set` or `(none)`. The key is never in the reply |
 | `set lte.url` | `Err - lte.url is fixed in firmware` from USB serial, mesh admin, and a dashboard job. `get lte.url` returns the built-in origin |
 
-### Dashboard command allowlist
+### Dashboard command allowlist (portal repeater CLI)
 
-Commands fetched by check-in (`?src=checkin`) are matched exactly, before the case-insensitive dispatcher. A mismatch, including a trailing space, a different case, an extra space, or a newline inside the command, is acked with an empty output and error `Err - not allowed remotely`.
+Commands fetched by check-in are matched exactly, before the case-insensitive dispatcher. A mismatch, including a trailing space, a different case, a double space, or a newline inside the command, is acked with an empty output and error `Err - not allowed remotely`.
 
-| Allowed text | Notes |
+The portal wakes the repeater on demand through the SIM webhook (a content-free UDP message to `lte.push.port`, 4010). The wake starts a check-in at once; that session fetches `GET /api/dev/<id>/commands` over HTTPS, runs each command and posts its reply on the command ack in the same session. There is no command polling and no SMS.
+
+Top level: `reboot`, `locate` / `gps` / `loc`, `checkin_interval <60..604800>`.
+
+`cli <command>` (the portal repeater CLI), see `remoteCliAllowed`:
+
+| Group | Allowed |
 | --- | --- |
-| `cli lte update check` | |
-| `cli lte update start` | not `force`, not `local` |
-| `cli lte status` | |
-| `cli lte update status` | |
-| `cli get lte` | short line, no secrets |
-| `cli set lte.ota.auto on` / `off` | |
-| `cli set lte.ota.check <1..720>` | 1..3 digits. `0` and `721` refused. `060` is 60 |
-| `cli set lte.gps on` / `off` | |
-| `cli set lte.gps.interval <0..168>` | 1..3 digits. `169` refused |
-| `cli set lte.gps.mesh off` / `coarse` | |
-| `checkin_interval <60..604800>` | one space, 2..6 digits |
-| `reboot` | |
-| `locate`, `gps`, `loc` | exact. `Locate` and ` locate` refused |
+| Read-only | `ver`, `board`, `clock`, `neighbors`, `stats-core`, `stats-radio`, `stats-packets`, `sensors`, `sensor list`, `sensor get <name>`, `i2c scan`, `i2c sensors`, `powersaving`, `lte status`, `lte ver`, `lte last [1..20]`, `lte help [1..3]`, `get lte`, `lte ufs ls` |
+| Actions | `advert`, `advert.zerohop`, `discover.neighbors`, `clear stats`, `time <epoch>`, `lte checkin` |
+| Updates | `lte update check`, `lte update start` (signed releases only; not `force`, not `local`), `lte update status`, `lte update abort`, `lte update clear` |
+| get | mesh and LTE settings without secrets or position (not `prv.key`, `guest.password`, `ro.password`, `bridge.secret`, `lat`, `lon`, `acl`, `lte.url`, `lte.ota.url`, `lte.token`, `lte.enroll`, `lte.gps.last`, `lte.push*`) |
+| set | `name`, `owner.info`, `tx`, `af`, `radio`, `freq`, `repeat`, `rxdelay`, `txdelay`, `direct.txdelay`, `advert.interval`, `flood.advert.interval`, `flood.max*`, `extra.sf`, `multi.acks`, `path.hash.mode`, `dutycycle`, `cad`, `int.thresh`, `agc.reset.interval`, `radio.rxgain`, `lte.ota.auto`, `lte.ota.check`, `lte.ota.auto.hours`, `lte.ota.minv`, `lte.gps*` (not `lte.gps.last`), `lte.interval`, `lte.minv`, `lte.clock.auto`, `lte.timeout`, `lte.idle` |
+| Modem | `lte at <AT>`, `lte at! <1..60> <AT>`: queries (`?`, `=?`), `AT`, `ATI`, `AT+CSQ`, `AT+QCSQ`, `AT+QNWINFO`, `AT+QSPN`, `AT+CGMR`, `AT+CGSN`, `AT+CIMI`, `AT+CEER`, `AT+QLTS`, `AT+CGPADDR`, `AT+QPING=...`, `AT+QIDNSGIP=...`, `AT+QENG="servingcell"|"neighbourcell"`, `AT+QCFG="<name>"` (read). Up to 2 per wake. They run inside the check-in session after the commands GET, while the TLS socket is closed, and the reply (redacted) goes back on that session's ack. |
 
-Refused from the dashboard, including when typed as `cli set ...`: `lte.url`, `lte.ota.url`, `lte.ota.pubkey`, `lte.ota.channel`, `lte.tls`, `lte.enroll`, `lte.simdet` / `lte simdet`, `lte.id`, `lte.token` (no remote token rotation), `lte.loc`, `lte.mode`, `lte.push` / `lte.push.port`, `poweroff` / `shutdown`, any non-lte `cli` command, `lte update local`, `lte update start force`, and anything else. `lte.ota.auto` and `lte.ota.check` stay settable. USB serial can still set the refused keys (mesh admin can too, except `lte.tls`, which is serial only). `set lte.url` is refused on every path: `Err - lte.url is fixed in firmware`.
+Refused: `lte off`, `lte modem reset`, `lte abort`, `lte unenroll`, `lte simdet`, `lte test`, `lte gps`, `erase`, `start ota`, `poweroff`, `shutdown`, `clkreboot`, `password`, `setperm`, `get acl`, `log`, `region`, `gps setloc`, `neighbor.remove`, `tempradio`, `powersaving on/off`, `clock sync`, `lte update local`, `lte update start force`, `lte ufs put/rm`, `cli reboot`, setting `lte.url`, `lte.ota.url`, `lte.ota.pubkey`, `lte.ota.channel`, `lte.tls`, `lte.token`, `lte.enroll`, `lte.id`, `lte.apn`, `lte.mode`, `lte.loc`, `lte.simdet`, `lte.push`, `lte.push.port`, `lat`, `lon`, `advert.loc`, `allow.read.only`, `adc.multiplier`, `bridge.*`, passwords, `prv.key`. Refused AT: `AT+CFUN=` (any set), `AT+QPOWD`, `ATZ`, `AT&F`, `AT&W`, `ATE`/`ATV`/`ATQ`, `AT+IPR`/`IFC`, `AT+QSCLK`, PSM/eDRX writes, `AT+QF*` file commands, `AT+QPRTPARA`, FOTA, `AT+CPIN=`/`CLCK`/`CPWD`, `AT+COPS=`/`CGATT=`/`CGACT=`/`CGDCONT=`/`QICSGP=`/`QIACT=`/`QIDEACT`/`QIOPEN`/`QICLOSE`/`QISEND`, `AT+QSSLCFG=`, `AT+QCFG` writes, `AT+CMEE=`, ICCID reads (`CCID`), GNSS/position, chained commands (`;`).
+
+Replies to the portal pass `remoteRedact`: a decimal with 4 or more fraction digits (coordinates, ddmm.mmmm) becomes `[pos]` and a run of 15 or more digits keeps only its last 4.
 
 The allowlist is `remoteCmdAllowed` in `examples/simple_repeater/lte/RemoteCmd.cpp`. Setters also refuse a dashboard job on their own (`gWorkerCli` or `remote && !adminAuth`), so a command that skipped the allowlist still cannot change the URL, the enroll key, the SIM-detect pref, the location policy, the device id, the mode, or the OTA URL, channel, or public key.
 

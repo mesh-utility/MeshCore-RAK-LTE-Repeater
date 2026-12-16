@@ -166,7 +166,9 @@ enum class HSub : uint8_t {
   PdpAtt,
   PdpAttWait,
   PdpAttSet,
-  PdpAttSetWait
+  PdpAttSetWait,
+  UserAt,      // portal "lte at": send the queued AT between the commands GET and the acks
+  UserAtWait
 };
 
 static Adafruit_LittleFS* gFs = nullptr;
@@ -404,7 +406,7 @@ static bool gHttpOk = false;
 struct Pend {
   char id[24];
   char cmd[80];
-  char output[160];
+  char output[200];
 };
 static Pend gPend[kMaxPending];
 static int gPendN = 0;
@@ -412,11 +414,26 @@ static int gPendN = 0;
 struct Ack {
   char id[24];
   char cmd[80];
-  char output[120];
+  char output[200];
   char error[40];
 };
 static Ack gAcks[kMaxAcks];
 static int gAckN = 0;
+
+// Portal "cli lte at ..." commands from this check-in's GET. They run in the same
+// session, after the GET and before the acks, while the TLS socket is closed, and
+// their modem reply goes back on the ack. No later check-in is needed.
+static const int kMaxUserAt = 2;
+struct UserAt {
+  char id[24];
+  char cmd[80];
+  char at[AT_USER_MAX + 1];
+  uint16_t len;
+  uint32_t ms;
+};
+static UserAt gUserAt[kMaxUserAt];
+static int gUserAtN = 0;
+static int gUserAtIdx = 0;
 
 // After the clock check: numeric +CME error codes (the SIM-failure handling reads them).
 // There is no modem SSL or HTTP setup: TLS runs on the nRF52 (TlsSock.cpp).
@@ -1425,7 +1442,7 @@ static void savePending() {
   File f = gFs->open(kPendPath, FILE_O_WRITE);
   if (!f) return;
   for (int i = 0; i < gPendN; i++) {
-    char line[280];
+    char line[330];
     for (char* p = gPend[i].output; *p; p++) {
       if (*p == '\t' || *p == '\r' || *p == '\n') *p = ' ';
     }
@@ -1460,7 +1477,7 @@ static void loadPending() {
   if (!gFs || !gFs->exists(kPendPath)) return;
   File f = gFs->open(kPendPath, FILE_O_READ);
   if (!f) return;
-  static char buf[700];
+  static char buf[1100];
   size_t n = 0;
   while (f.available() && n + 1 < sizeof(buf)) buf[n++] = (char)f.read();
   f.close();
@@ -2118,6 +2135,8 @@ static void queueCli(const char* id, const char* text) {
   gWorkerCli = true;
   if (gExec) gExec(cmd, reply);
   gWorkerCli = false;
+  // Portal replies never carry an exact position or a full ICCID.
+  remoteRedact(reply, sizeof(reply));
   Pend& p = gPend[gPendN++];
   copyClip(p.id, sizeof(p.id), id);
   copyClip(p.cmd, sizeof(p.cmd), text);
@@ -2125,6 +2144,84 @@ static void queueCli(const char* id, const char* text) {
   savePending();
   // Same-session ack. Phase 3 posts it; a later check-in must not send it twice.
   addAck(id, text, reply, nullptr);
+}
+
+// Portal "lte at <cmd>" / "lte at! <sec> <cmd>". remoteCmdAllowed() already checked the AT text.
+static void queueUserAt(const char* id, const char* rest) {
+  AtUser u;
+  int sec = -1;
+  AtCliKind kind = atParseCli(rest, &sec, &u);
+  if (kind == AT_CLI_NONE || !u.ok) {
+    addAck(id, rest, "", "Err - lte at <cmd>");
+    return;
+  }
+  if (kind == AT_CLI_BANG && (sec < 1 || sec > REMOTE_AT_MAX_SEC)) {
+    addAck(id, rest, "", "Err - lte at! 1..60 s");
+    return;
+  }
+  if (gUserAtN >= kMaxUserAt) {
+    addAck(id, rest, "", "Err - 2 AT per check-in");
+    return;
+  }
+  UserAt& q = gUserAt[gUserAtN++];
+  copyClip(q.id, sizeof(q.id), id);
+  copyClip(q.cmd, sizeof(q.cmd), rest);
+  memcpy(q.at, u.text, u.len);
+  q.at[u.len] = 0;
+  q.len = u.len;
+  uint32_t ms = (kind == AT_CLI_BANG) ? (uint32_t)sec * 1000UL : gAtTimeoutMs;
+  if (ms > (uint32_t)REMOTE_AT_MAX_SEC * 1000UL) ms = (uint32_t)REMOTE_AT_MAX_SEC * 1000UL;
+  if (ms < 1000UL) ms = 1000UL;
+  q.ms = ms;
+}
+
+static void userAtAck(const UserAt& q, const char* output, const char* error) {
+  char out[200];
+  copyClip(out, sizeof(out), output ? output : "");
+  if (textHasExactPos(out)) copyClip(out, sizeof(out), "(position is serial only)");
+  remoteRedact(out, sizeof(out));
+  char clean[200];
+  sanitizeInto(clean, sizeof(clean), out);
+  addAck(q.id, q.cmd, clean, error);
+  if (gPendN < kMaxPending) {
+    Pend& p = gPend[gPendN++];
+    copyClip(p.id, sizeof(p.id), q.id);
+    copyClip(p.cmd, sizeof(p.cmd), q.cmd);
+    copyClip(p.output, sizeof(p.output), error && error[0] ? error : clean);
+    savePending();
+  }
+}
+
+// Called from prepHttp at the start of the ack phase. True when an AT was sent
+// (the session waits in UserAtWait), false when none is left.
+static bool startUserAt() {
+  while (gUserAtIdx < gUserAtN) {
+    UserAt& q = gUserAt[gUserAtIdx];
+    Serial.println("lte portal at: sending");
+    if (issueN(q.at, q.len, q.ms)) {
+      gHsub = HSub::UserAtWait;
+      return true;
+    }
+    gUserAtIdx++;
+    userAtAck(q, "", "Err - AT send failed");
+  }
+  return false;
+}
+
+static void finishUserAt(BG77Modem::Status st) {
+  gAwait = false;
+  gHsub = HSub::Prep;
+  if (gUserAtIdx >= gUserAtN) return;
+  UserAt& q = gUserAt[gUserAtIdx++];
+  char out[200];
+  respSummary(gModem.response(), out, sizeof(out), true);
+  const char* err = nullptr;
+  if (st == BG77Modem::Status::Timeout) err = "AT timeout";
+  else if (st != BG77Modem::Status::Ok) err = "AT error";
+  if (!out[0] && !err) copyClip(out, sizeof(out), "OK");
+  Serial.print("lte portal at: ");
+  Serial.println(err ? err : "done");
+  userAtAck(q, out, err);
 }
 
 static void handleWorkerCmd(const char* id, const char* command) {
@@ -2163,6 +2260,7 @@ static void handleWorkerCmd(const char* id, const char* command) {
   } else if (prefixLower(cmd, "cli ", &rest) || prefixLower(cmd, "cli\t", &rest)) {
     while (*rest == ' ') rest++;
     if (*rest == 0) addAck(id, "cli", "", "empty");
+    else if (strncmp(rest, "lte at ", 7) == 0 || strncmp(rest, "lte at! ", 8) == 0) queueUserAt(id, rest);
     else queueCli(id, rest);
   } else {
     addAck(id, cmd, "", "ignored");
@@ -2171,6 +2269,8 @@ static void handleWorkerCmd(const char* id, const char* command) {
 
 static void parseCommandBody(const char* buf) {
   gAckN = 0;
+  gUserAtN = 0;
+  gUserAtIdx = 0;
   LteCmdLine lines[kMaxAcks];
   int n = lteParseCommandLines(buf, lines, kMaxAcks);
   for (int i = 0; i < n; i++) handleWorkerCmd(lines[i].id, lines[i].text);
@@ -2345,6 +2445,7 @@ static bool prepHttp() {
     isGet = true;
     snprintf(path, sizeof(path), "/api/dev/%s/commands?src=checkin", gSessId);
   } else if (gHttpPhase == 3) {
+    if (gHttpIndex == 0 && startUserAt()) return true;
     if (gHttpIndex >= gAckN) {
       gHttpPhase = 4;
       return true;
@@ -2469,6 +2570,10 @@ static void enrollFromReply(const char* buf) {
 }
 
 static void httpOnResult(BG77Modem::Status st) {
+  if (gHsub == HSub::UserAtWait) {
+    finishUserAt(st);
+    return;
+  }
   // CME 13/14 after the session has started ends it. Credentials stay.
   {
     SimCpinParse p = simParseCpin(gModem.response());
@@ -3024,6 +3129,8 @@ static void enterHttpPhase() {
   gHttpIndex = 0;
   gHttpOk = false;
   gAckN = 0;
+  gUserAtN = 0;
+  gUserAtIdx = 0;
   gHsub = HSub::Prep;
   gAwait = false;
   gHops = 0;
