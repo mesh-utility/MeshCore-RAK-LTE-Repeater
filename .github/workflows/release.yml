@@ -129,3 +129,89 @@ jobs:
               --title "Beta channel" --notes "Rolling beta OTA channel. Holds only rak-lte.manifest, which points at the newest beta image."
           fi
           gh release upload beta dist-release/rak-lte.manifest --repo "${GITHUB_REPOSITORY}" --clobber
+      - name: Announce to Discord
+        continue-on-error: true
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_LTE_REPEATER_RELEASE_WEBHOOK }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +x
+          python3 <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          import urllib.error
+          import urllib.request
+
+          webhook = (os.environ.get("DISCORD_WEBHOOK") or "").strip()
+          if not webhook:
+              print("Discord announcement skipped: webhook secret is empty")
+              sys.exit(0)
+
+          tag = os.environ.get("GITHUB_REF_NAME") or ""
+          if tag == "beta":
+              print("Discord announcement skipped: rolling tag beta")
+              sys.exit(0)
+
+          repo = os.environ.get("GITHUB_REPOSITORY") or ""
+          try:
+              raw = subprocess.check_output(
+                  [
+                      "gh",
+                      "release",
+                      "view",
+                      tag,
+                      "--repo",
+                      repo,
+                      "--json",
+                      "name,body,isDraft",
+                  ],
+                  text=True,
+              )
+          except subprocess.CalledProcessError:
+              print("Discord announcement skipped: could not read GitHub release")
+              sys.exit(0)
+
+          rel = json.loads(raw)
+          if rel.get("isDraft"):
+              print("Discord announcement skipped: release is a draft")
+              sys.exit(0)
+
+          notes = rel.get("body") or ""
+          if len(notes) > 1500:
+              notes = notes[:1500].rstrip() + "…"
+
+          payload = {
+              "username": "LTE Rptr Release",
+              "allowed_mentions": {"parse": []},
+              "embeds": [
+                  {
+                      "title": rel.get("name") or "",
+                      "url": f"https://github.com/{repo}/releases/tag/{tag}",
+                      "description": notes,
+                  }
+              ],
+          }
+          data = json.dumps(payload).encode("utf-8")
+          req = urllib.request.Request(
+              webhook,
+              data=data,
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  status = resp.getcode()
+          except urllib.error.HTTPError as e:
+              print(f"Discord announcement failed: HTTP status {e.code}")
+              sys.exit(0)
+          except Exception:
+              print("Discord announcement failed: Discord unavailable")
+              sys.exit(0)
+
+          if 200 <= status < 300:
+              print("Discord announcement posted")
+          else:
+              print(f"Discord announcement failed: HTTP status {status}")
+          PY
