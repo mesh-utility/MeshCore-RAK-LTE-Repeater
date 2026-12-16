@@ -168,7 +168,11 @@ enum class HSub : uint8_t {
   PdpAttSet,
   PdpAttSetWait,
   UserAt,      // portal "lte at": send the queued AT between the commands GET and the acks
-  UserAtWait
+  UserAtWait,
+  PushClose,   // reopen the UDP listener after this session dropped the data context
+  PushCloseWait,
+  PushOpen,
+  PushOpenWait
 };
 
 static Adafruit_LittleFS* gFs = nullptr;
@@ -225,6 +229,7 @@ static uint8_t gPushCloseFirst = 0;
 static uint8_t gPushYield = 0;
 static int gPushStep = 0;
 static uint32_t gPushRetry = 0;
+static uint8_t gPushSessTries = 0;  // listener opens tried in this check-in (PUSH_SESSION_TRIES max)
 static PushLimit gPushLim;
 
 static bool gLoggedToken = false;
@@ -2569,9 +2574,55 @@ static void enrollFromReply(const char* buf) {
   gHops = 0;
 }
 
+// A context rebuild in this session (TLS retry, or registration lost) closed
+// the UDP listener. Open it again before the next request so the status and
+// command replies report what the repeater idles with. Capped per session.
+static bool pushReopenInHttp() {
+  if ((uint32_t)(millis() - gSessionT0) > kSessionMs - 60000UL) return false;
+  int registered = (gReg < 0 || gReg == 1 || gReg == 5) ? 1 : 0;
+  int plan = pushSessionPlan(gPushOn, gPushUp, gPushCloseFirst, registered, gPushSessTries);
+  if (plan == PUSH_PLAN_NONE) return false;
+  Serial.println("lte push: reopening listener after context rebuild");
+  gHsub = (plan == PUSH_PLAN_CLOSE_OPEN) ? HSub::PushClose : HSub::PushOpen;
+  gAwait = false;
+  return true;
+}
+
 static void httpOnResult(BG77Modem::Status st) {
   if (gHsub == HSub::UserAtWait) {
     finishUserAt(st);
+    return;
+  }
+  if (gHsub == HSub::PushCloseWait) {
+    // ERROR just means nothing was open on the id.
+    gPushUp = 0;
+    gPushCloseFirst = 0;
+    gHsub = HSub::PushOpen;
+    gAwait = false;
+    return;
+  }
+  if (gHsub == HSub::PushOpenWait) {
+    gPushSessTries++;
+    PushUrcScan sc;
+    pushUrcInit(&sc);
+    pushScanUrc(gModem.response(), PUSH_CONN_ID, &sc);
+    PushDecide d;
+    pushDecide(&sc, &d);
+    if (d.up) {
+      gPushUp = 1;
+      gPushCloseFirst = 0;
+      gPushRetry = 0;
+      Serial.print("lte push: listening udp ");
+      Serial.println((unsigned)gPushPort);
+    } else {
+      gPushUp = 0;
+      gPushCloseFirst = 1;
+      gPushRetry = millis() + 30000UL;
+      Serial.println("lte push: listener did not open");
+    }
+    gAwait = false;
+    gPrepHold = true;
+    gHsub = HSub::Prep;
     return;
   }
   // CME 13/14 after the session has started ends it. Credentials stay.
@@ -3137,6 +3188,7 @@ static void enterHttpPhase() {
   gUseAbs = false;
   gTlsSaw = false;
   gPdpRebuilds = 0;
+  gPushSessTries = 0;
   gPdpActTry = 0;
   gDnsCount = 0;
   gRegChecked = false;
@@ -3207,7 +3259,14 @@ static void startCheckinStep() {
   else if (gStep == 8) issue("AT+QCCID", 5000);
   else if (gStep == 9) issue("AT+QURCCFG=\"urcport\",\"uart1\"", 5000);
   else if (gStep == 10) {
+    // Close a half-open listener id before the open. ERROR (nothing open) is fine.
+    if (pushCloseCmd(gCmd, sizeof(gCmd)) < 0 || !issue(gCmd, 10000)) {
+      gStep = 11;
+      startCheckinStep();
+    }
+  } else if (gStep == 11) {
     if (pushOpenCmd(gCmd, sizeof(gCmd), gPushPort) < 0 || !issueUrc(gCmd, 15000, "+QIOPEN:")) {
+      gPushSessTries++;
       gPushUp = 0;
       gPushCloseFirst = 1;
       gPushRetry = millis() + 30000UL;
@@ -3221,9 +3280,17 @@ static void startCheckinStep() {
 static void onCheckin(BG77Modem::Status st) {
   // Listener open is best-effort. A miss must not fail the check-in.
   // The status JSON is built later, so a socket that opens here is reported up.
-  if (gStep == 9 || gStep == 10) {
-    if (gStep == 9) gPushUrcCfg = 1;
-    if (gStep == 10) {
+  // 9 = URC port, 10 = close a half-open id (result ignored), 11 = open.
+  if (gStep == 9 || gStep == 10 || gStep == 11) {
+    if (gStep == 9) {
+      gPushUrcCfg = 1;
+      gStep = (pushSessionPlan(gPushOn, gPushUp, gPushCloseFirst, 1, gPushSessTries) == PUSH_PLAN_CLOSE_OPEN) ? 10 : 11;
+    } else if (gStep == 10) {
+      gPushUp = 0;
+      gPushCloseFirst = 0;
+      gStep = 11;
+    } else {
+      gPushSessTries++;
       PushUrcScan sc;
       pushUrcInit(&sc);
       pushScanUrc(gModem.response(), PUSH_CONN_ID, &sc);
@@ -3235,13 +3302,20 @@ static void onCheckin(BG77Modem::Status st) {
         gPushRetry = 0;
         Serial.print("lte push: listening udp ");
         Serial.println((unsigned)gPushPort);
+        gStep = 100;
       } else {
         gPushUp = 0;
         gPushCloseFirst = 1;
-        gPushRetry = millis() + 30000UL;
+        if (pushSessionPlan(gPushOn, 0, 1, 1, gPushSessTries) != PUSH_PLAN_NONE) {
+          Serial.println("lte push: open failed, close and open again");
+          gStep = 10;
+        } else {
+          Serial.println("lte push: listener did not open");
+          gPushRetry = millis() + 30000UL;
+          gStep = 100;
+        }
       }
     }
-    gStep = (gStep == 9) ? 10 : 100;
     if (gStep == 100) gTlsSaw = false;
     gAtTries = 0;
     return;
@@ -3333,8 +3407,10 @@ static void onCheckin(BG77Modem::Status st) {
   gStep++;
   if (gStep == 9) {
     // Open the UDP listener before TLS and the status POST when it is not
-    // already up. A half-open id is left for the idle re-arm (close, then open).
-    if (!(gPushOn && !gPushUp && !gPushCloseFirst)) {
+    // already up. The QIDEACT at step 5 closed it, and its "closed" URC may
+    // have marked the id half open: that is closed first (step 10), not left
+    // for the idle re-arm, so the status reports the listener as it idles.
+    if (pushSessionPlan(gPushOn, gPushUp, gPushCloseFirst, 1, gPushSessTries) == PUSH_PLAN_NONE) {
       gStep = 100;
       gTlsSaw = false;
     }
@@ -3502,7 +3578,8 @@ static void notePushListening() {
   Serial.print("lte push: listening udp ");
   Serial.println((unsigned)gPushPort);
   // No follow-up check-in here: it started a second session right after every finished one,
-  // success or failure. The next regular check-in reports the listener.
+  // success or failure. Check-ins open the listener again before they report it
+  // (steps 10-11, Push* in the HTTP phase), so the next report matches this state.
 }
 
 static void onPush(BG77Modem::Status st) {
@@ -4798,6 +4875,7 @@ static void pump(mesh::MainBoard& board) {
           gHsub = HSub::DnsPause;
           return;
         }
+        if (pushReopenInHttp()) return;
         if (!prepHttp() && gPhase == Phase::Http) {
           failSession("http build");
         }
@@ -4808,7 +4886,23 @@ static void pump(mesh::MainBoard& board) {
       } else if (gHsub == HSub::PdpAttSet) {
         gHsub = issue("AT+CGATT=1", 60000) ? HSub::PdpAttSetWait : HSub::PdpDeact;
       } else if (gHsub == HSub::PdpDeact) {
+        // QIDEACT closes the UDP listener with the context. It is opened again
+        // (Push* below) before the next request, so the status stays truthful.
+        gPushUp = 0;
+        gPushCloseFirst = 0;
         gHsub = issue("AT+QIDEACT=1", 40000) ? HSub::PdpDeactWait : HSub::PdpAct;
+      } else if (gHsub == HSub::PushClose) {
+        gHsub = (pushCloseCmd(gCmd, sizeof(gCmd)) >= 0 && issue(gCmd, 10000)) ? HSub::PushCloseWait : HSub::PushOpen;
+      } else if (gHsub == HSub::PushOpen) {
+        if (pushOpenCmd(gCmd, sizeof(gCmd), gPushPort) >= 0 && issueUrc(gCmd, 15000, "+QIOPEN:")) {
+          gHsub = HSub::PushOpenWait;
+        } else {
+          gPushSessTries++;
+          gPushUp = 0;
+          gPushCloseFirst = 1;
+          gPushRetry = millis() + 30000UL;
+          gHsub = HSub::Prep;
+        }
       } else if (gHsub == HSub::PdpAct) {
         gHsub = issue("AT+QIACT=1", 60000) ? HSub::PdpActWait : HSub::PdpQ;
       } else if (gHsub == HSub::PdpQ) {

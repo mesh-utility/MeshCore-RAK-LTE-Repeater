@@ -149,6 +149,12 @@ int pushCeregStat(const char* text, int* stat) {
   return found;
 }
 
+int pushSessionPlan(int on, int up, int closeFirst, int registered, int tries) {
+  if (!on || up || !registered) return PUSH_PLAN_NONE;
+  if (tries < 0 || tries >= PUSH_SESSION_TRIES) return PUSH_PLAN_NONE;
+  return closeFirst ? PUSH_PLAN_CLOSE_OPEN : PUSH_PLAN_OPEN;
+}
+
 int pushOpenCmd(char* dst, size_t cap, unsigned port) {
   if (!dst || cap < 8) return -1;
   if (port < PUSH_PORT_MIN || port > PUSH_PORT_MAX) port = PUSH_PORT_DEFAULT;

@@ -112,6 +112,31 @@ int main() {
   expect("recv cap", pushRecvDataLen("+QIURC: \"recv\",11,9000") == 1500);
   expect("not recv", pushRecvDataLen("+QIURC: \"closed\",11") == -1);
 
+  // Check-in listener plan: report what the repeater idles with.
+  expect("plan: push off does nothing", pushSessionPlan(0, 0, 0, 1, 0) == PUSH_PLAN_NONE);
+  expect("plan: already up does nothing", pushSessionPlan(1, 1, 0, 1, 0) == PUSH_PLAN_NONE);
+  expect("plan: down after own QIDEACT opens", pushSessionPlan(1, 0, 0, 1, 0) == PUSH_PLAN_OPEN);
+  expect("plan: stale closed URC closes then opens", pushSessionPlan(1, 0, 1, 1, 0) == PUSH_PLAN_CLOSE_OPEN);
+  expect("plan: one retry after a failed open", pushSessionPlan(1, 0, 1, 1, 1) == PUSH_PLAN_CLOSE_OPEN);
+  expect("plan: stops after the session cap", pushSessionPlan(1, 0, 1, 1, PUSH_SESSION_TRIES) == PUSH_PLAN_NONE);
+  expect("plan: not registered does nothing", pushSessionPlan(1, 0, 0, 0, 0) == PUSH_PLAN_NONE);
+  expect("plan: bad tries does nothing", pushSessionPlan(1, 0, 0, 1, -1) == PUSH_PLAN_NONE);
+  {
+    // A failed open is still reported off; a good one up.
+    char f[24];
+    pushScanUrc("+QIOPEN: 11,563\n", PUSH_CONN_ID, &sc);
+    pushDecide(&sc, &d);
+    expect("failed open is not up", d.up == 0 && d.reopen == 1);
+    expect("failed open reports off", pushStatusField(f, sizeof(f), d.up, 4010) == 3 && std::strcmp(f, "off") == 0);
+    pushScanUrc("OK\r\n\r\n+QIOPEN: 11,0\r\n", PUSH_CONN_ID, &sc);
+    pushDecide(&sc, &d);
+    expect("good open is up", d.up == 1 && d.reopen == 0);
+    expect("good open reports up", pushStatusField(f, sizeof(f), d.up, 4010) > 0 && std::strcmp(f, "udp:4010,up") == 0);
+    pushScanUrc("+QIOPEN: 6,0\n", PUSH_CONN_ID, &sc);
+    pushDecide(&sc, &d);
+    expect("tls tcp open is not the listener", d.up == 0);
+  }
+
   if (gFail) {
     std::printf("FAIL test_push_wake %d\n", gFail);
     return 1;
