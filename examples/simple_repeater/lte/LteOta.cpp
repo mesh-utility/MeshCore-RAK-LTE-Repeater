@@ -4,6 +4,7 @@
 
 #include "HttpRedirect.h"
 #include "OtaFlasher.h"
+#include "OtaStaleOpen.h"
 #include "OtaManifest.h"
 #include "TlsSock.h"
 #include "LteCheckin.h"
@@ -443,6 +444,40 @@ static bool qfopenHandle(const char* buf, int* h) {
   return true;
 }
 
+// Beta.3 rolling fix. A modem that stayed powered after the last flash can still hold
+// UFS:ota.bin open (AT+QFOPEN? -> +QFOPEN: "ota.bin",1,2). A later delete or write-open of
+// it then fails ("update: err ufs open"). Before the image is deleted or opened we list the
+// open files and AT+QFCLOSE every handle of the image file only. A failed list or close is
+// ignored; the update continues. The modem is never reset or powered off for this.
+static int gStaleH[4];
+static int gStaleN = 0;
+static int gStaleI = 0;
+
+static bool staleList() {
+  gStaleN = 0;
+  gStaleI = 0;
+  return issue("AT+QFOPEN?", 5000);
+}
+
+static void staleParse(BG77Modem::Status st, const char* file) {
+  gStaleN = 0;
+  gStaleI = 0;
+  if (st != BG77Modem::Status::Ok) return;
+  gStaleN = otaStaleOpenHandles(httpStageBuf(), file, gStaleH, 4);
+}
+
+// True when an AT+QFCLOSE was issued (gWait set). False when none are left or it did not start.
+static bool staleCloseNext() {
+  if (gStaleI >= gStaleN) return false;
+  char c[24];
+  snprintf(c, sizeof(c), "AT+QFCLOSE=%d", gStaleH[gStaleI++]);
+  if (!issue(c, 5000)) {
+    gStaleI = gStaleN;
+    return false;
+  }
+  return true;
+}
+
 static bool parseManifest(const char* text, char* err, size_t errCap) {
   const char* why = nullptr;
   gVer[0] = 0;
@@ -627,6 +662,12 @@ static void pumpDel() {
   BG77Modem::Status st;
   if (gWait) {
     if (!take(&st)) return;
+    if (gStep == 0) {  // AT+QFOPEN? answered (or failed: nothing to close)
+      staleParse(st, "ota.bin");
+      gStep = 1;
+      return;
+    }
+    if (gStep == 1) return;  // one AT+QFCLOSE done; the next pass closes the next or deletes
     gPendingDelete = false;
     gPh = Ph::Net;
     gStep = 0;
@@ -634,6 +675,15 @@ static void pumpDel() {
     gNetAux = 0;
     gQini = -1;
     return;
+  }
+  // Beta.3 rolling fix: close a handle the modem still holds on the image before deleting it.
+  if (gStep == 0) {
+    if (!staleList()) gStep = 1;
+    return;
+  }
+  if (gStep == 1) {
+    if (staleCloseNext()) return;
+    gStep = 2;
   }
   // Left from the previous successful flash. Not deleted on `lte update local`.
   if (!issue("AT+QFDEL=\"UFS:ota.bin\"", 8000)) fail("qfdel");
@@ -1025,7 +1075,7 @@ static void pumpDl() {
     if (j.status <= 0) {
       if (gOtaTlsTry < 1) {
         gOtaTlsTry++;
-        gStep = 1;
+        gStep = 0;  // beta.3 rolling fix: the retry closes a leftover handle and deletes again
         gWaitUntil = millis() + 3000UL;
         return;
       }
@@ -1051,7 +1101,13 @@ static void pumpDl() {
   if (!gWait) gWaitUntil = 0;
   if (gWait) {
     if (!take(&st)) return;
-    if (gStep == 0) {
+    if (gStep == 0) {  // AT+QFOPEN? answered (or failed: nothing to close)
+      staleParse(st, gFile);
+      gStep = 2;
+      return;
+    }
+    if (gStep == 2) return;  // one AT+QFCLOSE done; the next pass closes the next or deletes
+    if (gStep == 4) {        // delete answered (result ignored, as before)
       gStep = 1;
       return;
     }
@@ -1070,7 +1126,15 @@ static void pumpDl() {
     }
     return;
   }
+  // Beta.3 rolling fix: close leftover handles of the image file, then delete it. Every
+  // image download starts here, retries included.
   if (gStep == 0) {
+    if (!staleList()) gStep = 2;
+    return;
+  }
+  if (gStep == 2) {
+    if (staleCloseNext()) return;
+    gStep = 4;
     snprintf(gCmd, sizeof(gCmd), "AT+QFDEL=\"UFS:%s\"", gFile);
     if (!issue(gCmd, 8000)) fail("qfdel");
     return;
