@@ -133,6 +133,17 @@ int main() {
     expect("dns parse none", n == 0 && a[0] == 0 && b[0] == 0);
   }
 
+  // QCFG read-back: write only when the saved value differs (a write with effect 1 searches the network).
+  expect("qcfg scanseq same", lteQcfgIs("\r\n+QCFG: \"nwscanseq\",0203\r\n\r\nOK\r\n", "nwscanseq", "0203"));
+  expect("qcfg scanseq 3-rat same", lteQcfgIs("+QCFG: \"nwscanseq\",020300\r\nOK", "nwscanseq", "0203"));
+  expect("qcfg scanseq differs", !lteQcfgIs("+QCFG: \"nwscanseq\",0302\r\nOK", "nwscanseq", "0203"));
+  expect("qcfg scanseq auto differs", !lteQcfgIs("+QCFG: \"nwscanseq\",00\r\nOK", "nwscanseq", "0203"));
+  expect("qcfg iotop same", lteQcfgIs("+QCFG: \"iotopmode\",0\r\nOK", "iotopmode", "0"));
+  expect("qcfg iotop differs", !lteQcfgIs("+QCFG: \"iotopmode\",2\r\nOK", "iotopmode", "0"));
+  expect("qcfg error", !lteQcfgIs("ERROR", "iotopmode", "0"));
+  expect("qcfg other key", !lteQcfgIs("+QCFG: \"band\",0,0\r\nOK", "iotopmode", "0"));
+  expect("qcfg null", !lteQcfgIs(nullptr, "iotopmode", "0"));
+
   // Enroll phase is not terminal (beta.1 bug: phase 5 >= 4 ended the job before the enroll POST).
   expect("http enroll first", lteHttpFirstPhase(1) == LTE_HTTP_ENROLL);
   expect("http no enroll first", lteHttpFirstPhase(0) == LTE_HTTP_DEFERRED);

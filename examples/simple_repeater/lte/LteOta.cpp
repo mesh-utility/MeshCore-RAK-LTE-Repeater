@@ -10,6 +10,7 @@
 #include "LteCheckin.h"
 #include "LteCliTable.h"
 #include "SimDetect.h"
+#include "ModemPolicy.h"
 
 #ifndef FW_OTA_SEQ
 #define FW_OTA_SEQ 0
@@ -689,15 +690,20 @@ static void pumpDel() {
   if (!issue("AT+QFDEL=\"UFS:ota.bin\"", 8000)) fail("qfdel");
 }
 
+static uint8_t gNetQcfg = 0;  // steps 2/3: 0 query, 1 write
+
 static bool issueNet() {
   const uint32_t t = 8000;
   const char* apn = lteBridgeApn();
   if (!apn) apn = "";
   switch (gStep) {
-    case 0: return issue("AT+CFUN=1", 15000);
+    case 0:
+      gNetQcfg = 0;
+      return issue("AT+CFUN=1", 15000);
     case 1: return issue("AT+CPIN?", 5000);
-    case 2: return issue("AT+QCFG=\"nwscanseq\",0203,1", t);
-    case 3: return issue("AT+QCFG=\"iotopmode\",0,1", t);
+    // Read first; write (effect 1 = network search now) only when the saved value differs.
+    case 2: return issue(gNetQcfg ? "AT+QCFG=\"nwscanseq\",0203,1" : "AT+QCFG=\"nwscanseq\"", t);
+    case 3: return issue(gNetQcfg ? "AT+QCFG=\"iotopmode\",0,1" : "AT+QCFG=\"iotopmode\"", t);
     case 4: return issue("AT+CPSMS=0", t);
     case 5: return issue("AT+CEREG?", 5000);
     case 6: return issue("AT+CEDRXS=0", 5000);
@@ -759,6 +765,13 @@ static void pumpNet() {
         return;
       }
       if (otaGateStop(act)) return;
+    } else if ((gStep == 2 || gStep == 3) && gNetQcfg == 0) {
+      bool same = (st == BG77Modem::Status::Ok) &&
+                  lteQcfgIs(httpStageBuf(), gStep == 2 ? "nwscanseq" : "iotopmode", gStep == 2 ? "0203" : "0");
+      if (!same) {
+        gNetQcfg = 1;  // write it this once
+        return;
+      }
     } else if (gStep == 5) {
       int reg = (st == BG77Modem::Status::Ok) ? ceregStat(httpStageBuf()) : -1;
       if (reg == 1 || reg == 5) {
@@ -794,6 +807,7 @@ static void pumpNet() {
         return;
       }
     }
+    if (gStep == 2 || gStep == 3) gNetQcfg = 0;  // next setting starts with its read
     gStep++;
     return;
   }

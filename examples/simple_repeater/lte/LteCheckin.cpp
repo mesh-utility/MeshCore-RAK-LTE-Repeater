@@ -3057,18 +3057,23 @@ static void onSimSub(BG77Modem::Status st) {
 }
 
 static uint8_t gGnssSub = 0;
+static uint8_t gQcfgSub = 0;  // steps 4/5: 0 query, 1 write (only when the saved value differs)
 
 static void startBringupStep() {
   const uint32_t t = 8000;
   switch (gStep) {
-    case 0: issue("AT", 2000); break;
+    case 0:
+      gQcfgSub = 0;
+      issue("AT", 2000);
+      break;
     case 1: issue("ATE0", 3000); break;
     case 2: issue("AT+CFUN=1", 15000); break;
     case 3:
       if (!issueSimCmd()) failSession("bringup at");
       break;
-    case 4: issue("AT+QCFG=\"nwscanseq\",0203,1", t); break;
-    case 5: issue("AT+QCFG=\"iotopmode\",0,1", t); break;
+    // Read first; write (effect 1 = network search now) only when the saved value differs.
+    case 4: issue(gQcfgSub ? "AT+QCFG=\"nwscanseq\",0203,1" : "AT+QCFG=\"nwscanseq\"", t); break;
+    case 5: issue(gQcfgSub ? "AT+QCFG=\"iotopmode\",0,1" : "AT+QCFG=\"iotopmode\"", t); break;
     case 6:
       // GNSS left running (a GPS run cut short by a reset) or with priority 0 blocks
       // LTE completely (no service, csq 99). Stop it and give LTE the radio first.
@@ -3100,6 +3105,18 @@ static void onBringup(BG77Modem::Status st) {
     failSession("no AT");
     return;
   }
+  if ((gStep == 4 || gStep == 5) && gQcfgSub == 0) {
+    bool same = (st == BG77Modem::Status::Ok) &&
+                lteQcfgIs(gModem.response(), gStep == 4 ? "nwscanseq" : "iotopmode", gStep == 4 ? "0203" : "0");
+    if (!same) {
+      gQcfgSub = 1;  // write it this once
+      return;
+    }
+    gStep++;
+    gAtTries = 0;
+    return;
+  }
+  if (gStep == 4 || gStep == 5) gQcfgSub = 0;
   if (gStep == 7) {
     if (st == BG77Modem::Status::Ok) {
       int reg = ceregStat(gModem.response());

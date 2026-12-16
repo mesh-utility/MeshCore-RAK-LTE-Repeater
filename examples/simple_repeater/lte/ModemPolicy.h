@@ -252,7 +252,36 @@ inline int lteParseContRdpDns(const char* resp, char* d1, size_t c1, char* d2, s
   return found;
 }
 
-// Check-in HTTP job phases: 0 deferred acks, 1 status, 2 commands, 3 acks,
+// "+QCFG: \"<key>\",<value>" from a QCFG query. True when value equals want. Trailing "00"
+// pairs are ignored (a 3-RAT reply 020300 is the same order as 0203). Anything else
+// (ERROR, missing line) is false, and the caller then writes the setting.
+// Why: writing nwscanseq or iotopmode with <effect>=1 applies it at once, which makes the
+// BG77 search the network again. On the Hologram SIM that moved the repeater to another
+// carrier at the start of every check-in and OTA job, and the first DNS lookups on the
+// fresh bearer went unanswered. The values are saved by the modem, so write only on a change.
+inline bool lteQcfgIs(const char* resp, const char* key, const char* want) {
+  if (!resp || !key || !want) return false;
+  char pat[32];
+  int pn = snprintf(pat, sizeof(pat), "+QCFG: \"%s\",", key);
+  if (pn <= 0 || (size_t)pn >= sizeof(pat)) return false;
+  const char* p = strstr(resp, pat);
+  if (!p) return false;
+  p += pn;
+  while (*p == ' ' || *p == '"') p++;
+  char v[16];
+  size_t n = 0;
+  while (*p && *p != '\r' && *p != '\n' && *p != ',' && *p != '"' && *p != ' ' && n + 1 < sizeof(v)) v[n++] = *p++;
+  v[n] = 0;
+  char w[16];
+  size_t wn = strlen(want);
+  if (n == 0 || wn == 0 || wn >= sizeof(w)) return false;
+  memcpy(w, want, wn + 1);
+  while (n > 2 && (n % 2) == 0 && v[n - 1] == '0' && v[n - 2] == '0') v[n -= 2] = 0;
+  while (wn > 2 && (wn % 2) == 0 && w[wn - 1] == '0' && w[wn - 2] == '0') w[wn -= 2] = 0;
+  return strcmp(v, w) == 0;
+}
+
+// Check-in HTTP job phases: 0 deferred acks,r 1 status, 2 commands, 3 acks,
 // 4 done, 5 enroll. Enroll runs first and is not terminal: a good reply moves
 // to phase 0 in the same session. Only phase 4 ends the job.
 enum { LTE_HTTP_DEFERRED = 0, LTE_HTTP_STATUS = 1, LTE_HTTP_GET = 2, LTE_HTTP_ACKS = 3,
