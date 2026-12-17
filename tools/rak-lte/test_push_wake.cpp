@@ -122,6 +122,21 @@ int main() {
   expect("plan: not registered does nothing", pushSessionPlan(1, 0, 0, 0, 0) == PUSH_PLAN_NONE);
   expect("plan: bad tries does nothing", pushSessionPlan(1, 0, 0, 1, -1) == PUSH_PLAN_NONE);
   {
+    // Check-in start rebuilds the context (QIDEACT closes UDP 4010): the check-in marks the listener
+    // down and opens it again before the first request, with or without a stale closed URC. After a
+    // mid-session rebuild (TLS retry) it is the same: down, open once, up, then nothing more.
+    int up = 1, closeFirst = 0, tries = 0;
+    up = 0;
+    closeFirst = 0;  // startPdpRebuild / check-in step 5
+    expect("rebuild: listener reopened before request", pushSessionPlan(1, up, closeFirst, 1, tries) == PUSH_PLAN_OPEN);
+    up = 1; tries++;  // QIOPEN ok
+    expect("rebuild: listener up, nothing more", pushSessionPlan(1, up, closeFirst, 1, tries) == PUSH_PLAN_NONE);
+    up = 0; closeFirst = 0;  // second rebuild in the session
+    expect("rebuild 2: reopened again", pushSessionPlan(1, up, closeFirst, 1, tries) == PUSH_PLAN_OPEN);
+    up = 0; closeFirst = 1; tries = PUSH_SESSION_TRIES;  // opens keep failing: capped, reported off
+    expect("rebuild: open cap holds", pushSessionPlan(1, up, closeFirst, 1, tries) == PUSH_PLAN_NONE);
+  }
+  {
     // A failed open is still reported off; a good one up.
     char f[24];
     pushScanUrc("+QIOPEN: 11,563\n", PUSH_CONN_ID, &sc);

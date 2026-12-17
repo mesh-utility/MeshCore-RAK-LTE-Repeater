@@ -1,5 +1,5 @@
-// Host test for PdpPolicy.h (DNS settle, context reuse, failed-update follow-up, status message word,
-// UDP listener left alone on a kept context).
+// Host test for PdpPolicy.h (DNS settle, check-in context rebuild vs update-job reuse, first DNS cap,
+// failed-update follow-up, status message word, UDP listener socket loss).
 #include <stdio.h>
 #include <string.h>
 
@@ -35,26 +35,13 @@ int main() {
   CHECK(!lteDnsSettleAgain(0, 90000 - 17000, 90000));
   CHECK(lteDnsSettleAgain(0, 90000 - 18000, 90000));
 
-  // Context reuse needs every condition.
-  CHECK(lteCtxReuseOk(true, 5, true, true, true, 11000));
-  CHECK(lteCtxReuseOk(true, 1, true, true, true, LTE_CTX_KEEP_MS));
-  CHECK(!lteCtxReuseOk(false, 5, true, true, true, 1000));
-  CHECK(!lteCtxReuseOk(true, 2, true, true, true, 1000));
-  CHECK(!lteCtxReuseOk(true, -1, true, true, true, 1000));
-  CHECK(!lteCtxReuseOk(true, 5, false, true, true, 1000));
-  CHECK(!lteCtxReuseOk(true, 5, true, false, true, 1000));
-  CHECK(!lteCtxReuseOk(true, 5, true, true, false, 1000));             // operator changed: rebuild
-  CHECK(!lteCtxReuseOk(true, 5, true, true, true, LTE_CTX_KEEP_MS + 1)); // idle too long: rebuild
-  CHECK(!lteCtxReuseOk(true, 5, true, true, true, 0xFFFFFFFFu));      // no good check-in yet
-  // Bench 2026-12-16 18:10 / 18:12: same APN, registered, last check-in ok, but ~3-4 min idle
-  // and the operator changed (Verizon -> AT&T -> Verizon): both rebuild up front now.
-  CHECK(!lteCtxReuseOk(true, 5, true, true, lteOpSame("AT&T", "Verizon Wireless"), 170000));
-  CHECK(!lteCtxReuseOk(true, 5, true, true, lteOpSame("Verizon Wireless", "Verizon Wireless"), 160000 + 60000));
-  CHECK(lteOpSame("T-Mobile", "T-Mobile"));
-  CHECK(!lteOpSame("T-Mobile", "AT&T"));
-  CHECK(!lteOpSame("", ""));
-  CHECK(!lteOpSame(nullptr, "AT&T"));
-  CHECK(!lteOpSame("AT&T", ""));
+  // Check-in start never reuses a context from an earlier session (it goes stale on roaming SIMs
+  // and stalls the first DNS lookup 49-62 s). Bench 2026-12-16/17: kept at 11 s worked, 1.5-4 min idle
+  // never did, and a rebuild costs ~2 s. The update job still reuses right after a good check-in.
+  CHECK(!lteCheckinStartReusesCtx());
+  CHECK(lteOtaCtxFresh(true, 1000, 1000 + 11000));       // update job right after a good check-in: reuse
+  CHECK(!lteOtaCtxFresh(true, 1000, 1000 + 4 * 60000));  // idle 4 min: not fresh
+  CHECK(!lteOtaCtxFresh(false, 1000, 2000));             // last check-in failed: not fresh
 
   // Update job reuse window (millis wrap safe).
   CHECK(lteOtaCtxFresh(true, 1000, 2000));
@@ -87,28 +74,16 @@ int main() {
   CHECK(ltePushSocketLost(LTE_MODEM_DOWN));
   CHECK(!ltePushSocketLost(LTE_MODEM_IDLE));
   CHECK(!ltePushSocketLost(LTE_MODEM_AT));
-  // No listener close/open before the check-in HTTPS requests on a kept context.
-  CHECK(!ltePushWorkBeforeHttp(true, 0));
-  CHECK(ltePushWorkBeforeHttp(true, 1));    // the TLS-retry rebuild closed it: reopen
-  CHECK(ltePushWorkBeforeHttp(false, 0));   // fresh context: open before the status post
-  CHECK(ltePushWorkBeforeHttp(false, 1));
-
-  // Bench sequence from c69962f7 (17:42:52 / 17:44:48): the listener was up after the last
-  // check-in, the next check-in kept the context and sent AT commands (driver busy). The listener
-  // must still be up at the first request, so nothing is closed or opened before DNS/TLS.
+  // The AT-in-flight bench sequence from c69962f7: the socket is not lost by busy/idle, only by a
+  // modem power-down. A check-in now rebuilds the context at its start, so the listener (which lived
+  // on the old context) is marked down there and opened again before the first request.
   {
     int up = 1;
     const int seq[] = {LTE_MODEM_AT, LTE_MODEM_IDLE, LTE_MODEM_AT, LTE_MODEM_AT, LTE_MODEM_IDLE};
     for (int i = 0; i < 5; i++) if (ltePushSocketLost(seq[i])) up = 0;
     CHECK(up == 1);
-    bool kept = true;
-    int rebuilds = 0;
-    bool reopen = ltePushWorkBeforeHttp(kept, rebuilds) && !up;
-    CHECK(!reopen);
-    // A modem power cycle does drop it; the idle loop re-arms after the check-in.
     if (ltePushSocketLost(LTE_MODEM_DOWN)) up = 0;
     CHECK(up == 0);
-    CHECK(!ltePushWorkBeforeHttp(kept, rebuilds));
   }
 
   // DNS miss: registered means a dead bearer (rebuild now), searching means settle first.
@@ -135,6 +110,47 @@ int main() {
     if (lteRebuildAllowed(rb, 60000, 180000)) rb++;
     CHECK(rb == 2);
     CHECK(!lteRebuildAllowed(rb, 80000, 180000));
+  }
+
+  // First DNS attempt cap: 15 s in all, both network servers, never 49-62 s.
+  CHECK(LTE_DNS_FIRST_CAP_MS == 15000UL);
+  CHECK(lteDnsLeftMs(1000, 1000, 15000) == 15000);
+  CHECK(lteDnsLeftMs(1000, 1000 + 14999, 15000) == 1);
+  CHECK(lteDnsLeftMs(1000, 1000 + 15000, 15000) == 0);
+  CHECK(lteDnsLeftMs(1000, 1000 + 60000, 15000) == 0);                 // a 60 s stall is cut at 15 s
+  CHECK(lteDnsLeftMs(0xFFFFFF00u, 0x100u, 15000) == 15000 - 0x200);    // millis wrap
+  CHECK(lteDnsServerShareMs(15000, 2) == 7500);
+  CHECK(lteDnsServerShareMs(15000, 1) == 15000);
+  CHECK(lteDnsServerShareMs(15000, 0) == 15000);
+  CHECK(lteDnsStepMs(20000, 7500) == 7500);   // QIOPEN 20 s is cut to the share
+  CHECK(lteDnsStepMs(30000, 15000) == 15000);
+  CHECK(lteDnsStepMs(4000, 9000) == 4000);
+  CHECK(lteDnsStepMs(20000, 300) == LTE_DNS_MIN_STEP_MS);
+  CHECK(lteDnsStepMs(20000, 0) == 0);
+  {
+    // Worst case: server 1 hangs its whole share, server 2 gets what is left. Each modem step is
+    // cut to what is left, so the first lookup ends by ~15 s plus one 1 s minimum step.
+    uint32_t t = 0, cap = LTE_DNS_FIRST_CAP_MS;
+    uint32_t s1 = lteDnsServerShareMs(cap, 2);
+    t += lteDnsStepMs(20000, lteDnsLeftMs(0, t, s1));       // QIOPEN of server 1 hangs the whole share
+    CHECK(t == 7500);
+    uint32_t left = lteDnsLeftMs(0, t, cap);
+    CHECK(left == 7500);
+    t += lteDnsStepMs(20000, left);                         // server 2 hangs too
+    CHECK(t == 15000);
+    CHECK(lteDnsLeftMs(0, t, cap) == 0);                    // spent: the check-in rebuilds the context
+  }
+  // Then the rebuild is still capped at two per session and fits the 180 s session.
+  {
+    int rb = 0;
+    uint32_t el = 15000;                                    // first lookup missed at 15 s
+    CHECK(lteDnsSettleWorth(5) == false);                   // registered: no settle, straight to rebuild
+    if (lteRebuildAllowed(rb, el, 180000)) rb++;
+    CHECK(rb == 1);
+    el += 2000 + 15000;                                     // rebuild ~2 s, second lookup missed again
+    if (lteRebuildAllowed(rb, el, 180000)) rb++;
+    CHECK(rb == 2);
+    CHECK(!lteRebuildAllowed(rb, el + 20000, 180000));
   }
 
   // PSM / eDRX read before write.

@@ -227,9 +227,6 @@ static uint8_t gPushUrcCfg = 0;
 static uint8_t gPushNeedQird = 0;
 static uint8_t gPushPendingWake = 0;
 static uint8_t gPushCloseFirst = 0;
-// This check-in kept the last good data context (no QIDEACT/QIACT). Its UDP listener is left alone
-// until the HTTPS requests are done (ltePushWorkBeforeHttp).
-static bool gCtxKept = false;
 static int modemLink() {
   if (gModem.isReady()) return LTE_MODEM_IDLE;
   return gModem.isUp() ? LTE_MODEM_AT : LTE_MODEM_DOWN;
@@ -399,9 +396,7 @@ static int gCfgStep = 0;
 static_assert(sizeof(gJson) + 400 <= sizeof(gHttp), "HTTP buffer must fit headers+JSON");
 static HSub gHsub = HSub::Prep;
 static uint8_t gPdpRebuilds = 0;  // data-context rebuilds this session (lteRebuildAllowed, max 2)
-static char gLastOkOp[32];        // operator of the last good check-in (context keep rule; no pinning)
 static uint8_t gPdpActTry = 0;
-static char gCtxApn[64];  // APN the data context was configured with (check-in step 5); empty after boot
 static uint32_t gOtaFollowAt = 0;     // last follow-up check-in after a failed update
 static bool gOtaFollowHave = false;
 static uint8_t gPdpRegWaits = 0;
@@ -581,7 +576,6 @@ static void noteAttemptDone(bool ok) {
     gBackoffMs = 0;
     gHaveCheckin = true;
     gLastOkMs = now;
-    snprintf(gLastOkOp, sizeof(gLastOkOp), "%s", gOp);
     gNextDue = now + gInterval * 1000UL;
   } else {
     // Pending enroll, and the portal has not answered: 30s, 60s, 2 min, 5 min,
@@ -1709,7 +1703,6 @@ static void sessionCommon(Goal goal) {
   gGoal = goal;
   gDoEnroll = (goal == Goal::Checkin) && enrollPending() && urlUsable();
   gSessionT0 = millis();
-  gCtxKept = false;
   gPushSessTries = 0;
   gHaveRf = false;
   gReg = -1;
@@ -2609,12 +2602,8 @@ static void enrollFromReply(const char* buf) {
 // A context rebuild in this session (TLS retry, or registration lost) closed
 // the UDP listener. Open it again before the next request so the status and
 // command replies report what the repeater idles with. Capped per session.
-// Never on a kept context without a rebuild (see ltePushWorkBeforeHttp).
 static bool pushReopenInHttp() {
   if ((uint32_t)(millis() - gSessionT0) > kSessionMs - 60000UL) return false;
-  // Kept context, no rebuild: leave UDP 4010 as it is. A listener that is really down is opened
-  // by the idle loop (servicePush) after the check-in, not right before DNS/TLS.
-  if (!ltePushWorkBeforeHttp(gCtxKept, gPdpRebuilds)) return false;
   int registered = (gReg < 0 || gReg == 1 || gReg == 5) ? 1 : 0;
   int plan = pushSessionPlan(gPushOn, gPushUp, gPushCloseFirst, registered, gPushSessTries);
   if (plan == PUSH_PLAN_NONE) return false;
@@ -3456,20 +3445,11 @@ static void onCheckin(BG77Modem::Status st) {
     gSimCmdTries = 0;
   }
   if (gStep == 5 && gPdpSub == 0) {
-    // AT+QIACT? answered. Keep a healthy context, skip the drop when there is none, else drop it.
+    // AT+QIACT? answered. A check-in never reuses a context from an earlier session (it can be
+    // stale and stall DNS for 60 s, see lteCheckinStartReusesCtx): skip the drop when there is
+    // none, else drop it, then configure and activate a fresh one.
     bool probed = (st == BG77Modem::Status::Ok);
     bool active = probed && lteCtxActiveText(gModem.response());
-    bool lastOk = gHaveCheckin && gFailCount == 0;
-    bool apnSame = gCtxApn[0] && strcmp(gCtxApn, gSessApn) == 0;
-    bool opSame = lteOpSame(gOp, gLastOkOp);
-    uint32_t age = gHaveCheckin ? (uint32_t)(millis() - gLastOkMs) : 0xFFFFFFFFu;
-    if (lteCtxReuseOk(active, gReg, lastOk, apnSame, opSame, age)) {
-      Serial.println("lte pdp: context active, kept");
-      gCtxKept = true;
-      gPdpSub = 0;
-      gStep = 7;  // skip QIDEACT, QICSGP and QIACT. The push listener keeps its state.
-      return;
-    }
     // The UDP push socket lived on that context; reopen it later in this session.
     gPushUp = 0;
     gPushCloseFirst = 0;
@@ -3490,11 +3470,9 @@ static void onCheckin(BG77Modem::Status st) {
   // The clock check (step 100) and CMEE (step 101) return above.
   bool optional = (gStep == 0 || gStep == 2 || gStep == 3 || gStep == 4 || gStep == 6 || gStep == 8);
   if (gStep == 5 && requiredFail) {
-    gCtxApn[0] = 0;
     failSession("qicsgp");
     return;
   }
-  if (gStep == 5) copyClip(gCtxApn, sizeof(gCtxApn), gSessApn);
   if (requiredFail && !optional && gStep != 5 && gStep != 7) {
     failSession("checkin at");
     return;
@@ -3506,9 +3484,7 @@ static void onCheckin(BG77Modem::Status st) {
     // already up. The QIDEACT at step 5 closed it, and its "closed" URC may
     // have marked the id half open: that is closed first (step 10), not left
     // for the idle re-arm, so the status reports the listener as it idles.
-    // A kept context keeps its listener: no close/open before DNS and TLS (ltePushWorkBeforeHttp).
-    if (!ltePushWorkBeforeHttp(gCtxKept, 0) ||
-        pushSessionPlan(gPushOn, gPushUp, gPushCloseFirst, 1, gPushSessTries) == PUSH_PLAN_NONE) {
+    if (pushSessionPlan(gPushOn, gPushUp, gPushCloseFirst, 1, gPushSessTries) == PUSH_PLAN_NONE) {
       gStep = 100;
       gTlsSaw = false;
     }

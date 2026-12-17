@@ -263,7 +263,7 @@ int qird(int id, uint8_t* dst, size_t cap) {
   return (int)gM->captureLen();
 }
 
-bool sendHex(int id, const uint8_t* d, size_t n) {
+bool sendHex(int id, const uint8_t* d, size_t n, uint32_t sendMs = 30000UL) {
   static const char hx[] = "0123456789ABCDEF";
   char cmd[32 + 512 + 4];
   while (n) {
@@ -275,7 +275,7 @@ bool sendHex(int id, const uint8_t* d, size_t n) {
     }
     cmd[o++] = '"';
     cmd[o] = 0;
-    if (atUrc(cmd, 30000, "SEND OK") != St::Urc) return false;
+    if (atUrc(cmd, sendMs, "SEND OK") != St::Urc) return false;
     d += k;
     n -= k;
   }
@@ -309,8 +309,11 @@ bool networkDns(char* d1, size_t c1, char* d2, size_t c2) {
   return d1[0] != 0;
 }
 
-// attempts: query sends per server (the first round sends twice, the settle rounds once).
-bool lookupOne(const char* server, uint8_t* buf, size_t cap, int attempts = 2) {
+// One server. attempts: query sends per server (the first round sends twice, the settle rounds once).
+// capMs: time this server may take in all (open, send, wait), 0 = no cap. The first lookup on a
+// context passes a share of LTE_DNS_FIRST_CAP_MS so it cannot stall for 49-62 s on a stale context.
+bool lookupOne(const char* server, uint8_t* buf, size_t cap, int attempts = 2, uint32_t capMs = 0) {
+  uint32_t tStart = millis();
   uint16_t id = (uint16_t)(micros() ^ (millis() << 3));
   int ql = tsDnsBuildQuery(buf, cap, gJ->host, id);
   if (ql < 0) return fail("dns name");
@@ -319,15 +322,19 @@ bool lookupOne(const char* server, uint8_t* buf, size_t cap, int attempts = 2) {
   snprintf(cmd, sizeof(cmd), "AT+QIOPEN=1,%d,\"UDP\",\"%s\",53,0,0", kUdpId, server);
   char urc[20];
   snprintf(urc, sizeof(urc), "+QIOPEN: %d,", kUdpId);
-  if (atUrc(cmd, 20000, urc) != St::Urc || openErr(kUdpId) != 0) {
+  uint32_t openMs = capMs ? lteDnsStepMs(20000UL, lteDnsLeftMs(tStart, millis(), capMs)) : 20000UL;
+  if (openMs == 0 || atUrc(cmd, openMs, urc) != St::Urc || openErr(kUdpId) != 0) {
     closeSock(kUdpId);
-    return fail("dns udp open");
+    return fail(openMs == 0 ? "dns no answer" : "dns udp open");
   }
   bool ok = false;
   for (int attempt = 0; attempt < attempts && !ok; attempt++) {
-    if (!sendHex(kUdpId, buf, (size_t)ql)) break;
+    uint32_t left = capMs ? lteDnsLeftMs(tStart, millis(), capMs) : 0xFFFFFFFFUL;
+    if (left == 0) break;
+    if (!sendHex(kUdpId, buf, (size_t)ql, capMs ? lteDnsStepMs(30000UL, left) : 30000UL)) break;
     uint32_t t0 = millis();
-    while ((uint32_t)(millis() - t0) < 4000UL) {
+    // Wait for the answer: 4 s per send, and never past this server's cap.
+    while ((uint32_t)(millis() - t0) < 4000UL && (!capMs || lteDnsLeftMs(tStart, millis(), capMs) > 0)) {
       static uint8_t rx[600];
       int got = qird(kUdpId, rx, sizeof(rx));
       if (got < 0) break;
@@ -345,9 +352,22 @@ bool lookupOne(const char* server, uint8_t* buf, size_t cap, int attempts = 2) {
 }
 
 // Both network DNS servers, in order. DNS comes only from the network (CGCONTRDP): no public server, no cached address.
-bool lookupBoth(const char* d1, const char* d2, uint8_t* buf, size_t cap, int attempts) {
-  bool ok = lookupOne(d1, buf, cap, attempts);
-  if (!ok && d2[0] && !overLimit()) ok = lookupOne(d2, buf, cap, attempts);
+// firstCap: this is the first lookup on the context. The whole call, both servers, then takes at most
+// LTE_DNS_FIRST_CAP_MS (15 s), split evenly so a dead first server leaves the second its turn.
+bool lookupBoth(const char* d1, const char* d2, uint8_t* buf, size_t cap, int attempts, bool firstCap = false) {
+  uint32_t t0 = millis();
+  uint32_t share1 = 0;
+  if (firstCap) share1 = lteDnsServerShareMs(LTE_DNS_FIRST_CAP_MS, d2[0] ? 2 : 1);
+  bool ok = lookupOne(d1, buf, cap, attempts, share1);
+  if (!ok && d2[0] && !overLimit()) {
+    uint32_t share2 = 0;
+    if (firstCap) {
+      uint32_t left = lteDnsLeftMs(t0, millis(), LTE_DNS_FIRST_CAP_MS);
+      if (left < LTE_DNS_MIN_STEP_MS) return false;  // cap spent: fail now, the check-in rebuilds
+      share2 = left;
+    }
+    ok = lookupOne(d2, buf, cap, attempts, share2);
+  }
   return ok;
 }
 
@@ -730,7 +750,8 @@ void jobBody() {
   uint32_t t = millis();
   {
     uint8_t q[300];
-    bool ok = lookupBoth(d1, d2, q, sizeof(q), 2);
+    // First lookup on this context: capped at 15 s in all (lookupBoth firstCap).
+    bool ok = lookupBoth(d1, d2, q, sizeof(q), 2, true);
     // Registered with no answer: a dead bearer, rebuild now. Searching: settle, then look up again.
     for (int r = 0; !ok && !regNowOk() && lteDnsSettleAgain(r, (uint32_t)(millis() - gT0), j->limitMs); r++) {
       if (!dnsSettle()) break;

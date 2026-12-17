@@ -52,22 +52,18 @@ static inline bool lteDnsSettleAgain(int roundsDone, uint32_t usedMs, uint32_t l
   return (limitMs - usedMs) > (LTE_DNS_SETTLE_PAUSE_MS + LTE_DNS_ROUND_MS);
 }
 
-// ---- Context reuse (check-in step 5, update job start) ----
-// active: AT+QIACT? answered with context 1 up and an address. reg: last +CEREG stat (-1 unknown).
-// lastOk: the previous check-in finished ok. apnSame: the context uses the APN this session wants.
-// opSame: the operator (AT+COPS?) now is the one the last good check-in used (any operator; no
-// pinning). ageMs: time since that check-in ended. Bench 2026-12-16: every context kept across a
-// 1.5-4 min idle (4 of 4) got no DNS answer, while reuse 11 s after a good check-in worked, and a
-// rebuild costs about 2 s. So a check-in keeps the context only right after a good one on the same
-// operator (the same window the update job uses); otherwise it rebuilds up front.
-static inline bool lteOpSame(const char* now, const char* last) {
-  if (!now || !last || !now[0] || !last[0]) return false;
-  return strcmp(now, last) == 0;
-}
-enum : uint32_t { LTE_CTX_KEEP_MS = 180000UL };
-static inline bool lteCtxReuseOk(bool active, int reg, bool lastOk, bool apnSame, bool opSame, uint32_t ageMs) {
-  return active && lteRegOk(reg) && lastOk && apnSame && opSame && ageMs <= LTE_CTX_KEEP_MS;
-}
+// ---- Context reuse ----
+// A check-in ALWAYS rebuilds the data context at its start (AT+QIDEACT / QICSGP / QIACT). A context
+// kept from an earlier session silently goes stale on roaming SIMs (Verizon / T-Mobile): the modem
+// still reports it active and registered, but the first DNS lookup on it gets no answer for 49-62 s.
+// Bench 2026-12-16/17: reuse worked only when it happened seconds after a good check-in, and a
+// rebuild costs about 2 s, so there is no reuse rule worth its risk at check-in start.
+// Reuse stays only where the context is known fresh:
+//  - requests inside the same check-in (no QIDEACT between them unless a rebuild is wanted), and
+//  - an update job started right after a good check-in (lteOtaCtxFresh below).
+// The UDP 4010 listener lives on the context, so it follows the same rule: a rebuild closes it, and
+// the check-in opens it again on the new context before the first request (pushSessionPlan).
+static inline bool lteCheckinStartReusesCtx() { return false; }
 
 // An update job started right after a good check-in may use that check-in's context.
 enum : uint32_t { LTE_OTA_REUSE_MS = 180000UL };
@@ -149,10 +145,31 @@ static inline bool lteEdrxOffText(const char* r) {
 enum : int { LTE_MODEM_DOWN = 0, LTE_MODEM_IDLE = 1, LTE_MODEM_AT = 2 };
 static inline bool ltePushSocketLost(int link) { return link == LTE_MODEM_DOWN; }
 
-// Listener work (close/open) allowed before the check-in HTTPS requests. A kept data context keeps
-// its listener: nothing is closed or opened before DNS/TLS, and a listener that is really down is
-// opened again by the idle loop after the check-in. After a context rebuild in this session the
-// QIDEACT closed it, so it is opened again before the next request.
-static inline bool ltePushWorkBeforeHttp(bool ctxKept, int rebuilds) {
-  return !ctxKept || rebuilds > 0;
+// ---- First DNS attempt cap ----
+// The first lookup on a context (both network DNS servers, CGCONTRDP only: no public server, no
+// cached address) is capped at 15 s in total, open + send + wait included. A bench check-in spent
+// 49-62 s on it before the rebuild that fixed it. When the cap runs out the lookup fails with
+// "dns no answer" and the check-in rebuilds the context (lteRebuildAllowed, two per session).
+enum : uint32_t { LTE_DNS_FIRST_CAP_MS = 15000UL };
+enum : uint32_t { LTE_DNS_MIN_STEP_MS = 1000UL };  // less than this left: no point starting another step
+
+// Milliseconds left of capMs since startMs (wrap safe). 0 when spent.
+static inline uint32_t lteDnsLeftMs(uint32_t startMs, uint32_t nowMs, uint32_t capMs) {
+  uint32_t used = (uint32_t)(nowMs - startMs);
+  return used >= capMs ? 0 : capMs - used;
+}
+
+// Share for the server about to be tried when serversLeft (1 or 2) servers remain: an even split of
+// what is left, so a first server that never answers cannot eat the second one's turn.
+static inline uint32_t lteDnsServerShareMs(uint32_t leftMs, int serversLeft) {
+  if (serversLeft < 1) serversLeft = 1;
+  return leftMs / (uint32_t)serversLeft;
+}
+
+// Timeout for one modem command inside a lookup: its normal limit, cut to what is left of the
+// server's share (never below LTE_DNS_MIN_STEP_MS while any time is left, 0 when none is).
+static inline uint32_t lteDnsStepMs(uint32_t normalMs, uint32_t leftMs) {
+  if (leftMs == 0) return 0;
+  uint32_t t = normalMs < leftMs ? normalMs : leftMs;
+  return t < LTE_DNS_MIN_STEP_MS ? LTE_DNS_MIN_STEP_MS : t;
 }
