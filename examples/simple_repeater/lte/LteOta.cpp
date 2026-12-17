@@ -699,6 +699,7 @@ static void pumpDel() {
 }
 
 static uint8_t gNetQcfg = 0;  // steps 2/3: 0 query, 1 write
+static uint8_t gNetPsm = 0;   // steps 4/6 (CPSMS, CEDRXS): 0 read, 1 write only when not already off
 
 static bool issueNet() {
   const uint32_t t = 8000;
@@ -707,6 +708,7 @@ static bool issueNet() {
   switch (gStep) {
     case 0:
       gNetQcfg = 0;
+      gNetPsm = 0;
       if (gCtxReuse) {
         // A check-in just ended well. Look at its context before any bring-up command touches it.
         gStep = 20;
@@ -717,9 +719,9 @@ static bool issueNet() {
     // Read first; write (effect 1 = network search now) only when the saved value differs.
     case 2: return issue(gNetQcfg ? "AT+QCFG=\"nwscanseq\",0203,1" : "AT+QCFG=\"nwscanseq\"", t);
     case 3: return issue(gNetQcfg ? "AT+QCFG=\"iotopmode\",0,1" : "AT+QCFG=\"iotopmode\"", t);
-    case 4: return issue("AT+CPSMS=0", t);
+    case 4: return issue(gNetPsm ? "AT+CPSMS=0" : "AT+CPSMS?", t);
     case 5: return issue("AT+CEREG?", 5000);
-    case 6: return issue("AT+CEDRXS=0", 5000);
+    case 6: return issue(gNetPsm ? "AT+CEDRXS=0" : "AT+CEDRXS?", 5000);
     case 7: return issue("AT+CSQ", 5000);
     case 8: return issue("AT+QCSQ", 5000);
     case 9: return issue("AT+COPS?", 8000);
@@ -807,6 +809,13 @@ static void pumpNet() {
         gNetQcfg = 1;  // write it this once
         return;
       }
+    } else if ((gStep == 4 || gStep == 6) && gNetPsm == 0) {
+      bool off = (st == BG77Modem::Status::Ok) &&
+                 (gStep == 4 ? ltePsmOffText(httpStageBuf()) : lteEdrxOffText(httpStageBuf()));
+      if (!off) {
+        gNetPsm = 1;  // write it this once
+        return;
+      }
     } else if (gStep == 5) {
       int reg = (st == BG77Modem::Status::Ok) ? ceregStat(httpStageBuf()) : -1;
       if (reg == 1 || reg == 5) {
@@ -843,6 +852,7 @@ static void pumpNet() {
       }
     }
     if (gStep == 2 || gStep == 3) gNetQcfg = 0;  // next setting starts with its read
+    if (gStep == 4 || gStep == 6) gNetPsm = 0;
     gStep++;
     return;
   }

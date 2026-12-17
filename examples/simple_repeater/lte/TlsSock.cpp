@@ -351,6 +351,14 @@ bool lookupBoth(const char* d1, const char* d2, uint8_t* buf, size_t cap, int at
   return ok;
 }
 
+// After a lookup miss: is the modem registered right now (CEREG 1/5)? Then the settle rounds are
+// skipped (lteDnsSettleWorth) and the caller rebuilds the context at once.
+bool regNowOk() {
+  if (overLimit()) return true;  // no time to settle either way
+  int reg = (at("AT+CEREG?", 5000) == St::Ok) ? lteParseCeregStat(gM->response()) : -1;
+  return !lteDnsSettleWorth(reg);
+}
+
 // After a lookup miss. The first lookup on a data context often goes unanswered while the modem is
 // still searching again (a carrier change drops registration for 30-60 s) or the bearer is settling.
 // Wait for registration with the context still up, then the caller looks up again before it tears
@@ -723,8 +731,8 @@ void jobBody() {
   {
     uint8_t q[300];
     bool ok = lookupBoth(d1, d2, q, sizeof(q), 2);
-    // Settle and look up again before the context is torn down (beta.3 rolling fix).
-    for (int r = 0; !ok && lteDnsSettleAgain(r, (uint32_t)(millis() - gT0), j->limitMs); r++) {
+    // Registered with no answer: a dead bearer, rebuild now. Searching: settle, then look up again.
+    for (int r = 0; !ok && !regNowOk() && lteDnsSettleAgain(r, (uint32_t)(millis() - gT0), j->limitMs); r++) {
       if (!dnsSettle()) break;
       if (!networkDns(d1, sizeof(d1), d2, sizeof(d2))) break;
       ok = lookupBoth(d1, d2, q, sizeof(q), 1);
@@ -741,8 +749,8 @@ void jobBody() {
       vTaskDelay(pdMS_TO_TICKS(2000));
       if (networkDns(d1, sizeof(d1), d2, sizeof(d2))) {
         ok = lookupBoth(d1, d2, q, sizeof(q), 2);
-        // The new context needs the same settle: wait for registration, then look up once more.
-        for (int r = 0; !ok && lteDnsSettleAgain(r, (uint32_t)(millis() - gT0), j->limitMs); r++) {
+        // The new context: settle only while the modem is searching.
+        for (int r = 0; !ok && !regNowOk() && lteDnsSettleAgain(r, (uint32_t)(millis() - gT0), j->limitMs); r++) {
           if (!dnsSettle()) break;
           if (!networkDns(d1, sizeof(d1), d2, sizeof(d2))) break;
           ok = lookupBoth(d1, d2, q, sizeof(q), 1);

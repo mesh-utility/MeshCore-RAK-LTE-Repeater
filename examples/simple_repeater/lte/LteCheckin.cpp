@@ -398,7 +398,8 @@ static bool gTlsSaw = false;
 static int gCfgStep = 0;
 static_assert(sizeof(gJson) + 400 <= sizeof(gHttp), "HTTP buffer must fit headers+JSON");
 static HSub gHsub = HSub::Prep;
-static uint8_t gPdpRebuilds = 0;  // data-context rebuilds this session (max 1)
+static uint8_t gPdpRebuilds = 0;  // data-context rebuilds this session (lteRebuildAllowed, max 2)
+static char gLastOkOp[32];        // operator of the last good check-in (context keep rule; no pinning)
 static uint8_t gPdpActTry = 0;
 static char gCtxApn[64];  // APN the data context was configured with (check-in step 5); empty after boot
 static uint32_t gOtaFollowAt = 0;     // last follow-up check-in after a failed update
@@ -580,6 +581,7 @@ static void noteAttemptDone(bool ok) {
     gBackoffMs = 0;
     gHaveCheckin = true;
     gLastOkMs = now;
+    snprintf(gLastOkOp, sizeof(gLastOkOp), "%s", gOp);
     gNextDue = now + gInterval * 1000UL;
   } else {
     // Pending enroll, and the portal has not answered: 30s, 60s, 2 min, 5 min,
@@ -2561,7 +2563,7 @@ static bool isHttpRedirect(int code) {
 }
 
 static bool startPdpRebuild(const char* why) {
-  if (gPdpRebuilds >= 1) return false;  // one rebuild per check-in; after that wait and retry
+  if (!lteRebuildAllowed(gPdpRebuilds, (uint32_t)(millis() - gSessionT0), kSessionMs)) return false;
   gPdpRebuilds++;
   gDnsCount++;
   gPdpActTry = 0;
@@ -2806,10 +2808,12 @@ static void tlsDeliver() {
     uint32_t el = (uint32_t)(millis() - gSessionT0);
     if (gTlsRetry < 3 && el < kSessionMs - 45000UL) {
       gTlsRetry++;
-      // First failure: rebuild the data context once (QIDEACT/QIACT, no modem restart). On the
-      // bench (rc5c soak, 8 of 8) the first lookup after a carrier change never answered on either
-      // network DNS server, and every check-in worked right after one rebuild.
-      if (gTlsRetry == 1 && gPdpRebuilds < 1 && startPdpRebuild("tls")) {
+      // A failure rebuilds the data context (QIDEACT/QIACT, no modem restart). On the bench the
+      // first lookup after a carrier change never answered on either network DNS server, and every
+      // check-in worked right after a rebuild. TlsSock now returns within ~17 s on a registered
+      // modem instead of ~50 s, and a second rebuild (lteRebuildAllowed) covers a reselection that
+      // drops the fresh context.
+      if (startPdpRebuild("tls")) {
         Serial.println("lte tls: retry after context rebuild");
         return;
       }
@@ -3091,6 +3095,7 @@ static void onSimSub(BG77Modem::Status st) {
 }
 
 static uint8_t gGnssSub = 0;
+static uint8_t gEdrxSub = 0;  // check-in step 0: 0 read AT+CEDRXS?, 1 write AT+CEDRXS=0 (only when not off)
 static uint8_t gQcfgSub = 0;  // steps 4/5: 0 query, 1 write (only when the saved value differs)
 
 static void startBringupStep() {
@@ -3113,6 +3118,7 @@ static void startBringupStep() {
       // LTE completely (no service, csq 99). Stop it and give LTE the radio first.
       if (gGnssSub == 0) issue("AT+QGPSEND", t);
       else if (gGnssSub == 1) issue("AT+QGPSCFG=\"priority\",1", t);
+      else if (gGnssSub == 2) issue("AT+CPSMS?", t);  // read first (ltePsmOffText)
       else issue("AT+CPSMS=0", t);
       break;
     default: issue("AT+CEREG?", 5000); break;
@@ -3183,6 +3189,7 @@ static void onBringup(BG77Modem::Status st) {
       }
       gPhase = Phase::Checkin;
       gStep = 0;
+      gEdrxSub = 0;
       gAtTries = 0;
       return;
     }
@@ -3212,6 +3219,10 @@ static void onBringup(BG77Modem::Status st) {
   }
   if (gStep == 6 && gGnssSub < 2) {
     gGnssSub++;
+    return;
+  }
+  if (gStep == 6 && gGnssSub == 2 && !(st == BG77Modem::Status::Ok && ltePsmOffText(gModem.response()))) {
+    gGnssSub = 3;  // PSM not off: write it this once
     return;
   }
   gGnssSub = 0;
@@ -3290,7 +3301,7 @@ static void startCheckinStep() {
   }
   if (gStep == 0) {
     gPdpSub = 0;
-    issue("AT+CEDRXS=0", 5000);
+    issue(gEdrxSub ? "AT+CEDRXS=0" : "AT+CEDRXS?", 5000);
   } else if (gStep == 1) issue("AT+CSQ", 5000);
   else if (gStep == 2) issue("AT+QCSQ", 5000);
   else if (gStep == 3) issue("AT+COPS?", 8000);
@@ -3334,6 +3345,10 @@ static void startCheckinStep() {
 }
 
 static void onCheckin(BG77Modem::Status st) {
+  if (gStep == 0 && gEdrxSub == 0 && !(st == BG77Modem::Status::Ok && lteEdrxOffText(gModem.response()))) {
+    gEdrxSub = 1;  // eDRX not off: write it this once (startCheckinStep re-issues step 0)
+    return;
+  }
   // Listener open is best-effort. A miss must not fail the check-in.
   // The status JSON is built later, so a socket that opens here is reported up.
   // 9 = URC port, 10 = close a half-open id (result ignored), 11 = open.
@@ -3446,7 +3461,9 @@ static void onCheckin(BG77Modem::Status st) {
     bool active = probed && lteCtxActiveText(gModem.response());
     bool lastOk = gHaveCheckin && gFailCount == 0;
     bool apnSame = gCtxApn[0] && strcmp(gCtxApn, gSessApn) == 0;
-    if (lteCtxReuseOk(active, gReg, lastOk, apnSame)) {
+    bool opSame = lteOpSame(gOp, gLastOkOp);
+    uint32_t age = gHaveCheckin ? (uint32_t)(millis() - gLastOkMs) : 0xFFFFFFFFu;
+    if (lteCtxReuseOk(active, gReg, lastOk, apnSame, opSame, age)) {
       Serial.println("lte pdp: context active, kept");
       gCtxKept = true;
       gPdpSub = 0;

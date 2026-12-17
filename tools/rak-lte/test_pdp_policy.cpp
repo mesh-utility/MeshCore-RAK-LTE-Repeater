@@ -36,13 +36,25 @@ int main() {
   CHECK(lteDnsSettleAgain(0, 90000 - 18000, 90000));
 
   // Context reuse needs every condition.
-  CHECK(lteCtxReuseOk(true, 5, true, true));
-  CHECK(lteCtxReuseOk(true, 1, true, true));
-  CHECK(!lteCtxReuseOk(false, 5, true, true));
-  CHECK(!lteCtxReuseOk(true, 2, true, true));
-  CHECK(!lteCtxReuseOk(true, -1, true, true));
-  CHECK(!lteCtxReuseOk(true, 5, false, true));
-  CHECK(!lteCtxReuseOk(true, 5, true, false));
+  CHECK(lteCtxReuseOk(true, 5, true, true, true, 11000));
+  CHECK(lteCtxReuseOk(true, 1, true, true, true, LTE_CTX_KEEP_MS));
+  CHECK(!lteCtxReuseOk(false, 5, true, true, true, 1000));
+  CHECK(!lteCtxReuseOk(true, 2, true, true, true, 1000));
+  CHECK(!lteCtxReuseOk(true, -1, true, true, true, 1000));
+  CHECK(!lteCtxReuseOk(true, 5, false, true, true, 1000));
+  CHECK(!lteCtxReuseOk(true, 5, true, false, true, 1000));
+  CHECK(!lteCtxReuseOk(true, 5, true, true, false, 1000));             // operator changed: rebuild
+  CHECK(!lteCtxReuseOk(true, 5, true, true, true, LTE_CTX_KEEP_MS + 1)); // idle too long: rebuild
+  CHECK(!lteCtxReuseOk(true, 5, true, true, true, 0xFFFFFFFFu));      // no good check-in yet
+  // Bench 2026-12-16 18:10 / 18:12: same APN, registered, last check-in ok, but ~3-4 min idle
+  // and the operator changed (Verizon -> AT&T -> Verizon): both rebuild up front now.
+  CHECK(!lteCtxReuseOk(true, 5, true, true, lteOpSame("AT&T", "Verizon Wireless"), 170000));
+  CHECK(!lteCtxReuseOk(true, 5, true, true, lteOpSame("Verizon Wireless", "Verizon Wireless"), 160000 + 60000));
+  CHECK(lteOpSame("T-Mobile", "T-Mobile"));
+  CHECK(!lteOpSame("T-Mobile", "AT&T"));
+  CHECK(!lteOpSame("", ""));
+  CHECK(!lteOpSame(nullptr, "AT&T"));
+  CHECK(!lteOpSame("AT&T", ""));
 
   // Update job reuse window (millis wrap safe).
   CHECK(lteOtaCtxFresh(true, 1000, 2000));
@@ -98,6 +110,48 @@ int main() {
     CHECK(up == 0);
     CHECK(!ltePushWorkBeforeHttp(kept, rebuilds));
   }
+
+  // DNS miss: registered means a dead bearer (rebuild now), searching means settle first.
+  CHECK(!lteDnsSettleWorth(5));
+  CHECK(!lteDnsSettleWorth(1));
+  CHECK(lteDnsSettleWorth(2));
+  CHECK(lteDnsSettleWorth(3));
+  CHECK(lteDnsSettleWorth(0));
+  CHECK(lteDnsSettleWorth(-1));
+
+  // Rebuilds: two per check-in, each only with room left in the 180 s session.
+  CHECK(lteRebuildAllowed(0, 20000, 180000));
+  CHECK(lteRebuildAllowed(1, 60000, 180000));
+  CHECK(!lteRebuildAllowed(2, 30000, 180000));
+  CHECK(!lteRebuildAllowed(0, 120000, 180000));
+  CHECK(lteRebuildAllowed(0, 119999, 180000));
+  CHECK(!lteRebuildAllowed(0, 190000, 180000));
+  CHECK(!lteRebuildAllowed(-1, 0, 180000));
+  // Timeline with the fast path: first round ~17 s, rebuild 1 at ~20 s, a reselection drops it,
+  // rebuild 2 at ~60 s still fits; a third never happens.
+  {
+    int rb = 0;
+    if (lteRebuildAllowed(rb, 20000, 180000)) rb++;
+    if (lteRebuildAllowed(rb, 60000, 180000)) rb++;
+    CHECK(rb == 2);
+    CHECK(!lteRebuildAllowed(rb, 80000, 180000));
+  }
+
+  // PSM / eDRX read before write.
+  CHECK(ltePsmOffText("\r\n+CPSMS: 0,,,\"00100100\",\"00000001\"\r\n\r\nOK\r\n"));
+  CHECK(ltePsmOffText("+CPSMS: 0\r\nOK"));
+  CHECK(!ltePsmOffText("+CPSMS: 1,,,\"00100100\",\"00000001\"\r\nOK"));
+  CHECK(!ltePsmOffText("+CPSMS: 10\r\nOK"));
+  CHECK(!ltePsmOffText("OK"));
+  CHECK(!ltePsmOffText("ERROR"));
+  CHECK(!ltePsmOffText(nullptr));
+  CHECK(lteEdrxOffText("\r\nOK\r\n"));
+  CHECK(lteEdrxOffText("+CEDRXS: 0\r\nOK"));
+  CHECK(!lteEdrxOffText("+CEDRXS: 4,\"0010\"\r\nOK"));
+  CHECK(!lteEdrxOffText("+CEDRXS: 0\r\n+CEDRXS: 5,\"0101\"\r\nOK"));
+  CHECK(!lteEdrxOffText("ERROR"));
+  CHECK(!lteEdrxOffText("+CME ERROR: 4"));
+  CHECK(!lteEdrxOffText(nullptr));
 
   if (fails) return 1;
   printf("ok pdp policy\n");

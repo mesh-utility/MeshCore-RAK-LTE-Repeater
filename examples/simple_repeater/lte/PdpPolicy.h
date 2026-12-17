@@ -55,8 +55,18 @@ static inline bool lteDnsSettleAgain(int roundsDone, uint32_t usedMs, uint32_t l
 // ---- Context reuse (check-in step 5, update job start) ----
 // active: AT+QIACT? answered with context 1 up and an address. reg: last +CEREG stat (-1 unknown).
 // lastOk: the previous check-in finished ok. apnSame: the context uses the APN this session wants.
-static inline bool lteCtxReuseOk(bool active, int reg, bool lastOk, bool apnSame) {
-  return active && lteRegOk(reg) && lastOk && apnSame;
+// opSame: the operator (AT+COPS?) now is the one the last good check-in used (any operator; no
+// pinning). ageMs: time since that check-in ended. Bench 2026-12-16: every context kept across a
+// 1.5-4 min idle (4 of 4) got no DNS answer, while reuse 11 s after a good check-in worked, and a
+// rebuild costs about 2 s. So a check-in keeps the context only right after a good one on the same
+// operator (the same window the update job uses); otherwise it rebuilds up front.
+static inline bool lteOpSame(const char* now, const char* last) {
+  if (!now || !last || !now[0] || !last[0]) return false;
+  return strcmp(now, last) == 0;
+}
+enum : uint32_t { LTE_CTX_KEEP_MS = 180000UL };
+static inline bool lteCtxReuseOk(bool active, int reg, bool lastOk, bool apnSame, bool opSame, uint32_t ageMs) {
+  return active && lteRegOk(reg) && lastOk && apnSame && opSame && ageMs <= LTE_CTX_KEEP_MS;
 }
 
 // An update job started right after a good check-in may use that check-in's context.
@@ -87,6 +97,49 @@ static inline const char* lteMsgResultWord(bool sessionHasResult, const char* la
   bool have = lastResult && lastResult[0];
   if (sessionHasResult) return have ? lastResult : "boot";
   return have ? "ok" : "boot";
+}
+
+// ---- DNS miss on a registered modem ----
+// A lookup round (both network servers) got no answer. Registered (CEREG 1/5): the bearer is dead
+// (the bench showed the network tearing it down, "pdpdeact"), and the settle rounds only burned
+// 46-52 s before the rebuild that always fixed it. Go to the rebuild now. Not registered: the modem
+// is searching; wait for registration (settle) and look up again before tearing anything down.
+static inline bool lteDnsSettleWorth(int reg) { return !lteRegOk(reg); }
+
+// Data-context rebuilds per check-in: two, each only while the session leaves room for the rebuild,
+// a registration wait and the request. A second one covers a reselection that drops the fresh
+// context again; the check-in never restarts the modem.
+enum : int { LTE_PDP_REBUILDS_MAX = 2 };
+enum : uint32_t { LTE_PDP_REBUILD_ROOM_MS = 60000UL };
+static inline bool lteRebuildAllowed(int rebuilds, uint32_t elapsedMs, uint32_t sessionMs) {
+  if (rebuilds < 0 || rebuilds >= LTE_PDP_REBUILDS_MAX) return false;
+  return elapsedMs < sessionMs && (sessionMs - elapsedMs) > LTE_PDP_REBUILD_ROOM_MS;
+}
+
+// ---- PSM / eDRX: read before write ----
+// AT+CPSMS=0 / AT+CEDRXS=0 on every check-in can make the modem send a tracking-area update; on a
+// multi-operator roaming SIM that was followed each time by a search (CEREG 2/3), an operator change
+// and a torn-down context. Read first and write only when the setting is not already off.
+// +CPSMS: <mode>,...  off when mode is 0.
+static inline bool ltePsmOffText(const char* r) {
+  if (!r) return false;
+  const char* p = strstr(r, "+CPSMS:");
+  if (!p) return false;
+  p += 7;
+  while (*p == ' ') p++;
+  return p[0] == '0' && (p[1] == 0 || p[1] == ',' || p[1] == '\r' || p[1] == '\n');
+}
+// +CEDRXS: <AcT>,"<value>" per enabled access technology (27.007). Off: the read answered OK and no
+// line names an access technology other than 0. Unsure means "write", the old behaviour.
+static inline bool lteEdrxOffText(const char* r) {
+  if (!r || !strstr(r, "OK")) return false;
+  const char* p = r;
+  while ((p = strstr(p, "+CEDRXS:")) != nullptr) {
+    p += 8;
+    while (*p == ' ') p++;
+    if (*p >= '1' && *p <= '9') return false;
+  }
+  return true;
 }
 
 // ---- UDP wake listener around a check-in ----
