@@ -253,8 +253,14 @@ inline int lteParseContRdpDns(const char* resp, char* d1, size_t c1, char* d2, s
 }
 
 // "+QCFG: \"<key>\",<value>" from a QCFG query. True when value equals want. Trailing "00"
-// pairs are ignored (a 3-RAT reply 020300 is the same order as 0203). Anything else
-// (ERROR, missing line) is false, and the caller then writes the setting.
+// pairs are ignored (a 3-RAT reply 020300 is the same order as 0203). For a RAT list
+// (nwscanseq, two digits per RAT) the modem fills in the RATs the write left out: the BG77
+// answers 020301 after a write of 0203 (01 = GSM, which it does not even have). So a reply that
+// starts with the wanted order and only adds RATs the wanted order does not name is the same.
+// Anything else (ERROR, missing line, another order) is false, and the caller writes the setting.
+// Seq 3946 trace: comparing 020301 with 0203 as plain text failed every time, so every check-in
+// wrote nwscanseq with <effect>=1. About 15 s later the BG77 lost registration (CEREG 2, then 3,
+// then a pdpdeact) for 40-60 s, and the first DNS lookup went unanswered.
 // Why: writing nwscanseq or iotopmode with <effect>=1 applies it at once, which makes the
 // BG77 search the network again. On the Hologram SIM that moved the repeater to another
 // carrier at the start of every check-in and OTA job, and the first DNS lookups on the
@@ -278,7 +284,16 @@ inline bool lteQcfgIs(const char* resp, const char* key, const char* want) {
   memcpy(w, want, wn + 1);
   while (n > 2 && (n % 2) == 0 && v[n - 1] == '0' && v[n - 2] == '0') v[n -= 2] = 0;
   while (wn > 2 && (wn % 2) == 0 && w[wn - 1] == '0' && w[wn - 2] == '0') w[wn -= 2] = 0;
-  return strcmp(v, w) == 0;
+  if (strcmp(v, w) == 0) return true;
+  // RAT list: the wanted order, then only RATs it does not name (whole two-digit groups).
+  if ((wn % 2) != 0 || n <= wn || ((n - wn) % 2) != 0 || strncmp(v, w, wn) != 0) return false;
+  for (size_t i = wn; i < n; i += 2) {
+    if (v[i] < '0' || v[i] > '9' || v[i + 1] < '0' || v[i + 1] > '9') return false;
+    if (v[i] == '0' && v[i + 1] == '0') return false;
+    for (size_t k = 0; k < wn; k += 2)
+      if (w[k] == v[i] && w[k + 1] == v[i + 1]) return false;
+  }
+  return true;
 }
 
 // Check-in HTTP job phases: 0 deferred acks, 1 status, 2 commands, 3 acks,
