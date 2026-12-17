@@ -761,11 +761,17 @@ void jobBody() {
   // pdpdeact ends it at once. The context's pdpdeact count is the one the check-in took when the
   // context came up (j->pdpSeqValid), else the count now.
   gPdpBase = j->pdpSeqValid ? j->pdpSeq0 : gM->pdpDeactSeq();
+  // The network already dropped this context (pdpdeact since it came up): no lookup round into it.
+  // The job rebuilds it when allowed, else the caller does.
+  bool stale = ltePdpStale(gPdpBase, gM->pdpDeactSeq());
   char d1[20], d2[20];
+  d1[0] = d2[0] = 0;
   uint32_t t = millis();
   {
     uint32_t left = 0;
-    int oc = dnsRound(d1, sizeof(d1), d2, sizeof(d2), 2, &left);
+    int oc = LTE_DNS_PDPDEACT;
+    if (stale) fail("dns pdpdeact");
+    else oc = dnsRound(d1, sizeof(d1), d2, sizeof(d2), 2, &left);
     if (oc == LTE_DNS_NO_SERVER) return;  // why: no network dns
     bool ok = (oc == LTE_DNS_OK);
     // A miss with the budget spent, or after pdpdeact: the context is bad, rebuild now. Registered
@@ -781,7 +787,9 @@ void jobBody() {
     if (!ok && j->allowRebuild && !overLimit()) {
       // A carrier change can leave the data context without traffic. Rebuild it once (no modem restart).
       j->rebuilt = true;
-      at("AT+QIDEACT=1", 40000);
+      bool probed = (at("AT+QIACT?", 8000) == St::Ok);
+      bool active = probed && lteCtxActiveText(gM->response());
+      if (lteRebuildPlan(probed, active) == LTE_PDP_DEACT_ACT) at("AT+QIDEACT=1", 40000);
       if (at("AT+QIACT=1", 60000) != St::Ok) {
         fail("pdp rebuild");
         return;

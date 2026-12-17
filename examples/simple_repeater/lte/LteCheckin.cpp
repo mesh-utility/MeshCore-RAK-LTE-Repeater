@@ -168,6 +168,8 @@ enum class HSub : uint8_t {
   PdpAttWait,
   PdpAttSet,
   PdpAttSetWait,
+  PdpProbe,     // rebuild: AT+QIACT? before deciding QIDEACT+QIACT or QIACT alone
+  PdpProbeWait,
   UserAt,      // portal "lte at": send the queued AT between the commands GET and the acks
   UserAtWait,
   PushClose,   // reopen the UDP listener after this session dropped the data context
@@ -395,6 +397,11 @@ static bool gTlsSaw = false;
 static int gCfgStep = 0;
 static_assert(sizeof(gJson) + 400 <= sizeof(gHttp), "HTTP buffer must fit headers+JSON");
 static HSub gHsub = HSub::Prep;
+static uint16_t gCtxUpSeq = 0;       // pdpDeactSeq() when the current data context came up (kept across sessions)
+static bool gCtxGoodValid = false;   // a check-in request worked on the current context
+static uint32_t gCtxGoodMs = 0;      // when (lteCheckinStartReusesCtx)
+static char gCtxApn[64];             // APN the current context was activated with
+static bool gCtxKept = false;        // this session kept the context (no QIDEACT/QIACT at its start)
 static uint16_t gPdpSeq0 = 0;     // BG77Modem::pdpDeactSeq() when this session's data context came up (TLS job: pdpdeact after it aborts DNS)
 static uint8_t gPdpRebuilds = 0;  // data-context rebuilds this session (lteRebuildAllowed, max 2)
 static uint8_t gPdpActTry = 0;
@@ -1705,6 +1712,7 @@ static void sessionCommon(Goal goal) {
   gDoEnroll = (goal == Goal::Checkin) && enrollPending() && urlUsable();
   gSessionT0 = millis();
   gPdpSeq0 = gModem.pdpDeactSeq();
+  gCtxKept = false;
   gPushSessTries = 0;
   gHaveRf = false;
   gReg = -1;
@@ -2702,7 +2710,7 @@ static void httpOnResult(BG77Modem::Status st) {
     int att = (c && c[8] >= '0' && c[8] <= '9') ? c[8] - '0' : -1;
     Serial.print("lte pdp: cgatt ");
     Serial.println(att);
-    gHsub = (att == 0) ? HSub::PdpAttSet : HSub::PdpDeact;
+    gHsub = (att == 0) ? HSub::PdpAttSet : HSub::PdpProbe;
     gAwait = false;
     return;
   }
@@ -2710,6 +2718,20 @@ static void httpOnResult(BG77Modem::Status st) {
     gPdpRegWaits = 0;  // wait for registration again after the attach
     gHsub = HSub::PdpReg;
     gAwait = false;
+    return;
+  }
+  if (gHsub == HSub::PdpProbeWait) {
+    bool probed = (st == BG77Modem::Status::Ok);
+    bool active = probed && lteCtxActiveText(gModem.response());
+    gAwait = false;
+    if (lteRebuildPlan(probed, active) == LTE_PDP_ACT_ONLY) {
+      Serial.println("lte pdp: no active context, activate (no deact)");
+      gPushUp = 0;
+      gPushCloseFirst = 0;
+      gHsub = HSub::PdpAct;
+    } else {
+      gHsub = HSub::PdpDeact;
+    }
     return;
   }
   if (gHsub == HSub::PdpDeactWait) {
@@ -2726,6 +2748,9 @@ static void httpOnResult(BG77Modem::Status st) {
     bool ip = strstr(gModem.response(), "+QIACT: 1,1,1,\"") != nullptr;
     Serial.println(ip ? "lte pdp: context active, ip ok" : "lte pdp: context has no ip");
     gPdpSeq0 = gModem.pdpDeactSeq();  // the rebuilt context is up now
+    gCtxUpSeq = gPdpSeq0;
+    gCtxGoodValid = false;
+    copyClip(gCtxApn, sizeof(gCtxApn), gSessApn);
     gAwait = false;
     if (!ip && gPdpActTry < 2) {
       gPdpActTry++;
@@ -2796,6 +2821,10 @@ static void tlsBackToPrep() {
 static void tlsDeliver() {
   TlsSockJob& j = gTlsJob;
   tlsNote("lte tls");
+  if (j.status > 0) {
+    gCtxGoodValid = true;  // this context carries data (lteCheckinStartReusesCtx)
+    gCtxGoodMs = millis();
+  }
   if (gPhase != Phase::Http || gHsub != HSub::TlsWait) return;
   if (j.status <= 0) {
     snprintf(gHttpWhy, sizeof(gHttpWhy), "%s", j.why);
@@ -3415,6 +3444,11 @@ static void onCheckin(BG77Modem::Status st) {
   if (gStep == 7) {
     noteSignal(gModem.response());
     gPdpSeq0 = gModem.pdpDeactSeq();  // CGPADDR answered: the context is up now
+    if (!gCtxKept) {
+      gCtxUpSeq = gPdpSeq0;
+      gCtxGoodValid = false;
+      copyClip(gCtxApn, sizeof(gCtxApn), gSessApn);
+    }
     if (gIp[0] == 0) {
       failSession("no ip");
       return;
@@ -3451,11 +3485,26 @@ static void onCheckin(BG77Modem::Status st) {
     gSimCmdTries = 0;
   }
   if (gStep == 5 && gPdpSub == 0) {
-    // AT+QIACT? answered. A check-in never reuses a context from an earlier session (it can be
-    // stale and stall DNS for 60 s, see lteCheckinStartReusesCtx): skip the drop when there is
-    // none, else drop it, then configure and activate a fresh one.
+    // AT+QIACT? answered. Keep the context when a request worked on it a moment ago and no
+    // pdpdeact came since (lteCheckinStartReusesCtx); its QIDEACT/QIACT is what started a 50 s
+    // network re-attach on the bench. Else skip the drop when there is none, or drop it, then
+    // configure and activate a fresh one.
     bool probed = (st == BG77Modem::Status::Ok);
     bool active = probed && lteCtxActiveText(gModem.response());
+    uint32_t now = millis();
+    uint16_t seqNow = gModem.pdpDeactSeq();
+    if (lteCheckinStartReusesCtx(active, gCtxGoodValid, gCtxGoodMs, now, gCtxUpSeq, seqNow,
+                                 strcmp(gCtxApn, gSessApn) == 0)) {
+      Serial.print("lte pdp: keeping context (good ");
+      Serial.print((unsigned long)((now - gCtxGoodMs) / 1000UL));
+      Serial.println(" s ago, no pdpdeact)");
+      gCtxKept = true;
+      gPdpSub = 0;
+      gStep = 7;  // CGPADDR, then the listener only if it is not up
+      return;
+    }
+    if (active && ltePdpStale(gCtxUpSeq, seqNow)) Serial.println("lte pdp: pdpdeact since the context came up, rebuilding");
+    else if (active) Serial.println("lte pdp: context not fresh, rebuilding");
     // The UDP push socket lived on that context; reopen it later in this session.
     gPushUp = 0;
     gPushCloseFirst = 0;
@@ -4948,6 +4997,13 @@ static void pump(mesh::MainBoard& board) {
           gHsub = HSub::PdpReg;
           return;
         }
+        if (ltePdpStale(gPdpSeq0, gModem.pdpDeactSeq())) {
+          // The network dropped the context (+QIURC "pdpdeact") after it came up: rebuild now, no
+          // DNS round into a dead context.
+          Serial.println("lte pdp: pdpdeact before the request, rebuilding (no dns)");
+          if (startPdpRebuild("pdpdeact")) return;
+          gPdpSeq0 = gModem.pdpDeactSeq();  // no rebuild left: try the request as it is
+        }
         if (!gDnsSettled) {
           // Let the context settle before the first lookup.
           gDnsSettled = true;
@@ -4963,6 +5019,8 @@ static void pump(mesh::MainBoard& board) {
         gHsub = issue("AT+CEREG?", 5000) ? HSub::PdpRegWait : HSub::PdpAtt;
       } else if (gHsub == HSub::PdpAtt) {
         gHsub = issue("AT+CGATT?", 8000) ? HSub::PdpAttWait : HSub::PdpDeact;
+      } else if (gHsub == HSub::PdpProbe) {
+        gHsub = issue("AT+QIACT?", 8000) ? HSub::PdpProbeWait : HSub::PdpDeact;
       } else if (gHsub == HSub::PdpAttSet) {
         gHsub = issue("AT+CGATT=1", 60000) ? HSub::PdpAttSetWait : HSub::PdpDeact;
       } else if (gHsub == HSub::PdpDeact) {

@@ -38,7 +38,27 @@ int main() {
   // Check-in start never reuses a context from an earlier session (it goes stale on roaming SIMs
   // and stalls the first DNS lookup 49-62 s). Bench 2026-12-16/17: kept at 11 s worked, 1.5-4 min idle
   // never did, and a rebuild costs ~2 s. The update job still reuses right after a good check-in.
-  CHECK(!lteCheckinStartReusesCtx());
+  // Seq 3945: keep a context a request worked on a moment ago, with no pdpdeact since it came up.
+  CHECK(lteCheckinStartReusesCtx(true, true, 1000, 1000 + 12000, 7, 7, true));     // back-to-back check-in: keep
+  CHECK(lteCheckinStartReusesCtx(true, true, 1000, 1000 + 60000, 7, 7, true));     // edge of the window
+  CHECK(!lteCheckinStartReusesCtx(true, true, 1000, 1000 + 60001, 7, 7, true));    // older: rebuild
+  CHECK(!lteCheckinStartReusesCtx(true, true, 1000, 1000 + 12000, 7, 8, true));    // idle pdpdeact since: rebuild
+  CHECK(!lteCheckinStartReusesCtx(false, true, 1000, 1000 + 12000, 7, 7, true));   // QIACT? shows none: activate
+  CHECK(!lteCheckinStartReusesCtx(true, false, 1000, 1000 + 12000, 7, 7, true));   // never carried data: rebuild
+  CHECK(!lteCheckinStartReusesCtx(true, true, 1000, 1000 + 12000, 7, 7, false));   // APN changed: rebuild
+  CHECK(lteCheckinStartReusesCtx(true, true, 0xFFFFF000UL, 0x00001000UL, 65535, 65535, true));  // millis wrap, 8 s
+  CHECK(!lteCheckinStartReusesCtx(true, true, 1000, 1000 + 12000, 65535, 0, true)); // seq wrap still counts as a drop
+  // pdpdeact since the context came up: stale, rebuild before any DNS round.
+  CHECK(!ltePdpStale(3, 3));
+  CHECK(ltePdpStale(3, 4));
+  CHECK(ltePdpStale(65535, 0));
+  // Rebuild: QIACT alone when no context is active; QIDEACT+QIACT when active or unknown. Never heavier.
+  CHECK(lteRebuildPlan(true, false) == LTE_PDP_ACT_ONLY);
+  CHECK(lteRebuildPlan(true, true) == LTE_PDP_DEACT_ACT);
+  CHECK(lteRebuildPlan(false, false) == LTE_PDP_DEACT_ACT);
+  CHECK(lteRebuildPlan(false, true) == LTE_PDP_DEACT_ACT);
+  CHECK(lteRebuildPlan(true, lteCtxActiveText("+QIACT: 1,1,1,\"10.20.30.40\"\r\n\r\nOK")) == LTE_PDP_DEACT_ACT);
+  CHECK(lteRebuildPlan(true, lteCtxActiveText("OK")) == LTE_PDP_ACT_ONLY);
   CHECK(lteOtaCtxFresh(true, 1000, 1000 + 11000));       // update job right after a good check-in: reuse
   CHECK(!lteOtaCtxFresh(true, 1000, 1000 + 4 * 60000));  // idle 4 min: not fresh
   CHECK(!lteOtaCtxFresh(false, 1000, 2000));             // last check-in failed: not fresh

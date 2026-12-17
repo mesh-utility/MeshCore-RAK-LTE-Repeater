@@ -53,17 +53,36 @@ static inline bool lteDnsSettleAgain(int roundsDone, uint32_t usedMs, uint32_t l
 }
 
 // ---- Context reuse ----
-// A check-in ALWAYS rebuilds the data context at its start (AT+QIDEACT / QICSGP / QIACT). A context
-// kept from an earlier session silently goes stale on roaming SIMs (Verizon / T-Mobile): the modem
-// still reports it active and registered, but the first DNS lookup on it gets no answer for 49-62 s.
-// Bench 2026-12-16/17: reuse worked only when it happened seconds after a good check-in, and a
-// rebuild costs about 2 s, so there is no reuse rule worth its risk at check-in start.
-// Reuse stays only where the context is known fresh:
-//  - requests inside the same check-in (no QIDEACT between them unless a rebuild is wanted), and
-//  - an update job started right after a good check-in (lteOtaCtxFresh below).
-// The UDP 4010 listener lives on the context, so it follows the same rule: a rebuild closes it, and
-// the check-in opens it again on the new context before the first request (pushSessionPlan).
-static inline bool lteCheckinStartReusesCtx() { return false; }
+// Seq 3945. A check-in keeps an active data context when a request on it worked a moment ago and
+// the network has not dropped it since (no +QIURC "pdpdeact" after it came up). Anything else is
+// rebuilt at check-in start (AT+QIDEACT / QICSGP / QIACT, or QIACT alone when none is active).
+// Bench 2026-12-17 (22fb538a, seq 3944): the start-of-check-in AT+QIDEACT/QIACT on a context that had
+// carried two good requests 7-14 s earlier answered in under 0.2 s, then the first lookup got no
+// answer, the modem dropped registration (CEREG 2, then 3) about 15 s later and the network sent
+// pdpdeact about 50 s after the QIDEACT; only after the re-attach did a new context carry data.
+// Every bench check-in that did that (ed7451d3, 22fb538a) paid 55-85 s. Requests inside one
+// check-in, and the update job right after one, have always worked on the kept context.
+// A kept context that turns out dead costs the 15 s lookup cap, then the normal rebuild.
+// The UDP 4010 listener lives on the context: kept with it, reopened after any rebuild.
+enum : uint32_t { LTE_CTX_REUSE_MS = 60000UL };
+static inline bool lteCheckinStartReusesCtx(bool active, bool goodValid, uint32_t goodMs, uint32_t nowMs,
+                                            uint16_t ctxSeq, uint16_t seqNow, bool sameApn) {
+  if (!active || !goodValid || !sameApn) return false;
+  if (ctxSeq != seqNow) return false;  // the network dropped it (pdpdeact) since it came up
+  return (uint32_t)(nowMs - goodMs) <= LTE_CTX_REUSE_MS;
+}
+
+// A pdpdeact since the context came up: it is gone on the network side. Rebuild before the next
+// request instead of sending a DNS lookup into it (no 15 s wasted lookup round).
+static inline bool ltePdpStale(uint16_t ctxSeq, uint16_t seqNow) { return ctxSeq != seqNow; }
+
+// Rebuild, after registration is back (CEREG 1/5, CGATT 1): AT+QIACT? first. No active context:
+// AT+QIACT alone (nothing to tear down). Active (or the query failed): AT+QIDEACT then AT+QIACT,
+// as the TCP/IP manual asks after pdpdeact. No CGATT=0, no CFUN, no modem restart.
+enum : int { LTE_PDP_ACT_ONLY = 1, LTE_PDP_DEACT_ACT = 2 };
+static inline int lteRebuildPlan(bool probed, bool active) {
+  return (probed && !active) ? LTE_PDP_ACT_ONLY : LTE_PDP_DEACT_ACT;
+}
 
 // An update job started right after a good check-in may use that check-in's context.
 enum : uint32_t { LTE_OTA_REUSE_MS = 180000UL };
