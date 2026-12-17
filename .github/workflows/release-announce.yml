@@ -1,0 +1,108 @@
+name: Announce release (Discord)
+
+# Posts a published release of this repo to the Discord repeater new-release
+# channel. Runs on the release "published" event, so it also covers releases
+# published by hand (gh CLI or the web UI) outside "Release (beta)". It needs no
+# environment approval and is not in the "release" concurrency group, so a
+# stalled release run cannot block it. Releases published by "Release (beta)"
+# itself use GITHUB_TOKEN, which does not fire this event; that workflow
+# announces those itself, so nothing is posted twice.
+# workflow_dispatch reposts one tag by hand (for example a missed release).
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to announce (for example v1.0.0-beta.4)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: discord-announce-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  announce:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Announce to Discord
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_LTE_REPEATER_RELEASE_WEBHOOK }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          set +x
+          python3 <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          import urllib.error
+          import urllib.request
+
+          webhook = (os.environ.get("DISCORD_WEBHOOK") or "").strip()
+          if not webhook:
+              print("::warning::Discord announcement skipped: webhook secret is empty")
+              sys.exit(0)
+
+          tag = (os.environ.get("TAG") or "").strip()
+          if not tag or tag == "beta":
+              print("Discord announcement skipped: no tag or rolling tag beta")
+              sys.exit(0)
+
+          repo = os.environ.get("GITHUB_REPOSITORY") or ""
+          try:
+              raw = subprocess.check_output(
+                  ["gh", "release", "view", tag, "--repo", repo,
+                   "--json", "name,body,isDraft"],
+                  text=True,
+              )
+          except subprocess.CalledProcessError:
+              print("::error::Discord announcement failed: could not read GitHub release " + tag)
+              sys.exit(1)
+
+          rel = json.loads(raw)
+          if rel.get("isDraft"):
+              print("Discord announcement skipped: release is a draft")
+              sys.exit(0)
+
+          notes = rel.get("body") or ""
+          if len(notes) > 1500:
+              notes = notes[:1500].rstrip() + "…"
+
+          payload = {
+              "username": "LTE Rptr Release",
+              "allowed_mentions": {"parse": []},
+              "embeds": [{
+                  "title": rel.get("name") or tag,
+                  "url": f"https://github.com/{repo}/releases/tag/{tag}",
+                  "description": notes,
+              }],
+          }
+          req = urllib.request.Request(
+              webhook,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={"Content-Type": "application/json",
+                       "User-Agent": "mesh-utility-release-announce"},
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  status = resp.getcode()
+          except urllib.error.HTTPError as e:
+              print(f"::error::Discord announcement failed: HTTP status {e.code}")
+              sys.exit(1)
+          except Exception:
+              print("::error::Discord announcement failed: Discord unavailable")
+              sys.exit(1)
+
+          if not 200 <= status < 300:
+              print(f"::error::Discord announcement failed: HTTP status {status}")
+              sys.exit(1)
+          print("Discord announcement posted for " + tag)
+          PY

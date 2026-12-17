@@ -116,20 +116,36 @@ jobs:
           python3 tools/rak-lte/make-ota-manifest.py dist-release/rak-lte.manifest --verify "$RELEASE_PUBKEY"
           grep -q "^seq=${SEQ}$" dist-release/rak-lte.manifest
       - name: Publish prerelease and update the beta channel
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.build.outputs.version }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist-release/* \
-            --repo "${GITHUB_REPOSITORY}" --prerelease --verify-tag \
-            --title "MeshCore RAK LTE Repeater ${VERSION}" \
-            --notes "Beta build. Flash the .uf2 or .zip by USB, or update over LTE (signed manifest: rak-lte.manifest)."
+          # A release for this tag was already published by hand (with its own
+          # signed manifest): leave it and the beta channel untouched instead of
+          # failing or overwriting its files. Its Discord post comes from
+          # release-announce.yml, which fired when it was published.
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" > /dev/null 2>&1; then
+            echo "::notice::Release ${GITHUB_REF_NAME} already exists; not overwriting it or the beta channel"
+            echo "created=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          else
+            gh release create "${GITHUB_REF_NAME}" dist-release/* \
+              --repo "${GITHUB_REPOSITORY}" --prerelease --verify-tag \
+              --title "MeshCore RAK LTE Repeater ${VERSION}" \
+              --notes "Beta build. Flash the .uf2 or .zip by USB, or update over LTE (signed manifest: rak-lte.manifest)."
+            echo "created=true" >> "$GITHUB_OUTPUT"
+          fi
           if ! gh release view beta --repo "${GITHUB_REPOSITORY}" > /dev/null 2>&1; then
             gh release create beta --repo "${GITHUB_REPOSITORY}" --prerelease --target "${GITHUB_SHA}" \
               --title "Beta channel" --notes "Rolling beta OTA channel. Holds only rak-lte.manifest, which points at the newest beta image."
           fi
           gh release upload beta dist-release/rak-lte.manifest --repo "${GITHUB_REPOSITORY}" --clobber
       - name: Announce to Discord
+        # Only for a release this run created with GITHUB_TOKEN (that does not
+        # fire the release event). Hand-published releases are announced by
+        # release-announce.yml.
+        if: steps.publish.outputs.created == 'true'
         continue-on-error: true
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_LTE_REPEATER_RELEASE_WEBHOOK }}
