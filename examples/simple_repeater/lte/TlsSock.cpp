@@ -211,6 +211,7 @@ void tsReqTo10(char* req, size_t len) {
 #include <nrf_sdm.h>
 #include "ModemPolicy.h"
 #include "PdpPolicy.h"
+#include "DnsLookup.h"
 #include "TlsAnchors.h"
 
 namespace {
@@ -233,11 +234,27 @@ using St = BG77Modem::Status;
 
 bool overLimit() { return (uint32_t)(millis() - gT0) > gJ->limitMs; }
 
+// pdpdeact watch: on while a DNS lookup runs. The network dropping the context (+QIURC "pdpdeact")
+// ends the command in flight at once (result Timeout) instead of waiting out its timeout.
+bool gWatchPdp = false;
+uint16_t gPdpBase = 0;  // pdpDeactSeq() when the context came up (or when the job started)
+
 St waitSt() {
   for (;;) {
     gM->poll();
     St s = gM->takeStatus();
     if (s != St::Pending && s != St::None) return s;
+    if (gWatchPdp && gM->pdpDeactSeq() != gPdpBase) {
+      gM->cancelAt();
+      gM->takeStatus();
+      // Keep reading for a moment: URCs are still noted for the check-in loop, and a late reply to the
+      // cancelled command lands in the Ready state, where it is ignored.
+      for (int i = 0; i < 30; i++) {
+        gM->poll();
+        vTaskDelay(pdMS_TO_TICKS(10));
+      }
+      return St::Timeout;
+    }
     vTaskDelay(1);
   }
 }
@@ -253,11 +270,11 @@ St atUrc(const char* cmd, uint32_t ms, const char* urc) {
 }
 
 // QIRD into dst. Returns bytes read (0 = nothing buffered) or -1.
-int qird(int id, uint8_t* dst, size_t cap) {
+int qird(int id, uint8_t* dst, size_t cap, uint32_t ms = 10000UL) {
   if (cap > 1500) cap = 1500;
   char cmd[32];
   snprintf(cmd, sizeof(cmd), "AT+QIRD=%d,%u", id, (unsigned)cap);
-  if (!gM->startCaptureKey(cmd, dst, (uint16_t)cap, 10000, "+QIRD:")) return -1;
+  if (!gM->startCaptureKey(cmd, dst, (uint16_t)cap, ms, "+QIRD:")) return -1;
   St s = waitSt();
   if (s != St::Ok) return -1;
   return (int)gM->captureLen();
@@ -282,10 +299,10 @@ bool sendHex(int id, const uint8_t* d, size_t n, uint32_t sendMs = 30000UL) {
   return true;
 }
 
-void closeSock(int id) {
+void closeSock(int id, uint32_t ms = 8000UL) {
   char cmd[24];
   snprintf(cmd, sizeof(cmd), "AT+QICLOSE=%d,5", id);
-  at(cmd, 8000);
+  at(cmd, ms);
 }
 
 // "+QIOPEN: <id>,<err>"
@@ -302,80 +319,79 @@ bool fail(const char* why) {
   return false;
 }
 
-bool networkDns(char* d1, size_t c1, char* d2, size_t c2) {
+bool networkDns(char* d1, size_t c1, char* d2, size_t c2, uint32_t ms = 8000UL) {
   d1[0] = d2[0] = 0;
-  if (at("AT+CGCONTRDP=1", 8000) != St::Ok) return false;
+  if (at("AT+CGCONTRDP=1", ms) != St::Ok) return false;
   lteParseContRdpDns(gM->response(), d1, c1, d2, c2);
   return d1[0] != 0;
 }
 
-// One server. attempts: query sends per server (the first round sends twice, the settle rounds once).
-// capMs: time this server may take in all (open, send, wait), 0 = no cap. The first lookup on a
-// context passes a share of LTE_DNS_FIRST_CAP_MS so it cannot stall for 49-62 s on a stale context.
-bool lookupOne(const char* server, uint8_t* buf, size_t cap, int attempts = 2, uint32_t capMs = 0) {
-  uint32_t tStart = millis();
-  uint16_t id = (uint16_t)(micros() ^ (millis() << 3));
-  int ql = tsDnsBuildQuery(buf, cap, gJ->host, id);
-  if (ql < 0) return fail("dns name");
-  closeSock(kUdpId);
-  char cmd[80];
-  snprintf(cmd, sizeof(cmd), "AT+QIOPEN=1,%d,\"UDP\",\"%s\",53,0,0", kUdpId, server);
-  char urc[20];
-  snprintf(urc, sizeof(urc), "+QIOPEN: %d,", kUdpId);
-  uint32_t openMs = capMs ? lteDnsStepMs(20000UL, lteDnsLeftMs(tStart, millis(), capMs)) : 20000UL;
-  if (openMs == 0 || atUrc(cmd, openMs, urc) != St::Urc || openErr(kUdpId) != 0) {
-    closeSock(kUdpId);
-    return fail(openMs == 0 ? "dns no answer" : "dns udp open");
+// The modem side of one DNS round (DnsLookup.h runs the control flow and the deadline).
+struct DnsOps {
+  uint8_t* buf;   // query, then the reply is read into rx
+  size_t cap;
+  int ql = 0;
+  uint16_t id = 0;
+  uint32_t now() { return millis(); }
+  bool pdpDeact() { return gM->pdpDeactSeq() != gPdpBase; }
+  bool networkDns(uint32_t ms, char* d1, size_t c1, char* d2, size_t c2) { return ::networkDns(d1, c1, d2, c2, ms); }
+  void closeUdp(uint32_t ms) { closeSock(kUdpId, ms); }
+  bool openUdp(const char* server, uint32_t ms) {
+    id = (uint16_t)(micros() ^ (millis() << 3));
+    ql = tsDnsBuildQuery(buf, cap, gJ->host, id);
+    if (ql < 0) return false;
+    char cmd[80];
+    snprintf(cmd, sizeof(cmd), "AT+QIOPEN=1,%d,\"UDP\",\"%s\",53,0,0", kUdpId, server);
+    char urc[20];
+    snprintf(urc, sizeof(urc), "+QIOPEN: %d,", kUdpId);
+    if (atUrc(cmd, ms, urc) != St::Urc || openErr(kUdpId) != 0) return false;
+    snprintf(gJ->dns, sizeof(gJ->dns), "%s", server);  // kept only if the lookup then succeeds
+    return true;
   }
-  bool ok = false;
-  for (int attempt = 0; attempt < attempts && !ok; attempt++) {
-    uint32_t left = capMs ? lteDnsLeftMs(tStart, millis(), capMs) : 0xFFFFFFFFUL;
-    if (left == 0) break;
-    if (!sendHex(kUdpId, buf, (size_t)ql, capMs ? lteDnsStepMs(30000UL, left) : 30000UL)) break;
-    uint32_t t0 = millis();
-    // Wait for the answer: 4 s per send, and never past this server's cap.
-    while ((uint32_t)(millis() - t0) < 4000UL && (!capMs || lteDnsLeftMs(tStart, millis(), capMs) > 0)) {
-      static uint8_t rx[600];
-      int got = qird(kUdpId, rx, sizeof(rx));
-      if (got < 0) break;
-      if (got > 0) {
-        if (tsDnsParseA(rx, (size_t)got, id, gJ->ip, sizeof(gJ->ip))) ok = true;
-        break;
-      }
-      vTaskDelay(pdMS_TO_TICKS(200));
-    }
+  bool sendQuery(uint32_t ms) { return ql > 0 && sendHex(kUdpId, buf, (size_t)ql, ms); }
+  int readAnswer(uint32_t ms) {
+    static uint8_t rx[600];
+    int got = qird(kUdpId, rx, sizeof(rx), ms);
+    if (got < 0) return -1;
+    if (got == 0) return 0;
+    return tsDnsParseA(rx, (size_t)got, id, gJ->ip, sizeof(gJ->ip)) ? 1 : -1;
   }
-  closeSock(kUdpId);
-  if (!ok) return fail("dns no answer");
-  snprintf(gJ->dns, sizeof(gJ->dns), "%s", server);
-  return true;
-}
+  void pause(uint32_t ms) { vTaskDelay(pdMS_TO_TICKS(ms)); }
+};
 
-// Both network DNS servers, in order. DNS comes only from the network (CGCONTRDP): no public server, no cached address.
-// firstCap: this is the first lookup on the context. The whole call, both servers, then takes at most
-// LTE_DNS_FIRST_CAP_MS (15 s), split evenly so a dead first server leaves the second its turn.
-bool lookupBoth(const char* d1, const char* d2, uint8_t* buf, size_t cap, int attempts, bool firstCap = false) {
-  uint32_t t0 = millis();
-  uint32_t share1 = 0;
-  if (firstCap) share1 = lteDnsServerShareMs(LTE_DNS_FIRST_CAP_MS, d2[0] ? 2 : 1);
-  bool ok = lookupOne(d1, buf, cap, attempts, share1);
-  if (!ok && d2[0] && !overLimit()) {
-    uint32_t share2 = 0;
-    if (firstCap) {
-      uint32_t left = lteDnsLeftMs(t0, millis(), LTE_DNS_FIRST_CAP_MS);
-      if (left < LTE_DNS_MIN_STEP_MS) return false;  // cap spent: fail now, the check-in rebuilds
-      share2 = left;
-    }
-    ok = lookupOne(d2, buf, cap, attempts, share2);
+// One lookup round: AT+CGCONTRDP, then both network DNS servers, under ONE 15 s deadline with the
+// pdpdeact watch on. d1/d2 get the network's servers. Sets gJ->why. *leftMs: budget left.
+// DNS comes only from the network (CGCONTRDP): no public server, no cached address.
+int dnsRound(char* d1, size_t c1, char* d2, size_t c2, int attempts, uint32_t* leftMs) {
+  static uint8_t q[300];
+  DnsOps ops;
+  ops.buf = q;
+  ops.cap = sizeof(q);
+  d1[0] = d2[0] = 0;
+  gWatchPdp = true;
+  int oc = lteDnsRound(ops, LTE_DNS_FIRST_CAP_MS, attempts, d1, c1, d2, c2, leftMs);
+  gWatchPdp = false;
+  if (oc == LTE_DNS_OK) {
+    gJ->why[0] = 0;
+  } else if (oc == LTE_DNS_PDPDEACT) {
+    fail("dns pdpdeact");
+  } else if (oc == LTE_DNS_NO_SERVER) {
+    fail("no network dns");
+  } else if (oc == LTE_DNS_UDP_OPEN) {
+    fail("dns udp open");
+  } else {
+    fail("dns no answer");
   }
-  return ok;
+  if (oc != LTE_DNS_OK) gJ->dns[0] = 0;
+  return oc;
 }
 
 // After a lookup miss: is the modem registered right now (CEREG 1/5)? Then the settle rounds are
 // skipped (lteDnsSettleWorth) and the caller rebuilds the context at once.
-bool regNowOk() {
+bool regNowOk(uint32_t leftMs) {
   if (overLimit()) return true;  // no time to settle either way
-  int reg = (at("AT+CEREG?", 5000) == St::Ok) ? lteParseCeregStat(gM->response()) : -1;
+  uint32_t ms = leftMs < 5000UL ? leftMs : 5000UL;
+  int reg = (at("AT+CEREG?", ms) == St::Ok) ? lteParseCeregStat(gM->response()) : -1;
   return !lteDnsSettleWorth(reg);
 }
 
@@ -741,24 +757,27 @@ void jobBody() {
     fail("clock not set");
     return;
   }
-  // 1. Network DNS servers, fresh each request.
+  // 1. Network DNS servers (CGCONTRDP), then the lookup: one 15 s deadline for the whole round, and a
+  // pdpdeact ends it at once. The context's pdpdeact count is the one the check-in took when the
+  // context came up (j->pdpSeqValid), else the count now.
+  gPdpBase = j->pdpSeqValid ? j->pdpSeq0 : gM->pdpDeactSeq();
   char d1[20], d2[20];
-  if (!networkDns(d1, sizeof(d1), d2, sizeof(d2))) {
-    fail("no network dns");
-    return;
-  }
   uint32_t t = millis();
   {
-    uint8_t q[300];
-    // First lookup on this context: capped at 15 s in all (lookupBoth firstCap).
-    bool ok = lookupBoth(d1, d2, q, sizeof(q), 2, true);
-    // Registered with no answer: a dead bearer, rebuild now. Searching: settle, then look up again.
-    for (int r = 0; !ok && !regNowOk() && lteDnsSettleAgain(r, (uint32_t)(millis() - gT0), j->limitMs); r++) {
+    uint32_t left = 0;
+    int oc = dnsRound(d1, sizeof(d1), d2, sizeof(d2), 2, &left);
+    if (oc == LTE_DNS_NO_SERVER) return;  // why: no network dns
+    bool ok = (oc == LTE_DNS_OK);
+    // A miss with the budget spent, or after pdpdeact: the context is bad, rebuild now. Registered
+    // with no answer is a dead bearer too. Only a modem still searching settles first.
+    for (int r = 0; !ok && lteDnsMissCheckReg(oc, left) && !regNowOk(left) &&
+                    lteDnsSettleAgain(r, (uint32_t)(millis() - gT0), j->limitMs);
+         r++) {
       if (!dnsSettle()) break;
-      if (!networkDns(d1, sizeof(d1), d2, sizeof(d2))) break;
-      ok = lookupBoth(d1, d2, q, sizeof(q), 1);
+      oc = dnsRound(d1, sizeof(d1), d2, sizeof(d2), 1, &left);
+      ok = (oc == LTE_DNS_OK);
+      if (oc == LTE_DNS_NO_SERVER) break;
     }
-    if (ok) j->why[0] = 0;
     if (!ok && j->allowRebuild && !overLimit()) {
       // A carrier change can leave the data context without traffic. Rebuild it once (no modem restart).
       j->rebuilt = true;
@@ -768,14 +787,16 @@ void jobBody() {
         return;
       }
       vTaskDelay(pdMS_TO_TICKS(2000));
-      if (networkDns(d1, sizeof(d1), d2, sizeof(d2))) {
-        ok = lookupBoth(d1, d2, q, sizeof(q), 2);
-        // The new context: settle only while the modem is searching.
-        for (int r = 0; !ok && !regNowOk() && lteDnsSettleAgain(r, (uint32_t)(millis() - gT0), j->limitMs); r++) {
-          if (!dnsSettle()) break;
-          if (!networkDns(d1, sizeof(d1), d2, sizeof(d2))) break;
-          ok = lookupBoth(d1, d2, q, sizeof(q), 1);
-        }
+      gPdpBase = gM->pdpDeactSeq();  // the new context
+      oc = dnsRound(d1, sizeof(d1), d2, sizeof(d2), 2, &left);
+      ok = (oc == LTE_DNS_OK);
+      // The new context: settle only while the modem is searching.
+      for (int r = 0; !ok && oc != LTE_DNS_NO_SERVER && lteDnsMissCheckReg(oc, left) && !regNowOk(left) &&
+                      lteDnsSettleAgain(r, (uint32_t)(millis() - gT0), j->limitMs);
+           r++) {
+        if (!dnsSettle()) break;
+        oc = dnsRound(d1, sizeof(d1), d2, sizeof(d2), 1, &left);
+        ok = (oc == LTE_DNS_OK);
       }
     }
     if (!ok) return;

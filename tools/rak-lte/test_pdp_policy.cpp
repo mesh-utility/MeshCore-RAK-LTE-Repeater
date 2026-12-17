@@ -122,24 +122,7 @@ int main() {
   CHECK(lteDnsServerShareMs(15000, 2) == 7500);
   CHECK(lteDnsServerShareMs(15000, 1) == 15000);
   CHECK(lteDnsServerShareMs(15000, 0) == 15000);
-  CHECK(lteDnsStepMs(20000, 7500) == 7500);   // QIOPEN 20 s is cut to the share
-  CHECK(lteDnsStepMs(30000, 15000) == 15000);
-  CHECK(lteDnsStepMs(4000, 9000) == 4000);
-  CHECK(lteDnsStepMs(20000, 300) == LTE_DNS_MIN_STEP_MS);
-  CHECK(lteDnsStepMs(20000, 0) == 0);
-  {
-    // Worst case: server 1 hangs its whole share, server 2 gets what is left. Each modem step is
-    // cut to what is left, so the first lookup ends by ~15 s plus one 1 s minimum step.
-    uint32_t t = 0, cap = LTE_DNS_FIRST_CAP_MS;
-    uint32_t s1 = lteDnsServerShareMs(cap, 2);
-    t += lteDnsStepMs(20000, lteDnsLeftMs(0, t, s1));       // QIOPEN of server 1 hangs the whole share
-    CHECK(t == 7500);
-    uint32_t left = lteDnsLeftMs(0, t, cap);
-    CHECK(left == 7500);
-    t += lteDnsStepMs(20000, left);                         // server 2 hangs too
-    CHECK(t == 15000);
-    CHECK(lteDnsLeftMs(0, t, cap) == 0);                    // spent: the check-in rebuilds the context
-  }
+  // (The lookup flow itself, every AT command under the 15 s deadline, is tested in test_dns_lookup.cpp.)
   // Then the rebuild is still capped at two per session and fits the 180 s session.
   {
     int rb = 0;

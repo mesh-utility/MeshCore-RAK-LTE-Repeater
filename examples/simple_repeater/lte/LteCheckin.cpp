@@ -395,6 +395,7 @@ static bool gTlsSaw = false;
 static int gCfgStep = 0;
 static_assert(sizeof(gJson) + 400 <= sizeof(gHttp), "HTTP buffer must fit headers+JSON");
 static HSub gHsub = HSub::Prep;
+static uint16_t gPdpSeq0 = 0;     // BG77Modem::pdpDeactSeq() when this session's data context came up (TLS job: pdpdeact after it aborts DNS)
 static uint8_t gPdpRebuilds = 0;  // data-context rebuilds this session (lteRebuildAllowed, max 2)
 static uint8_t gPdpActTry = 0;
 static uint32_t gOtaFollowAt = 0;     // last follow-up check-in after a failed update
@@ -1703,6 +1704,7 @@ static void sessionCommon(Goal goal) {
   gGoal = goal;
   gDoEnroll = (goal == Goal::Checkin) && enrollPending() && urlUsable();
   gSessionT0 = millis();
+  gPdpSeq0 = gModem.pdpDeactSeq();
   gPushSessTries = 0;
   gHaveRf = false;
   gReg = -1;
@@ -2723,6 +2725,7 @@ static void httpOnResult(BG77Modem::Status st) {
   if (gHsub == HSub::PdpQWait) {
     bool ip = strstr(gModem.response(), "+QIACT: 1,1,1,\"") != nullptr;
     Serial.println(ip ? "lte pdp: context active, ip ok" : "lte pdp: context has no ip");
+    gPdpSeq0 = gModem.pdpDeactSeq();  // the rebuilt context is up now
     gAwait = false;
     if (!ip && gPdpActTry < 2) {
       gPdpActTry++;
@@ -2772,6 +2775,8 @@ static bool startTlsJob() {
   j.resp = (char*)gCap;
   j.respCap = (uint16_t)sizeof(gCap);
   j.limitMs = 90000UL;
+  j.pdpSeqValid = true;
+  j.pdpSeq0 = gPdpSeq0;
   j.allowRebuild = false;  // check-in rebuilds the data context itself (tlsDeliver)
   gTlsPending = true;
   if (!tlsSockStart(&gModem, &j)) {
@@ -3409,6 +3414,7 @@ static void onCheckin(BG77Modem::Status st) {
   if (gStep == 4 && st == BG77Modem::Status::Ok) noteModemFw(gModem.response());
   if (gStep == 7) {
     noteSignal(gModem.response());
+    gPdpSeq0 = gModem.pdpDeactSeq();  // CGPADDR answered: the context is up now
     if (gIp[0] == 0) {
       failSession("no ip");
       return;

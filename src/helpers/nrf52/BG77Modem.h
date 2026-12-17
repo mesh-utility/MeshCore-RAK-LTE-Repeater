@@ -105,6 +105,14 @@ public:
   // Returns true when dst got text. Clears the side buffer.
   bool takeIdleUrc(char* dst, size_t cap);
 
+  // Count of +QIURC: "pdpdeact" lines seen (any state, wraps). Does not consume the idle buffer,
+  // so the check-in loop still logs the URC. A lookup that started on a context compares it with
+  // the count taken when the context came up: a change means the network dropped the context.
+  uint16_t pdpDeactSeq() const { return _pdpDeactSeq; }
+  // Give up on the AT command in flight now (result Timeout) instead of waiting out its timeout.
+  // A late reply is ignored (Ready state); the next command clears the buffer first.
+  void cancelAt();
+
   bool takeRiWake();
   void enableRiWake(bool on);
   static bool riPinConfigured();
@@ -149,6 +157,7 @@ private:
   char _idle[480];
   uint16_t _idleN = 0;
   uint16_t _rawLeft = 0;
+  uint16_t _pdpDeactSeq = 0;
 
   uint8_t* _capDst = nullptr;
   uint16_t _capCap = 0;

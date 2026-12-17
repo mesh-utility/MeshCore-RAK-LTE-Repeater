@@ -146,12 +146,13 @@ enum : int { LTE_MODEM_DOWN = 0, LTE_MODEM_IDLE = 1, LTE_MODEM_AT = 2 };
 static inline bool ltePushSocketLost(int link) { return link == LTE_MODEM_DOWN; }
 
 // ---- First DNS attempt cap ----
-// The first lookup on a context (both network DNS servers, CGCONTRDP only: no public server, no
-// cached address) is capped at 15 s in total, open + send + wait included. A bench check-in spent
-// 49-62 s on it before the rebuild that fixed it. When the cap runs out the lookup fails with
-// "dns no answer" and the check-in rebuilds the context (lteRebuildAllowed, two per session).
+// A lookup round (AT+CGCONTRDP, then both network DNS servers: no public server, no cached address)
+// takes at most 15 s in all, every AT command included (see DnsLookup.h). Bench check-ins spent
+// 42-62 s on it before the rebuild that fixed it. When the cap runs out, or the network drops the
+// context (+QIURC "pdpdeact"), the lookup fails and the check-in rebuilds the context
+// (lteRebuildAllowed, two per session).
 enum : uint32_t { LTE_DNS_FIRST_CAP_MS = 15000UL };
-enum : uint32_t { LTE_DNS_MIN_STEP_MS = 1000UL };  // less than this left: no point starting another step
+enum : uint32_t { LTE_DNS_MIN_STEP_MS = 1000UL };  // less than this left: do not start another AT command
 
 // Milliseconds left of capMs since startMs (wrap safe). 0 when spent.
 static inline uint32_t lteDnsLeftMs(uint32_t startMs, uint32_t nowMs, uint32_t capMs) {
@@ -164,12 +165,4 @@ static inline uint32_t lteDnsLeftMs(uint32_t startMs, uint32_t nowMs, uint32_t c
 static inline uint32_t lteDnsServerShareMs(uint32_t leftMs, int serversLeft) {
   if (serversLeft < 1) serversLeft = 1;
   return leftMs / (uint32_t)serversLeft;
-}
-
-// Timeout for one modem command inside a lookup: its normal limit, cut to what is left of the
-// server's share (never below LTE_DNS_MIN_STEP_MS while any time is left, 0 when none is).
-static inline uint32_t lteDnsStepMs(uint32_t normalMs, uint32_t leftMs) {
-  if (leftMs == 0) return 0;
-  uint32_t t = normalMs < leftMs ? normalMs : leftMs;
-  return t < LTE_DNS_MIN_STEP_MS ? LTE_DNS_MIN_STEP_MS : t;
 }

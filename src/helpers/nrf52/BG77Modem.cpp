@@ -81,6 +81,7 @@ static int recvPayloadLen(const char* line) {
 void BG77Modem::noteIdleLine(const char* line) {
   if (!line || !line[0]) return;
   if (!strstr(line, "+QIURC:") && !strstr(line, "+QIOPEN:") && !strstr(line, "+CEREG:") && !strstr(line, "+QPING:")) return;
+  if (strstr(line, "+QIURC: \"pdpdeact\"")) _pdpDeactSeq++;
   int raw = recvPayloadLen(line);
   if (raw > 0) _rawLeft = (uint16_t)raw;
   size_t L = strlen(line);
@@ -101,6 +102,11 @@ void BG77Modem::noteIdleLine(const char* line) {
   _idleN = (uint16_t)(_idleN + L);
   _idle[_idleN++] = '\n';
   _idle[_idleN] = 0;
+}
+
+void BG77Modem::cancelAt() {
+  if (_st == St::WaitAt || _st == St::DrainData) finish(Status::Timeout);
+  else if (_st == St::Capture) finishCapture(false);
 }
 
 bool BG77Modem::takeIdleUrc(char* dst, size_t cap) {

@@ -97,6 +97,32 @@ int main() {
     bool ok = run(m, 120000);
     CHECK(ok && g_on && g_pulses == 2, "cold start, wedged on: re-pulsed once, ends on");
   }
+  { // pdpdeact URC: counted in any state without eating the idle buffer; cancelAt ends the command in flight
+    reset(true, false);
+    BG77Modem m; m.begin();
+    m.startPowerOn();
+    bool ok = run(m, 60000);
+    CHECK(ok && m.pdpDeactSeq() == 0, "ready, no pdpdeact yet");
+    say("\r\n+QIURC: \"pdpdeact\",1\r\n");
+    m.poll();
+    CHECK(m.pdpDeactSeq() == 1, "pdpdeact URC while idle is counted");
+    char idle[200];
+    CHECK(m.takeIdleUrc(idle, sizeof(idle)) && strstr(idle, "pdpdeact"), "pdpdeact URC still reaches the idle buffer");
+    CHECK(m.startAt("AT+QIOPEN", 20000), "command started");
+    say("\r\n+QIURC: \"pdpdeact\",1\r\n");
+    m.poll();
+    CHECK(m.pdpDeactSeq() == 2, "pdpdeact URC during a command is counted");
+    CHECK(m.takeStatus() == BG77Modem::Status::Pending, "command still pending");
+    m.cancelAt();
+    CHECK(m.takeStatus() == BG77Modem::Status::Timeout && m.isReady(), "cancelAt ends it now, result Timeout, ready again");
+    say("\r\nOK\r\n");  // the late reply of the cancelled command
+    m.poll();
+    CHECK(m.isReady() && m.takeStatus() == BG77Modem::Status::None, "late reply ignored");
+    CHECK(m.startAt("AT+QIACT?", 8000), "next command starts");
+    say("\r\n+QIURC: \"closed\",5\r\n");
+    m.poll();
+    CHECK(m.pdpDeactSeq() == 2, "other URCs are not counted");
+  }
   printf(fails ? "FAILED %d\n" : "PASS all BG77 pwrkey cases\n", fails);
   return fails ? 1 : 0;
 }
