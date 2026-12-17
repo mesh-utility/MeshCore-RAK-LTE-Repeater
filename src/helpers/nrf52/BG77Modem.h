@@ -123,7 +123,7 @@ private:
     Ready,
     WaitAt,
     DrainData,
-    PulseOff, // recover only: off pulse, then OffGap, then on pulse
+    PulseOff, // unused, kept for the state checks: recover is one pulse now
     Capture
   };
 
@@ -136,6 +136,7 @@ private:
   uint32_t _offMs = 0; // 0 = not powered off this boot; else millis at Off
   bool _readyUrc = false;
   bool _rebootWait = false;
+  bool _repulsed = false; // WaitRdy saw POWERED DOWN and re-pulsed once this cycle
   bool _uartOn = false;
   bool _gnssOn = false;
 

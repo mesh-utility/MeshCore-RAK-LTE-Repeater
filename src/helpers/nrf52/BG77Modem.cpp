@@ -15,9 +15,11 @@
 // interface is up only after the module has booted; +CPIN / +QUSIM settle
 // after RDY, so Ready is held kSettleMs past RDY before the first AT.
 static const uint32_t kPwrOnMs = 800;
-// Off pulse sits above the ON window (500-1000 ms) and inside the OFF window
-// (650-1500 ms), so it turns an on module off and does not turn an off module on.
-static const uint32_t kRecoverOffMs = 1200;
+// A PWRKEY pulse TOGGLES the BG77: an ~800 ms pulse turns an off module on and an
+// on module off, and so does a 1200 ms pulse (it is inside the 500-1500 ms range
+// the module accepts). The driver therefore never chains two pulses blindly; it
+// sends one, then reads what the module did (RDY = it came on, POWERED DOWN = it
+// was on and went off, so wait kMinOffMs and pulse once more).
 static const uint32_t kReadyMs = 25000;
 static const uint32_t kSettleMs = 2000;
 static const uint32_t kProbeMs = 2500;
@@ -145,6 +147,7 @@ void BG77Modem::begin() {
   _readyUrc = false;
   _rebootWait = false;
   _offMs = 0;
+  _repulsed = false;
   _idleN = 0;
   _idle[0] = 0;
   _rawLeft = 0;
@@ -226,6 +229,7 @@ bool BG77Modem::startPowerOn() {
       _st == St::WaitRdy || _st == St::Settle)
     return true;
   if (_st != St::Off) return false;
+  _repulsed = false;
   enableRiWake(false);
   // GNSS bias stays as the caller left it. lte gps drives it HIGH after RDY.
   pinMode(LTE_PWRKEY_PIN, OUTPUT);
@@ -262,13 +266,27 @@ void BG77Modem::startRecoverCycle() {
   enableRiWake(false);
   setGnssBias(false);
   pinMode(LTE_PWRKEY_PIN, OUTPUT);
-  digitalWrite(LTE_PWRKEY_PIN, HIGH);
-  _t0 = millis();
-  _st = St::PulseOff;
-  _rebootWait = false;
-  _readyUrc = false;
-  _status = Status::Pending;
-  clearRx();
+  digitalWrite(LTE_PWRKEY_PIN, LOW);
+  _repulsed = false;
+  uint32_t now = millis();
+  // One pulse only. If the module was off it comes on (RDY). If it was on it
+  // powers down (POWERED DOWN) and handleLine() pulses it back on after
+  // kMinOffMs, once per cycle. Never off pulse + gap + on pulse: on a module
+  // that is really off that turns it on and then straight back off.
+  if (_offMs != 0) {
+    uint32_t elapsed = (uint32_t)(now - _offMs);
+    if (elapsed < kMinOffMs) {
+      _readyUrc = false;
+      _rebootWait = false;
+      _status = Status::Pending;
+      _st = St::OffGap;
+      _t0 = now + (kMinOffMs - elapsed);
+      clearRx();
+      return;
+    }
+  }
+  if (!_uartOn) uartBegin();
+  beginPulse(now);
 }
 
 void BG77Modem::armRebootWait() {
@@ -525,6 +543,20 @@ void BG77Modem::handleLine(const char* line) {
     _offMs = now ? now : 1;
     _readyUrc = false;
     _rebootWait = false;
+    if (_st == St::WaitRdy) {
+      // Our on pulse found the module already on and switched it off. Pulse it
+      // back on after kMinOffMs, once per power-on/recover cycle (never a loop).
+      if (_repulsed) {
+        _st = St::Ready;
+        _status = Status::None;
+        return;
+      }
+      _repulsed = true;
+      _status = Status::Pending;
+      _st = St::OffGap;
+      _t0 = now + kMinOffMs;
+      return;
+    }
     _st = St::OffGap;
     _t0 = now + kMinOffMs;
     _status = Status::PowerDown;
@@ -615,7 +647,9 @@ void BG77Modem::poll() {
       break;
     case St::Probe:
       feed();
-      if (_st == St::Probe && (int32_t)(now - _deadline) >= 0) startRecoverCycle();
+      // No AT in kProbeMs: the module is off (or wedged). One on pulse, then read
+      // the result in WaitRdy; see startRecoverCycle() for why never two.
+      if (_st == St::Probe && (int32_t)(now - _deadline) >= 0) beginPulse(now);
       break;
     case St::OffGap:
       if ((int32_t)(now - _t0) >= 0) beginPulse(now);
@@ -658,14 +692,7 @@ void BG77Modem::poll() {
       feedCapture();
       if (_st == St::Capture && (int32_t)(now - _deadline) >= 0) finishCapture(false);
       break;
-    case St::PulseOff:
-      if ((uint32_t)(now - _t0) >= kRecoverOffMs) {
-        digitalWrite(LTE_PWRKEY_PIN, LOW);
-        _offMs = now ? now : 1;
-        _st = St::OffGap;
-        _t0 = now + kMinOffMs;
-        _status = Status::Pending;
-      }
+    case St::PulseOff: // unused: recover is a single on pulse now
       break;
   }
 }
