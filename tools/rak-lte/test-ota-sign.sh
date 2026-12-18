@@ -149,8 +149,8 @@ python3 "$HERE/make-ota-manifest.py" "$TD/fw.bin" \
   --url https://example.com/fw.bin \
   --no-seq \
   -o "$TD/defver.txt" || { say "FAIL default version"; exit 1; }
-if grep -q '^version=1.0.0-beta.4$' "$TD/defver.txt"; then
-  say "PASS default version 1.0.0-beta.4"
+if grep -q '^version=1.0.0-beta.5$' "$TD/defver.txt"; then
+  say "PASS default version 1.0.0-beta.5"
 else
   say "FAIL default version"
   fail=1
