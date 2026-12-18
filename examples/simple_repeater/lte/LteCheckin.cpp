@@ -13,6 +13,7 @@
 #include "AtCmd.h"
 #include "TlsSetup.h"
 #include "ModemPolicy.h"
+#include "PdpPolicy.h"
 #include "PushWake.h"
 #include "TlsSock.h"
 #include "CliParse.h"
@@ -166,7 +167,15 @@ enum class HSub : uint8_t {
   PdpAtt,
   PdpAttWait,
   PdpAttSet,
-  PdpAttSetWait
+  PdpAttSetWait,
+  PdpProbe,     // rebuild: AT+QIACT? before deciding QIDEACT+QIACT or QIACT alone
+  PdpProbeWait,
+  UserAt,      // portal "lte at": send the queued AT between the commands GET and the acks
+  UserAtWait,
+  PushClose,   // reopen the UDP listener after this session dropped the data context
+  PushCloseWait,
+  PushOpen,
+  PushOpenWait
 };
 
 static Adafruit_LittleFS* gFs = nullptr;
@@ -220,9 +229,14 @@ static uint8_t gPushUrcCfg = 0;
 static uint8_t gPushNeedQird = 0;
 static uint8_t gPushPendingWake = 0;
 static uint8_t gPushCloseFirst = 0;
+static int modemLink() {
+  if (gModem.isReady()) return LTE_MODEM_IDLE;
+  return gModem.isUp() ? LTE_MODEM_AT : LTE_MODEM_DOWN;
+}
 static uint8_t gPushYield = 0;
 static int gPushStep = 0;
 static uint32_t gPushRetry = 0;
+static uint8_t gPushSessTries = 0;  // listener opens tried in this check-in (PUSH_SESSION_TRIES max)
 static PushLimit gPushLim;
 
 static bool gLoggedToken = false;
@@ -383,8 +397,16 @@ static bool gTlsSaw = false;
 static int gCfgStep = 0;
 static_assert(sizeof(gJson) + 400 <= sizeof(gHttp), "HTTP buffer must fit headers+JSON");
 static HSub gHsub = HSub::Prep;
-static uint8_t gPdpRebuilds = 0;  // data-context rebuilds this session (max 1)
+static uint16_t gCtxUpSeq = 0;       // pdpDeactSeq() when the current data context came up (kept across sessions)
+static bool gCtxGoodValid = false;   // a check-in request worked on the current context
+static uint32_t gCtxGoodMs = 0;      // when (lteCheckinStartReusesCtx)
+static char gCtxApn[64];             // APN the current context was activated with
+static bool gCtxKept = false;        // this session kept the context (no QIDEACT/QIACT at its start)
+static uint16_t gPdpSeq0 = 0;     // BG77Modem::pdpDeactSeq() when this session's data context came up (TLS job: pdpdeact after it aborts DNS)
+static uint8_t gPdpRebuilds = 0;  // data-context rebuilds this session (lteRebuildAllowed, max 2)
 static uint8_t gPdpActTry = 0;
+static uint32_t gOtaFollowAt = 0;     // last follow-up check-in after a failed update
+static bool gOtaFollowHave = false;
 static uint8_t gPdpRegWaits = 0;
 static bool gPdpPrecheck = false;  // the pre-request registration check (not a rebuild yet)
 static bool gRegChecked = false;   // once per HTTP job
@@ -404,7 +426,7 @@ static bool gHttpOk = false;
 struct Pend {
   char id[24];
   char cmd[80];
-  char output[160];
+  char output[200];
 };
 static Pend gPend[kMaxPending];
 static int gPendN = 0;
@@ -412,11 +434,26 @@ static int gPendN = 0;
 struct Ack {
   char id[24];
   char cmd[80];
-  char output[120];
+  char output[200];
   char error[40];
 };
 static Ack gAcks[kMaxAcks];
 static int gAckN = 0;
+
+// Portal "cli lte at ..." commands from this check-in's GET. They run in the same
+// session, after the GET and before the acks, while the TLS socket is closed, and
+// their modem reply goes back on the ack. No later check-in is needed.
+static const int kMaxUserAt = 2;
+struct UserAt {
+  char id[24];
+  char cmd[80];
+  char at[AT_USER_MAX + 1];
+  uint16_t len;
+  uint32_t ms;
+};
+static UserAt gUserAt[kMaxUserAt];
+static int gUserAtN = 0;
+static int gUserAtIdx = 0;
 
 // After the clock check: numeric +CME error codes (the SIM-failure handling reads them).
 // There is no modem SSL or HTTP setup: TLS runs on the nRF52 (TlsSock.cpp).
@@ -1425,7 +1462,7 @@ static void savePending() {
   File f = gFs->open(kPendPath, FILE_O_WRITE);
   if (!f) return;
   for (int i = 0; i < gPendN; i++) {
-    char line[280];
+    char line[330];
     for (char* p = gPend[i].output; *p; p++) {
       if (*p == '\t' || *p == '\r' || *p == '\n') *p = ' ';
     }
@@ -1460,7 +1497,7 @@ static void loadPending() {
   if (!gFs || !gFs->exists(kPendPath)) return;
   File f = gFs->open(kPendPath, FILE_O_READ);
   if (!f) return;
-  static char buf[700];
+  static char buf[1100];
   size_t n = 0;
   while (f.available() && n + 1 < sizeof(buf)) buf[n++] = (char)f.read();
   f.close();
@@ -1674,6 +1711,9 @@ static void sessionCommon(Goal goal) {
   gGoal = goal;
   gDoEnroll = (goal == Goal::Checkin) && enrollPending() && urlUsable();
   gSessionT0 = millis();
+  gPdpSeq0 = gModem.pdpDeactSeq();
+  gCtxKept = false;
+  gPushSessTries = 0;
   gHaveRf = false;
   gReg = -1;
   gOp[0] = 0;
@@ -1903,7 +1943,9 @@ static bool buildStatusJson() {
   if (!jbAdd(gJson, sizeof(gJson), &u, ",\"msg\":\"")) return false;
   char msg[180];
   snapFromSession();
-  simFormatMsgTrack(msg, sizeof(msg), gMeshVer, gLastResult[0] ? gLastResult : "boot", &gSnap, &gTrack,
+  // The post is built mid-session: this session has no result yet, so the previous one's
+  // failure must not be reported as if it were this check-in (beta.3 rolling fix).
+  simFormatMsgTrack(msg, sizeof(msg), gMeshVer, lteMsgResultWord(gSessResult, gLastResult), &gSnap, &gTrack,
                     millis());
   if (!appendEsc(gJson, sizeof(gJson), &u, msg)) return false;
   if (!jbAdd(gJson, sizeof(gJson), &u, "\"")) return false;
@@ -1954,6 +1996,21 @@ static bool buildStatusJson() {
       gLocReqJson = LocReq::None;
     }
   }
+#if defined(LTE_OTA) && LTE_OTA
+  {
+    // Extra field: last update phase and result, so the portal can end a failed update without a
+    // status read. Left out at idle/none. Dropped if the buffer is tight, like dns_retries.
+    char ot[72];
+    if (lteOtaReportText(ot, sizeof(ot)) > 0) {
+      size_t m0 = u;
+      if (!jbAdd(gJson, sizeof(gJson), &u, ",\"ota\":\"") || !appendEsc(gJson, sizeof(gJson), &u, ot) ||
+          !jbAdd(gJson, sizeof(gJson), &u, "\"") || u + 80 >= sizeof(gJson)) {
+        u = m0;
+        gJson[u] = 0;
+      }
+    }
+  }
+#endif
   // push, then int, then iccid. Each rolls back on its own so a tight buffer
   // keeps the listener field ahead of the ICCID.
   if (gDnsCount) {
@@ -2118,6 +2175,8 @@ static void queueCli(const char* id, const char* text) {
   gWorkerCli = true;
   if (gExec) gExec(cmd, reply);
   gWorkerCli = false;
+  // Portal replies never carry an exact position or a full ICCID.
+  remoteRedact(reply, sizeof(reply));
   Pend& p = gPend[gPendN++];
   copyClip(p.id, sizeof(p.id), id);
   copyClip(p.cmd, sizeof(p.cmd), text);
@@ -2125,6 +2184,84 @@ static void queueCli(const char* id, const char* text) {
   savePending();
   // Same-session ack. Phase 3 posts it; a later check-in must not send it twice.
   addAck(id, text, reply, nullptr);
+}
+
+// Portal "lte at <cmd>" / "lte at! <sec> <cmd>". remoteCmdAllowed() already checked the AT text.
+static void queueUserAt(const char* id, const char* rest) {
+  AtUser u;
+  int sec = -1;
+  AtCliKind kind = atParseCli(rest, &sec, &u);
+  if (kind == AT_CLI_NONE || !u.ok) {
+    addAck(id, rest, "", "Err - lte at <cmd>");
+    return;
+  }
+  if (kind == AT_CLI_BANG && (sec < 1 || sec > REMOTE_AT_MAX_SEC)) {
+    addAck(id, rest, "", "Err - lte at! 1..60 s");
+    return;
+  }
+  if (gUserAtN >= kMaxUserAt) {
+    addAck(id, rest, "", "Err - 2 AT per check-in");
+    return;
+  }
+  UserAt& q = gUserAt[gUserAtN++];
+  copyClip(q.id, sizeof(q.id), id);
+  copyClip(q.cmd, sizeof(q.cmd), rest);
+  memcpy(q.at, u.text, u.len);
+  q.at[u.len] = 0;
+  q.len = u.len;
+  uint32_t ms = (kind == AT_CLI_BANG) ? (uint32_t)sec * 1000UL : gAtTimeoutMs;
+  if (ms > (uint32_t)REMOTE_AT_MAX_SEC * 1000UL) ms = (uint32_t)REMOTE_AT_MAX_SEC * 1000UL;
+  if (ms < 1000UL) ms = 1000UL;
+  q.ms = ms;
+}
+
+static void userAtAck(const UserAt& q, const char* output, const char* error) {
+  char out[200];
+  copyClip(out, sizeof(out), output ? output : "");
+  if (textHasExactPos(out)) copyClip(out, sizeof(out), "(position is serial only)");
+  remoteRedact(out, sizeof(out));
+  char clean[200];
+  sanitizeInto(clean, sizeof(clean), out);
+  addAck(q.id, q.cmd, clean, error);
+  if (gPendN < kMaxPending) {
+    Pend& p = gPend[gPendN++];
+    copyClip(p.id, sizeof(p.id), q.id);
+    copyClip(p.cmd, sizeof(p.cmd), q.cmd);
+    copyClip(p.output, sizeof(p.output), error && error[0] ? error : clean);
+    savePending();
+  }
+}
+
+// Called from prepHttp at the start of the ack phase. True when an AT was sent
+// (the session waits in UserAtWait), false when none is left.
+static bool startUserAt() {
+  while (gUserAtIdx < gUserAtN) {
+    UserAt& q = gUserAt[gUserAtIdx];
+    Serial.println("lte portal at: sending");
+    if (issueN(q.at, q.len, q.ms)) {
+      gHsub = HSub::UserAtWait;
+      return true;
+    }
+    gUserAtIdx++;
+    userAtAck(q, "", "Err - AT send failed");
+  }
+  return false;
+}
+
+static void finishUserAt(BG77Modem::Status st) {
+  gAwait = false;
+  gHsub = HSub::Prep;
+  if (gUserAtIdx >= gUserAtN) return;
+  UserAt& q = gUserAt[gUserAtIdx++];
+  char out[200];
+  respSummary(gModem.response(), out, sizeof(out), true);
+  const char* err = nullptr;
+  if (st == BG77Modem::Status::Timeout) err = "AT timeout";
+  else if (st != BG77Modem::Status::Ok) err = "AT error";
+  if (!out[0] && !err) copyClip(out, sizeof(out), "OK");
+  Serial.print("lte portal at: ");
+  Serial.println(err ? err : "done");
+  userAtAck(q, out, err);
 }
 
 static void handleWorkerCmd(const char* id, const char* command) {
@@ -2163,6 +2300,7 @@ static void handleWorkerCmd(const char* id, const char* command) {
   } else if (prefixLower(cmd, "cli ", &rest) || prefixLower(cmd, "cli\t", &rest)) {
     while (*rest == ' ') rest++;
     if (*rest == 0) addAck(id, "cli", "", "empty");
+    else if (strncmp(rest, "lte at ", 7) == 0 || strncmp(rest, "lte at! ", 8) == 0) queueUserAt(id, rest);
     else queueCli(id, rest);
   } else {
     addAck(id, cmd, "", "ignored");
@@ -2171,6 +2309,8 @@ static void handleWorkerCmd(const char* id, const char* command) {
 
 static void parseCommandBody(const char* buf) {
   gAckN = 0;
+  gUserAtN = 0;
+  gUserAtIdx = 0;
   LteCmdLine lines[kMaxAcks];
   int n = lteParseCommandLines(buf, lines, kMaxAcks);
   for (int i = 0; i < n; i++) handleWorkerCmd(lines[i].id, lines[i].text);
@@ -2345,6 +2485,7 @@ static bool prepHttp() {
     isGet = true;
     snprintf(path, sizeof(path), "/api/dev/%s/commands?src=checkin", gSessId);
   } else if (gHttpPhase == 3) {
+    if (gHttpIndex == 0 && startUserAt()) return true;
     if (gHttpIndex >= gAckN) {
       gHttpPhase = 4;
       return true;
@@ -2425,7 +2566,7 @@ static bool isHttpRedirect(int code) {
 }
 
 static bool startPdpRebuild(const char* why) {
-  if (gPdpRebuilds >= 1) return false;  // one rebuild per check-in; after that wait and retry
+  if (!lteRebuildAllowed(gPdpRebuilds, (uint32_t)(millis() - gSessionT0), kSessionMs)) return false;
   gPdpRebuilds++;
   gDnsCount++;
   gPdpActTry = 0;
@@ -2468,7 +2609,57 @@ static void enrollFromReply(const char* buf) {
   gHops = 0;
 }
 
+// A context rebuild in this session (TLS retry, or registration lost) closed
+// the UDP listener. Open it again before the next request so the status and
+// command replies report what the repeater idles with. Capped per session.
+static bool pushReopenInHttp() {
+  if ((uint32_t)(millis() - gSessionT0) > kSessionMs - 60000UL) return false;
+  int registered = (gReg < 0 || gReg == 1 || gReg == 5) ? 1 : 0;
+  int plan = pushSessionPlan(gPushOn, gPushUp, gPushCloseFirst, registered, gPushSessTries);
+  if (plan == PUSH_PLAN_NONE) return false;
+  Serial.println("lte push: reopening listener after context rebuild");
+  gHsub = (plan == PUSH_PLAN_CLOSE_OPEN) ? HSub::PushClose : HSub::PushOpen;
+  gAwait = false;
+  return true;
+}
+
 static void httpOnResult(BG77Modem::Status st) {
+  if (gHsub == HSub::UserAtWait) {
+    finishUserAt(st);
+    return;
+  }
+  if (gHsub == HSub::PushCloseWait) {
+    // ERROR just means nothing was open on the id.
+    gPushUp = 0;
+    gPushCloseFirst = 0;
+    gHsub = HSub::PushOpen;
+    gAwait = false;
+    return;
+  }
+  if (gHsub == HSub::PushOpenWait) {
+    gPushSessTries++;
+    PushUrcScan sc;
+    pushUrcInit(&sc);
+    pushScanUrc(gModem.response(), PUSH_CONN_ID, &sc);
+    PushDecide d;
+    pushDecide(&sc, &d);
+    if (d.up) {
+      gPushUp = 1;
+      gPushCloseFirst = 0;
+      gPushRetry = 0;
+      Serial.print("lte push: listening udp ");
+      Serial.println((unsigned)gPushPort);
+    } else {
+      gPushUp = 0;
+      gPushCloseFirst = 1;
+      gPushRetry = millis() + 30000UL;
+      Serial.println("lte push: listener did not open");
+    }
+    gAwait = false;
+    gPrepHold = true;
+    gHsub = HSub::Prep;
+    return;
+  }
   // CME 13/14 after the session has started ends it. Credentials stay.
   {
     SimCpinParse p = simParseCpin(gModem.response());
@@ -2519,7 +2710,7 @@ static void httpOnResult(BG77Modem::Status st) {
     int att = (c && c[8] >= '0' && c[8] <= '9') ? c[8] - '0' : -1;
     Serial.print("lte pdp: cgatt ");
     Serial.println(att);
-    gHsub = (att == 0) ? HSub::PdpAttSet : HSub::PdpDeact;
+    gHsub = (att == 0) ? HSub::PdpAttSet : HSub::PdpProbe;
     gAwait = false;
     return;
   }
@@ -2527,6 +2718,20 @@ static void httpOnResult(BG77Modem::Status st) {
     gPdpRegWaits = 0;  // wait for registration again after the attach
     gHsub = HSub::PdpReg;
     gAwait = false;
+    return;
+  }
+  if (gHsub == HSub::PdpProbeWait) {
+    bool probed = (st == BG77Modem::Status::Ok);
+    bool active = probed && lteCtxActiveText(gModem.response());
+    gAwait = false;
+    if (lteRebuildPlan(probed, active) == LTE_PDP_ACT_ONLY) {
+      Serial.println("lte pdp: no active context, activate (no deact)");
+      gPushUp = 0;
+      gPushCloseFirst = 0;
+      gHsub = HSub::PdpAct;
+    } else {
+      gHsub = HSub::PdpDeact;
+    }
     return;
   }
   if (gHsub == HSub::PdpDeactWait) {
@@ -2542,6 +2747,10 @@ static void httpOnResult(BG77Modem::Status st) {
   if (gHsub == HSub::PdpQWait) {
     bool ip = strstr(gModem.response(), "+QIACT: 1,1,1,\"") != nullptr;
     Serial.println(ip ? "lte pdp: context active, ip ok" : "lte pdp: context has no ip");
+    gPdpSeq0 = gModem.pdpDeactSeq();  // the rebuilt context is up now
+    gCtxUpSeq = gPdpSeq0;
+    gCtxGoodValid = false;
+    copyClip(gCtxApn, sizeof(gCtxApn), gSessApn);
     gAwait = false;
     if (!ip && gPdpActTry < 2) {
       gPdpActTry++;
@@ -2591,6 +2800,8 @@ static bool startTlsJob() {
   j.resp = (char*)gCap;
   j.respCap = (uint16_t)sizeof(gCap);
   j.limitMs = 90000UL;
+  j.pdpSeqValid = true;
+  j.pdpSeq0 = gPdpSeq0;
   j.allowRebuild = false;  // check-in rebuilds the data context itself (tlsDeliver)
   gTlsPending = true;
   if (!tlsSockStart(&gModem, &j)) {
@@ -2610,16 +2821,22 @@ static void tlsBackToPrep() {
 static void tlsDeliver() {
   TlsSockJob& j = gTlsJob;
   tlsNote("lte tls");
+  if (j.status > 0) {
+    gCtxGoodValid = true;  // this context carries data (lteCheckinStartReusesCtx)
+    gCtxGoodMs = millis();
+  }
   if (gPhase != Phase::Http || gHsub != HSub::TlsWait) return;
   if (j.status <= 0) {
     snprintf(gHttpWhy, sizeof(gHttpWhy), "%s", j.why);
     uint32_t el = (uint32_t)(millis() - gSessionT0);
     if (gTlsRetry < 3 && el < kSessionMs - 45000UL) {
       gTlsRetry++;
-      // First failure: rebuild the data context once (QIDEACT/QIACT, no modem restart). On the
-      // bench (rc5c soak, 8 of 8) the first lookup after a carrier change never answered on either
-      // network DNS server, and every check-in worked right after one rebuild.
-      if (gTlsRetry == 1 && gPdpRebuilds < 1 && startPdpRebuild("tls")) {
+      // A failure rebuilds the data context (QIDEACT/QIACT, no modem restart). On the bench the
+      // first lookup after a carrier change never answered on either network DNS server, and every
+      // check-in worked right after a rebuild. TlsSock now returns within ~17 s on a registered
+      // modem instead of ~50 s, and a second rebuild (lteRebuildAllowed) covers a reselection that
+      // drops the fresh context.
+      if (startPdpRebuild("tls")) {
         Serial.println("lte tls: retry after context rebuild");
         return;
       }
@@ -2901,23 +3118,30 @@ static void onSimSub(BG77Modem::Status st) {
 }
 
 static uint8_t gGnssSub = 0;
+static uint8_t gEdrxSub = 0;  // check-in step 0: 0 read AT+CEDRXS?, 1 write AT+CEDRXS=0 (only when not off)
+static uint8_t gQcfgSub = 0;  // steps 4/5: 0 query, 1 write (only when the saved value differs)
 
 static void startBringupStep() {
   const uint32_t t = 8000;
   switch (gStep) {
-    case 0: issue("AT", 2000); break;
+    case 0:
+      gQcfgSub = 0;
+      issue("AT", 2000);
+      break;
     case 1: issue("ATE0", 3000); break;
     case 2: issue("AT+CFUN=1", 15000); break;
     case 3:
       if (!issueSimCmd()) failSession("bringup at");
       break;
-    case 4: issue("AT+QCFG=\"nwscanseq\",0203,1", t); break;
-    case 5: issue("AT+QCFG=\"iotopmode\",0,1", t); break;
+    // Read first; write (effect 1 = network search now) only when the saved value differs.
+    case 4: issue(gQcfgSub ? "AT+QCFG=\"nwscanseq\",0203,1" : "AT+QCFG=\"nwscanseq\"", t); break;
+    case 5: issue(gQcfgSub ? "AT+QCFG=\"iotopmode\",0,1" : "AT+QCFG=\"iotopmode\"", t); break;
     case 6:
       // GNSS left running (a GPS run cut short by a reset) or with priority 0 blocks
       // LTE completely (no service, csq 99). Stop it and give LTE the radio first.
       if (gGnssSub == 0) issue("AT+QGPSEND", t);
       else if (gGnssSub == 1) issue("AT+QGPSCFG=\"priority\",1", t);
+      else if (gGnssSub == 2) issue("AT+CPSMS?", t);  // read first (ltePsmOffText)
       else issue("AT+CPSMS=0", t);
       break;
     default: issue("AT+CEREG?", 5000); break;
@@ -2944,6 +3168,18 @@ static void onBringup(BG77Modem::Status st) {
     failSession("no AT");
     return;
   }
+  if ((gStep == 4 || gStep == 5) && gQcfgSub == 0) {
+    bool same = (st == BG77Modem::Status::Ok) &&
+                lteQcfgIs(gModem.response(), gStep == 4 ? "nwscanseq" : "iotopmode", gStep == 4 ? "0203" : "0");
+    if (!same) {
+      gQcfgSub = 1;  // write it this once
+      return;
+    }
+    gStep++;
+    gAtTries = 0;
+    return;
+  }
+  if (gStep == 4 || gStep == 5) gQcfgSub = 0;
   if (gStep == 7) {
     if (st == BG77Modem::Status::Ok) {
       int reg = ceregStat(gModem.response());
@@ -2976,6 +3212,7 @@ static void onBringup(BG77Modem::Status st) {
       }
       gPhase = Phase::Checkin;
       gStep = 0;
+      gEdrxSub = 0;
       gAtTries = 0;
       return;
     }
@@ -3007,6 +3244,10 @@ static void onBringup(BG77Modem::Status st) {
     gGnssSub++;
     return;
   }
+  if (gStep == 6 && gGnssSub == 2 && !(st == BG77Modem::Status::Ok && ltePsmOffText(gModem.response()))) {
+    gGnssSub = 3;  // PSM not off: write it this once
+    return;
+  }
   gGnssSub = 0;
   gStep++;
   gAtTries = 0;
@@ -3024,12 +3265,15 @@ static void enterHttpPhase() {
   gHttpIndex = 0;
   gHttpOk = false;
   gAckN = 0;
+  gUserAtN = 0;
+  gUserAtIdx = 0;
   gHsub = HSub::Prep;
   gAwait = false;
   gHops = 0;
   gUseAbs = false;
   gTlsSaw = false;
   gPdpRebuilds = 0;
+  gPushSessTries = 0;
   gPdpActTry = 0;
   gDnsCount = 0;
   gRegChecked = false;
@@ -3080,13 +3324,18 @@ static void startCheckinStep() {
   }
   if (gStep == 0) {
     gPdpSub = 0;
-    issue("AT+CEDRXS=0", 5000);
+    issue(gEdrxSub ? "AT+CEDRXS=0" : "AT+CEDRXS?", 5000);
   } else if (gStep == 1) issue("AT+CSQ", 5000);
   else if (gStep == 2) issue("AT+QCSQ", 5000);
   else if (gStep == 3) issue("AT+COPS?", 8000);
   else if (gStep == 4) issue("AT+CGMR", 5000);
   else if (gStep == 5) {
     if (gPdpSub == 0) {
+      // Beta.3 rolling fix: look at the context before dropping it. A healthy context that the
+      // last good check-in used is kept (no QIDEACT/QIACT, no new carrier session, no first-lookup
+      // miss). Only a missing, stale or reconfigured one is rebuilt.
+      issue("AT+QIACT?", 8000);
+    } else if (gPdpSub == 3) {
       // A context left from before a network loss or re-attach keeps a stale IP and QIACT
       // then just answers ERROR ("already active"), so DNS and HTTP fail. RAK's own BG77
       // examples start with AT+QIDEACT=1. Drop it, then configure and activate fresh.
@@ -3100,7 +3349,14 @@ static void startCheckinStep() {
   else if (gStep == 8) issue("AT+QCCID", 5000);
   else if (gStep == 9) issue("AT+QURCCFG=\"urcport\",\"uart1\"", 5000);
   else if (gStep == 10) {
+    // Close a half-open listener id before the open. ERROR (nothing open) is fine.
+    if (pushCloseCmd(gCmd, sizeof(gCmd)) < 0 || !issue(gCmd, 10000)) {
+      gStep = 11;
+      startCheckinStep();
+    }
+  } else if (gStep == 11) {
     if (pushOpenCmd(gCmd, sizeof(gCmd), gPushPort) < 0 || !issueUrc(gCmd, 15000, "+QIOPEN:")) {
+      gPushSessTries++;
       gPushUp = 0;
       gPushCloseFirst = 1;
       gPushRetry = millis() + 30000UL;
@@ -3112,11 +3368,23 @@ static void startCheckinStep() {
 }
 
 static void onCheckin(BG77Modem::Status st) {
+  if (gStep == 0 && gEdrxSub == 0 && !(st == BG77Modem::Status::Ok && lteEdrxOffText(gModem.response()))) {
+    gEdrxSub = 1;  // eDRX not off: write it this once (startCheckinStep re-issues step 0)
+    return;
+  }
   // Listener open is best-effort. A miss must not fail the check-in.
   // The status JSON is built later, so a socket that opens here is reported up.
-  if (gStep == 9 || gStep == 10) {
-    if (gStep == 9) gPushUrcCfg = 1;
-    if (gStep == 10) {
+  // 9 = URC port, 10 = close a half-open id (result ignored), 11 = open.
+  if (gStep == 9 || gStep == 10 || gStep == 11) {
+    if (gStep == 9) {
+      gPushUrcCfg = 1;
+      gStep = (pushSessionPlan(gPushOn, gPushUp, gPushCloseFirst, 1, gPushSessTries) == PUSH_PLAN_CLOSE_OPEN) ? 10 : 11;
+    } else if (gStep == 10) {
+      gPushUp = 0;
+      gPushCloseFirst = 0;
+      gStep = 11;
+    } else {
+      gPushSessTries++;
       PushUrcScan sc;
       pushUrcInit(&sc);
       pushScanUrc(gModem.response(), PUSH_CONN_ID, &sc);
@@ -3128,13 +3396,20 @@ static void onCheckin(BG77Modem::Status st) {
         gPushRetry = 0;
         Serial.print("lte push: listening udp ");
         Serial.println((unsigned)gPushPort);
+        gStep = 100;
       } else {
         gPushUp = 0;
         gPushCloseFirst = 1;
-        gPushRetry = millis() + 30000UL;
+        if (pushSessionPlan(gPushOn, 0, 1, 1, gPushSessTries) != PUSH_PLAN_NONE) {
+          Serial.println("lte push: open failed, close and open again");
+          gStep = 10;
+        } else {
+          Serial.println("lte push: listener did not open");
+          gPushRetry = millis() + 30000UL;
+          gStep = 100;
+        }
       }
     }
-    gStep = (gStep == 9) ? 10 : 100;
     if (gStep == 100) gTlsSaw = false;
     gAtTries = 0;
     return;
@@ -3168,6 +3443,12 @@ static void onCheckin(BG77Modem::Status st) {
   if (gStep == 4 && st == BG77Modem::Status::Ok) noteModemFw(gModem.response());
   if (gStep == 7) {
     noteSignal(gModem.response());
+    gPdpSeq0 = gModem.pdpDeactSeq();  // CGPADDR answered: the context is up now
+    if (!gCtxKept) {
+      gCtxUpSeq = gPdpSeq0;
+      gCtxGoodValid = false;
+      copyClip(gCtxApn, sizeof(gCtxApn), gSessApn);
+    }
     if (gIp[0] == 0) {
       failSession("no ip");
       return;
@@ -3204,10 +3485,39 @@ static void onCheckin(BG77Modem::Status st) {
     gSimCmdTries = 0;
   }
   if (gStep == 5 && gPdpSub == 0) {
-    gPdpSub = 1;
+    // AT+QIACT? answered. Keep the context when a request worked on it a moment ago and no
+    // pdpdeact came since (lteCheckinStartReusesCtx); its QIDEACT/QIACT is what started a 50 s
+    // network re-attach on the bench. Else skip the drop when there is none, or drop it, then
+    // configure and activate a fresh one.
+    bool probed = (st == BG77Modem::Status::Ok);
+    bool active = probed && lteCtxActiveText(gModem.response());
+    uint32_t now = millis();
+    uint16_t seqNow = gModem.pdpDeactSeq();
+    if (lteCheckinStartReusesCtx(active, gCtxGoodValid, gCtxGoodMs, now, gCtxUpSeq, seqNow,
+                                 strcmp(gCtxApn, gSessApn) == 0)) {
+      Serial.print("lte pdp: keeping context (good ");
+      Serial.print((unsigned long)((now - gCtxGoodMs) / 1000UL));
+      Serial.println(" s ago, no pdpdeact)");
+      gCtxKept = true;
+      gPdpSub = 0;
+      gStep = 7;  // CGPADDR, then the listener only if it is not up
+      return;
+    }
+    if (active && ltePdpStale(gCtxUpSeq, seqNow)) Serial.println("lte pdp: pdpdeact since the context came up, rebuilding");
+    else if (active) Serial.println("lte pdp: context not fresh, rebuilding");
     // The UDP push socket lived on that context; reopen it later in this session.
     gPushUp = 0;
     gPushCloseFirst = 0;
+    if (probed && !active) {
+      Serial.println("lte pdp: no active context");
+      gPdpSub = 1;  // nothing to drop: configure and activate
+    } else {
+      gPdpSub = 3;  // active but not trusted (or the query failed): drop it first
+    }
+    return;
+  }
+  if (gStep == 5 && gPdpSub == 3) {
+    gPdpSub = 1;
     return;
   }
   bool requiredFail = (st != BG77Modem::Status::Ok);
@@ -3226,8 +3536,10 @@ static void onCheckin(BG77Modem::Status st) {
   gStep++;
   if (gStep == 9) {
     // Open the UDP listener before TLS and the status POST when it is not
-    // already up. A half-open id is left for the idle re-arm (close, then open).
-    if (!(gPushOn && !gPushUp && !gPushCloseFirst)) {
+    // already up. The QIDEACT at step 5 closed it, and its "closed" URC may
+    // have marked the id half open: that is closed first (step 10), not left
+    // for the idle re-arm, so the status reports the listener as it idles.
+    if (pushSessionPlan(gPushOn, gPushUp, gPushCloseFirst, 1, gPushSessTries) == PUSH_PLAN_NONE) {
       gStep = 100;
       gTlsSaw = false;
     }
@@ -3335,7 +3647,7 @@ static void startPushStep() {
     return;
   }
   if (!gModem.isReady()) {
-    gPushUp = 0;
+    if (ltePushSocketLost(modemLink())) gPushUp = 0;
     pushToIdle();
     return;
   }
@@ -3395,7 +3707,8 @@ static void notePushListening() {
   Serial.print("lte push: listening udp ");
   Serial.println((unsigned)gPushPort);
   // No follow-up check-in here: it started a second session right after every finished one,
-  // success or failure. The next regular check-in reports the listener.
+  // success or failure. Check-ins open the listener again before they report it
+  // (steps 10-11, Push* in the HTTP phase), so the next report matches this state.
 }
 
 static void onPush(BG77Modem::Status st) {
@@ -3489,7 +3802,7 @@ static void onPush(BG77Modem::Status st) {
 
 static void servicePush(uint32_t now) {
   if (gPhase != Phase::Idle || !gModem.isReady()) {
-    if (!gModem.isReady()) gPushUp = 0;
+    if (ltePushSocketLost(modemLink())) gPushUp = 0;
     return;
   }
 #if defined(LTE_OTA) && LTE_OTA
@@ -4684,6 +4997,13 @@ static void pump(mesh::MainBoard& board) {
           gHsub = HSub::PdpReg;
           return;
         }
+        if (ltePdpStale(gPdpSeq0, gModem.pdpDeactSeq())) {
+          // The network dropped the context (+QIURC "pdpdeact") after it came up: rebuild now, no
+          // DNS round into a dead context.
+          Serial.println("lte pdp: pdpdeact before the request, rebuilding (no dns)");
+          if (startPdpRebuild("pdpdeact")) return;
+          gPdpSeq0 = gModem.pdpDeactSeq();  // no rebuild left: try the request as it is
+        }
         if (!gDnsSettled) {
           // Let the context settle before the first lookup.
           gDnsSettled = true;
@@ -4691,6 +5011,7 @@ static void pump(mesh::MainBoard& board) {
           gHsub = HSub::DnsPause;
           return;
         }
+        if (pushReopenInHttp()) return;
         if (!prepHttp() && gPhase == Phase::Http) {
           failSession("http build");
         }
@@ -4698,10 +5019,28 @@ static void pump(mesh::MainBoard& board) {
         gHsub = issue("AT+CEREG?", 5000) ? HSub::PdpRegWait : HSub::PdpAtt;
       } else if (gHsub == HSub::PdpAtt) {
         gHsub = issue("AT+CGATT?", 8000) ? HSub::PdpAttWait : HSub::PdpDeact;
+      } else if (gHsub == HSub::PdpProbe) {
+        gHsub = issue("AT+QIACT?", 8000) ? HSub::PdpProbeWait : HSub::PdpDeact;
       } else if (gHsub == HSub::PdpAttSet) {
         gHsub = issue("AT+CGATT=1", 60000) ? HSub::PdpAttSetWait : HSub::PdpDeact;
       } else if (gHsub == HSub::PdpDeact) {
+        // QIDEACT closes the UDP listener with the context. It is opened again
+        // (Push* below) before the next request, so the status stays truthful.
+        gPushUp = 0;
+        gPushCloseFirst = 0;
         gHsub = issue("AT+QIDEACT=1", 40000) ? HSub::PdpDeactWait : HSub::PdpAct;
+      } else if (gHsub == HSub::PushClose) {
+        gHsub = (pushCloseCmd(gCmd, sizeof(gCmd)) >= 0 && issue(gCmd, 10000)) ? HSub::PushCloseWait : HSub::PushOpen;
+      } else if (gHsub == HSub::PushOpen) {
+        if (pushOpenCmd(gCmd, sizeof(gCmd), gPushPort) >= 0 && issueUrc(gCmd, 15000, "+QIOPEN:")) {
+          gHsub = HSub::PushOpenWait;
+        } else {
+          gPushSessTries++;
+          gPushUp = 0;
+          gPushCloseFirst = 1;
+          gPushRetry = millis() + 30000UL;
+          gHsub = HSub::Prep;
+        }
       } else if (gHsub == HSub::PdpAct) {
         gHsub = issue("AT+QIACT=1", 60000) ? HSub::PdpActWait : HSub::PdpQ;
       } else if (gHsub == HSub::PdpQ) {
@@ -4964,13 +5303,16 @@ void lteCheckinLoop(mesh::MainBoard& board) {
     crumbPrintAll();
   }
   // A reboot or power cycle drops the UDP socket. Re-arm once the modem is Ready.
-  if (!gModem.isReady()) gPushUp = 0;
+  // An AT command in flight (driver busy) is not a power cycle: the socket stays up.
+  if (ltePushSocketLost(modemLink())) gPushUp = 0;
 #if defined(LTE_OTA) && LTE_OTA
   lteOtaNoteBoard(&board);
   if (lteOtaBusy()) {
     lteOtaLoop();
     if (lteOtaBusy()) return;
   }
+  // A portal update check/start that arrived during the last check-in.
+  if (gPhase == Phase::Idle && lteOtaDeferredPending() && lteOtaRunDeferred()) return;
   // Hold only blocks the next command from starting over a UFS session.
   // Expiry does not power the modem off. startPowerOn probes AT first.
   if (gOtaHold && gPhase == Phase::Idle && !lteOtaBusy()) {
@@ -5960,6 +6302,21 @@ bool lteBridgeReply(char* reply, const char* s) { return putReply(reply, s); }
 char* lteBridgeUrlBuf() { return gActiveUrl; }
 size_t lteBridgeUrlCap() { return sizeof(gActiveUrl); }
 uint32_t lteBridgeClockNow() { return gClockGet ? gClockGet() : 0; }
+// True when the last check-in was good and just ended, so its data context is the one to use.
+bool lteBridgeCtxFresh() {
+  return lteOtaCtxFresh(gHaveCheckin && gFailCount == 0, gLastOkMs, millis());
+}
+// A failed update recorded its result for the "ota" field. Report it with one short check-in
+// instead of waiting for the next scheduled one. At most one per 10 minutes, never a loop.
+void lteBridgeNoteOtaFailed() {
+  uint32_t now = millis();
+  if (!lteOtaFollowAllowed(gOtaFollowHave, gOtaFollowAt, now)) return;
+  if (!sessionWanted()) return;
+  gOtaFollowHave = true;
+  gOtaFollowAt = now;
+  gNextDue = lteOtaFollowDue(gNextDue, now);
+  Serial.println("lte: check-in soon to report the failed update");
+}
 uint8_t* lteBridgeCap() { return gCap; }
 size_t lteBridgeCapCap() { return sizeof(gCap); }
 #endif

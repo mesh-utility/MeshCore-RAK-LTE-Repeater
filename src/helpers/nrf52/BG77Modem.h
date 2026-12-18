@@ -58,6 +58,8 @@ public:
 
   bool isOff() const;
   bool isReady() const;
+  // Powered and through RDY: idle or with an AT command in flight. False while off or powering.
+  bool isUp() const;
   bool isBusy() const;
   bool uartIsOn() const { return _uartOn; }
   bool gotRdy() const { return _readyUrc; }
@@ -103,6 +105,14 @@ public:
   // Returns true when dst got text. Clears the side buffer.
   bool takeIdleUrc(char* dst, size_t cap);
 
+  // Count of +QIURC: "pdpdeact" lines seen (any state, wraps). Does not consume the idle buffer,
+  // so the check-in loop still logs the URC. A lookup that started on a context compares it with
+  // the count taken when the context came up: a change means the network dropped the context.
+  uint16_t pdpDeactSeq() const { return _pdpDeactSeq; }
+  // Give up on the AT command in flight now (result Timeout) instead of waiting out its timeout.
+  // A late reply is ignored (Ready state); the next command clears the buffer first.
+  void cancelAt();
+
   bool takeRiWake();
   void enableRiWake(bool on);
   static bool riPinConfigured();
@@ -121,7 +131,7 @@ private:
     Ready,
     WaitAt,
     DrainData,
-    PulseOff, // recover only: off pulse, then OffGap, then on pulse
+    PulseOff, // unused, kept for the state checks: recover is one pulse now
     Capture
   };
 
@@ -134,6 +144,7 @@ private:
   uint32_t _offMs = 0; // 0 = not powered off this boot; else millis at Off
   bool _readyUrc = false;
   bool _rebootWait = false;
+  bool _repulsed = false; // WaitRdy saw POWERED DOWN and re-pulsed once this cycle
   bool _uartOn = false;
   bool _gnssOn = false;
 
@@ -146,6 +157,7 @@ private:
   char _idle[480];
   uint16_t _idleN = 0;
   uint16_t _rawLeft = 0;
+  uint16_t _pdpDeactSeq = 0;
 
   uint8_t* _capDst = nullptr;
   uint16_t _capCap = 0;

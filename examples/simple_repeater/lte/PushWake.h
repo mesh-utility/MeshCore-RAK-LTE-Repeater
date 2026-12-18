@@ -88,6 +88,20 @@ int pushStatusField(char* dst, size_t cap, int listenerUp, unsigned port);
 // Returns the new length, or the old length when it does not fit.
 int pushStatusAppend(char* dst, size_t cap, int listenerUp, unsigned port);
 
+// What a check-in does about the listener before it reports it.
+// The check-in itself drops the data context (AT+QIDEACT at its start, and
+// once more on a context rebuild), which closes the UDP socket. The session
+// opens it again before the status and command replies are built, so the
+// reported state is the state the repeater idles in.
+//   NONE        nothing to do: push off, already up, not registered, or the
+//               open was already tried PUSH_SESSION_TRIES times this session
+//   OPEN        AT+QIOPEN
+//   CLOSE_OPEN  AT+QICLOSE first (the id may be half open), then AT+QIOPEN
+// A listener that still does not open stays reported as off.
+enum : int { PUSH_PLAN_NONE = 0, PUSH_PLAN_OPEN = 1, PUSH_PLAN_CLOSE_OPEN = 2 };
+enum : int { PUSH_SESSION_TRIES = 2 };
+int pushSessionPlan(int on, int up, int closeFirst, int registered, int tries);
+
 // on|off. False on anything else.
 bool pushParseOn(const char* text, int* on);
 

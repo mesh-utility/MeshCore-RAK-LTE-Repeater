@@ -1,14 +1,18 @@
 #include "LteOta.h"
+#include "OtaReport.h"
 
 #if defined(LTE_OTA) && LTE_OTA
 
 #include "HttpRedirect.h"
 #include "OtaFlasher.h"
+#include "OtaStaleOpen.h"
 #include "OtaManifest.h"
 #include "TlsSock.h"
 #include "LteCheckin.h"
 #include "LteCliTable.h"
 #include "SimDetect.h"
+#include "ModemPolicy.h"
+#include "PdpPolicy.h"
 
 #ifndef FW_OTA_SEQ
 #define FW_OTA_SEQ 0
@@ -43,6 +47,8 @@ extern size_t lteBridgeUrlCap();
 extern uint8_t* lteBridgeCap();
 extern size_t lteBridgeCapCap();
 extern uint32_t lteBridgeClockNow();
+extern bool lteBridgeCtxFresh();
+extern void lteBridgeNoteOtaFailed();
 
 static const uint32_t kSessionMs = 900000UL;
 static const int kUrlMax = 255;
@@ -93,6 +99,7 @@ static int gAtTries = 0;
 static bool gPw = false;
 static uint32_t gPwT0 = 0;
 static int gOtaTlsTry = 0;
+static bool gCtxReuse = false;  // this job may use the data context the last check-in left up
 
 static char gPhaseWord[24] = "idle";
 static char gResult[96] = "none";
@@ -252,6 +259,10 @@ static void copyClip(char* dst, size_t cap, const char* src) {
 
 static void setWord(const char* s) { copyClip(gPhaseWord, sizeof(gPhaseWord), s); }
 
+// Portal check/start received inside a check-in: 0 check, 1 start, -1 none.
+// It runs once the check-in has ended and the modem is idle (lteOtaRunDeferred).
+static int8_t gDefer = -1;
+
 static void setResult(const char* s) { copyClip(gResult, sizeof(gResult), s ? s : "none"); }
 
 static bool isWord(const char* cmd, const char* lit) {
@@ -333,11 +344,14 @@ static void fail(const char* why) {
   gDelBin = false;
   if (why && strncmp(why, "Err - ", 6) == 0) {
     stopJob("err", why);
+    lteBridgeNoteOtaFailed();
     return;
   }
   char line[96];
   snprintf(line, sizeof(line), "update: err %s", why ? why : "fail");
   stopJob("err", line);
+  // The result is in the "ota" status field now: have the portal told soon, not at the next scheduled check-in.
+  lteBridgeNoteOtaFailed();
 }
 
 static char* urlBuf() { return lteBridgeUrlBuf(); }
@@ -436,6 +450,40 @@ static bool qfopenHandle(const char* buf, int* h) {
   long v = strtol(p + 8, &end, 10);
   if (end == p + 8 || v < 0 || v > 65535) return false;
   *h = (int)v;
+  return true;
+}
+
+// Beta.3 rolling fix. A modem that stayed powered after the last flash can still hold
+// UFS:ota.bin open (AT+QFOPEN? -> +QFOPEN: "ota.bin",1,2). A later delete or write-open of
+// it then fails ("update: err ufs open"). Before the image is deleted or opened we list the
+// open files and AT+QFCLOSE every handle of the image file only. A failed list or close is
+// ignored; the update continues. The modem is never reset or powered off for this.
+static int gStaleH[4];
+static int gStaleN = 0;
+static int gStaleI = 0;
+
+static bool staleList() {
+  gStaleN = 0;
+  gStaleI = 0;
+  return issue("AT+QFOPEN?", 5000);
+}
+
+static void staleParse(BG77Modem::Status st, const char* file) {
+  gStaleN = 0;
+  gStaleI = 0;
+  if (st != BG77Modem::Status::Ok) return;
+  gStaleN = otaStaleOpenHandles(httpStageBuf(), file, gStaleH, 4);
+}
+
+// True when an AT+QFCLOSE was issued (gWait set). False when none are left or it did not start.
+static bool staleCloseNext() {
+  if (gStaleI >= gStaleN) return false;
+  char c[24];
+  snprintf(c, sizeof(c), "AT+QFCLOSE=%d", gStaleH[gStaleI++]);
+  if (!issue(c, 5000)) {
+    gStaleI = gStaleN;
+    return false;
+  }
   return true;
 }
 
@@ -623,6 +671,12 @@ static void pumpDel() {
   BG77Modem::Status st;
   if (gWait) {
     if (!take(&st)) return;
+    if (gStep == 0) {  // AT+QFOPEN? answered (or failed: nothing to close)
+      staleParse(st, "ota.bin");
+      gStep = 1;
+      return;
+    }
+    if (gStep == 1) return;  // one AT+QFCLOSE done; the next pass closes the next or deletes
     gPendingDelete = false;
     gPh = Ph::Net;
     gStep = 0;
@@ -631,22 +685,43 @@ static void pumpDel() {
     gQini = -1;
     return;
   }
+  // Beta.3 rolling fix: close a handle the modem still holds on the image before deleting it.
+  if (gStep == 0) {
+    if (!staleList()) gStep = 1;
+    return;
+  }
+  if (gStep == 1) {
+    if (staleCloseNext()) return;
+    gStep = 2;
+  }
   // Left from the previous successful flash. Not deleted on `lte update local`.
   if (!issue("AT+QFDEL=\"UFS:ota.bin\"", 8000)) fail("qfdel");
 }
+
+static uint8_t gNetQcfg = 0;  // steps 2/3: 0 query, 1 write
+static uint8_t gNetPsm = 0;   // steps 4/6 (CPSMS, CEDRXS): 0 read, 1 write only when not already off
 
 static bool issueNet() {
   const uint32_t t = 8000;
   const char* apn = lteBridgeApn();
   if (!apn) apn = "";
   switch (gStep) {
-    case 0: return issue("AT+CFUN=1", 15000);
+    case 0:
+      gNetQcfg = 0;
+      gNetPsm = 0;
+      if (gCtxReuse) {
+        // A check-in just ended well. Look at its context before any bring-up command touches it.
+        gStep = 20;
+        return issue("AT+CEREG?", 5000);
+      }
+      return issue("AT+CFUN=1", 15000);
     case 1: return issue("AT+CPIN?", 5000);
-    case 2: return issue("AT+QCFG=\"nwscanseq\",0203,1", t);
-    case 3: return issue("AT+QCFG=\"iotopmode\",0,1", t);
-    case 4: return issue("AT+CPSMS=0", t);
+    // Read first; write (effect 1 = network search now) only when the saved value differs.
+    case 2: return issue(gNetQcfg ? "AT+QCFG=\"nwscanseq\",0203,1" : "AT+QCFG=\"nwscanseq\"", t);
+    case 3: return issue(gNetQcfg ? "AT+QCFG=\"iotopmode\",0,1" : "AT+QCFG=\"iotopmode\"", t);
+    case 4: return issue(gNetPsm ? "AT+CPSMS=0" : "AT+CPSMS?", t);
     case 5: return issue("AT+CEREG?", 5000);
-    case 6: return issue("AT+CEDRXS=0", 5000);
+    case 6: return issue(gNetPsm ? "AT+CEDRXS=0" : "AT+CEDRXS?", 5000);
     case 7: return issue("AT+CSQ", 5000);
     case 8: return issue("AT+QCSQ", 5000);
     case 9: return issue("AT+COPS?", 8000);
@@ -656,6 +731,7 @@ static bool issueNet() {
       return issue(gCmd, 8000);
     case 12: return issue("AT+QIACT=1", 60000);
     case 13: return issue("AT+CGPADDR=1", 8000);
+    case 21: return issue("AT+QIACT?", 8000);
     default: return issue("AT", 2000);
   }
 }
@@ -677,6 +753,27 @@ static void pumpNet() {
   if (!gWait) gWaitUntil = 0;
   if (gWait) {
     if (!take(&st)) return;
+    if (gStep == 20) {
+      int reg = (st == BG77Modem::Status::Ok) ? ceregStat(httpStageBuf()) : -1;
+      if (lteRegOk(reg)) {
+        gStep = 21;
+        return;
+      }
+      gCtxReuse = false;  // not registered: the normal bring-up below
+      gStep = 0;
+      return;
+    }
+    if (gStep == 21) {
+      gCtxReuse = false;
+      if (st == BG77Modem::Status::Ok && lteCtxActiveText(httpStageBuf())) {
+        Serial.println("lte ota: using the check-in data context");
+        gOtaTlsTry = 0;
+        enterMan();
+        return;
+      }
+      gStep = 0;  // no active context: the normal bring-up below
+      return;
+    }
     if (gStep == 1 && gNetAux == 1) {
       int q = -1;
       if (simParseQinistat(httpStageBuf(), &q)) gQini = q;
@@ -705,6 +802,20 @@ static void pumpNet() {
         return;
       }
       if (otaGateStop(act)) return;
+    } else if ((gStep == 2 || gStep == 3) && gNetQcfg == 0) {
+      bool same = (st == BG77Modem::Status::Ok) &&
+                  lteQcfgIs(httpStageBuf(), gStep == 2 ? "nwscanseq" : "iotopmode", gStep == 2 ? "0203" : "0");
+      if (!same) {
+        gNetQcfg = 1;  // write it this once
+        return;
+      }
+    } else if ((gStep == 4 || gStep == 6) && gNetPsm == 0) {
+      bool off = (st == BG77Modem::Status::Ok) &&
+                 (gStep == 4 ? ltePsmOffText(httpStageBuf()) : lteEdrxOffText(httpStageBuf()));
+      if (!off) {
+        gNetPsm = 1;  // write it this once
+        return;
+      }
     } else if (gStep == 5) {
       int reg = (st == BG77Modem::Status::Ok) ? ceregStat(httpStageBuf()) : -1;
       if (reg == 1 || reg == 5) {
@@ -740,6 +851,8 @@ static void pumpNet() {
         return;
       }
     }
+    if (gStep == 2 || gStep == 3) gNetQcfg = 0;  // next setting starts with its read
+    if (gStep == 4 || gStep == 6) gNetPsm = 0;
     gStep++;
     return;
   }
@@ -1021,7 +1134,7 @@ static void pumpDl() {
     if (j.status <= 0) {
       if (gOtaTlsTry < 1) {
         gOtaTlsTry++;
-        gStep = 1;
+        gStep = 0;  // beta.3 rolling fix: the retry closes a leftover handle and deletes again
         gWaitUntil = millis() + 3000UL;
         return;
       }
@@ -1047,7 +1160,13 @@ static void pumpDl() {
   if (!gWait) gWaitUntil = 0;
   if (gWait) {
     if (!take(&st)) return;
-    if (gStep == 0) {
+    if (gStep == 0) {  // AT+QFOPEN? answered (or failed: nothing to close)
+      staleParse(st, gFile);
+      gStep = 2;
+      return;
+    }
+    if (gStep == 2) return;  // one AT+QFCLOSE done; the next pass closes the next or deletes
+    if (gStep == 4) {        // delete answered (result ignored, as before)
       gStep = 1;
       return;
     }
@@ -1066,7 +1185,15 @@ static void pumpDl() {
     }
     return;
   }
+  // Beta.3 rolling fix: close leftover handles of the image file, then delete it. Every
+  // image download starts here, retries included.
   if (gStep == 0) {
+    if (!staleList()) gStep = 2;
+    return;
+  }
+  if (gStep == 2) {
+    if (staleCloseNext()) return;
+    gStep = 4;
     snprintf(gCmd, sizeof(gCmd), "AT+QFDEL=\"UFS:%s\"", gFile);
     if (!issue(gCmd, 8000)) fail("qfdel");
     return;
@@ -1420,6 +1547,7 @@ static void startJob(Job job) {
   gWaitUntil = 0;
   gT0 = millis();
   gRegDeniedSeen = false;
+  gCtxReuse = (job == Job::Check || job == Job::Start) && lteBridgeCtxFresh();
   gAtTries = 0;
   gPw = false;
   gAbort = false;
@@ -1562,9 +1690,20 @@ void lteOtaLoop() {
   }
 }
 
+size_t lteOtaReportText(char* out, size_t cap) { return otaReportText(gPhaseWord, gResult, out, cap); }
+
 static bool replyStatus(char* reply) {
   // Widths keep the line inside the 159-char reply. `lte update auto` has the last result.
+  // After a check, include the signed manifest URL of the latest firmware when it fits.
+  // While a job runs (download, verify, flash) the progress line below is kept.
   char line[220];
+  if (!gBusy && gDefer < 0 && gHaveMan && gMan.url[0] && gVer[0]) {
+    const char* kind = strstr(gResult, "available") ? "available" : (strstr(gResult, "current") ? "current" : nullptr);
+    if (kind) {
+      snprintf(line, sizeof(line), "update: %s %s %s", kind, gVer, gMan.url);
+      if (strlen(line) <= 159) return lteBridgeReply(reply, line);
+    }
+  }
   const char* pub = gOverride ? "override" : "default";
   const char* au = gAutoOn ? "on" : "off";
   if (gHaveMan && gVer[0]) {
@@ -1598,6 +1737,33 @@ static bool needIdle(char* reply) {
   if (gBusy || !w || (strcmp(w, "-") != 0 && strcmp(w, "hold") != 0))
     return lteBridgeReply(reply, "Err - lte busy");
   return false;
+}
+
+static bool gateNow(char* reply);
+
+// A portal command runs inside the check-in session, which owns the modem, so
+// needIdle() would refuse it. Accept a check/start there and run it after the
+// check-in ends. A job that is already running still answers busy.
+static bool deferInCheckin(int8_t kind, char* reply) {
+  if (!lteCheckinWorkerCli()) return false;
+  if (gBusy) return lteBridgeReply(reply, "Err - lte busy");
+  if (gateNow(reply)) return true;
+  if (gDefer < kind) gDefer = kind;  // start wins over check
+  setResult(gDefer == 1 ? "update: start queued after check-in" : "update: check queued after check-in");
+  return lteBridgeReply(reply, gDefer == 1 ? "OK started - read: lte update status" : "OK checking - read: lte update status");
+}
+
+bool lteOtaDeferredPending() { return gDefer >= 0 && !gBusy; }
+
+bool lteOtaRunDeferred() {
+  if (gDefer < 0 || gBusy) return false;
+  int8_t k = gDefer;
+  lteBridgeReleaseIdle();
+  const char* w = lteBridgeBusyWord();
+  if (!w || (strcmp(w, "-") != 0 && strcmp(w, "hold") != 0)) return false;
+  gDefer = -1;
+  Serial.println(k == 1 ? "lte ota: portal start after check-in" : "lte ota: portal check after check-in");
+  return lteOtaBegin(k == 1 ? 1 : 0);
 }
 
 static bool gateNow(char* reply) {
@@ -1991,12 +2157,18 @@ bool lteOtaHandleCli(char* command, char* reply, bool remote, bool adminAuth) {
     return lteBridgeReply(reply, b);
   }
   if (strcmp(rest, "abort") == 0) {
+    if (!gBusy && gDefer >= 0) {
+      gDefer = -1;
+      setResult("update: queued check or start canceled");
+      return lteBridgeReply(reply, "OK - canceled");
+    }
     if (!gBusy) return lteBridgeReply(reply, "Err - nothing running");
     if (strcmp(gPhaseWord, "flashing") == 0) return lteBridgeReply(reply, "Err - flashing");
     gAbort = true;
     return lteBridgeReply(reply, "OK - aborting");
   }
   if (strcmp(rest, "check") == 0) {
+    if (deferInCheckin(0, reply)) return true;
     if (needIdle(reply)) return true;
     if (gateNow(reply)) return true;
     gPol = Pol::Manual;
@@ -2013,6 +2185,7 @@ bool lteOtaHandleCli(char* command, char* reply, bool remote, bool adminAuth) {
       if (remote && !adminAuth) return lteBridgeReply(reply, "Err - serial only");
       force = true;
     }
+    if (!force && deferInCheckin(1, reply)) return true;
     if (needIdle(reply)) return true;
     if (battNow(reply)) return true;
     if (gateNow(reply)) return true;

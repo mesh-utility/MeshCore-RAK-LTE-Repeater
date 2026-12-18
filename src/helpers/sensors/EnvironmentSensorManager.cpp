@@ -825,6 +825,14 @@ void EnvironmentSensorManager::formatI2CScan(char* out, size_t cap) {
   if (found == 0 && w + 6 < cap) memcpy(out + w, " none", 6);
 }
 
+const char* EnvironmentSensorManager::getChannelSensorName(uint8_t channel) const {
+  // querySensors() hands out channels from TELEM_CHANNEL_SELF + 1 in list order.
+  if (channel <= TELEM_CHANNEL_SELF) return nullptr;
+  int idx = (int)channel - (TELEM_CHANNEL_SELF + 1);
+  if (idx < 0 || idx >= _active_sensor_count) return nullptr;
+  return _active_sensors[idx].name;
+}
+
 void EnvironmentSensorManager::formatActiveSensors(char* out, size_t cap) {
   if (!out || cap < 16) return;
   size_t w = (size_t)snprintf(out, cap, "sensors:");
