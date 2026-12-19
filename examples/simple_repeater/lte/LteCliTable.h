@@ -75,7 +75,7 @@ inline const LteCliRow* lteCliRows(int* n) {
        (uint8_t)(LTE_ACC_SERIAL | LTE_ACC_ADMIN), 2},
       {"lte.enroll", "<key>|none", "get/set lte.enroll <key>|none  a valid key checks in now. Serial or admin",
        (uint8_t)(LTE_ACC_SERIAL | LTE_ACC_ADMIN), 2},
-      {"lte.loc", "hidden|coarse|precise", "get/set lte.loc hidden|coarse|precise  default hidden",
+      {"lte.loc", "hidden|coarse|precise", "get/set lte.loc hidden|coarse|precise  default precise",
        (uint8_t)(LTE_ACC_SERIAL | LTE_ACC_ADMIN), 2},
       {"lte.apn", "<apn>", "get/set lte.apn <apn>  blank clears it",
        (uint8_t)(LTE_ACC_SERIAL | LTE_ACC_ADMIN | LTE_ACC_MESH), 2},

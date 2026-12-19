@@ -273,3 +273,130 @@ inline size_t sensorReadFormat(const uint8_t* lpp, size_t len, SensorNameFn name
   }
   return w;
 }
+
+// Compact JSON object for v2 status check-in "sn" field.
+// Converts space-separated "name=value" output from "sensors read" into
+// {"bme280.t":21.40,"bme280.h":45.0,"mt":31.25}. Returns 0 if no numeric
+// readings exist (e.g. "sensors: none") so the caller omits "sn".
+inline const char* sensorReadShortMetric(const char* m, size_t n) {
+  if (n == 11 && memcmp(m, "temperature", 11) == 0) return "t";
+  if (n == 8 && memcmp(m, "humidity", 8) == 0) return "h";
+  if (n == 8 && memcmp(m, "pressure", 8) == 0) return "p";
+  if (n == 8 && memcmp(m, "altitude", 8) == 0) return "a";
+  if (n == 7 && memcmp(m, "voltage", 7) == 0) return "v";
+  if (n == 7 && memcmp(m, "current", 7) == 0) return "i";
+  if (n == 5 && memcmp(m, "power", 5) == 0) return "w";
+  if (n == 10 && memcmp(m, "luminosity", 10) == 0) return "l";
+  if (n == 10 && memcmp(m, "percentage", 10) == 0) return "pc";
+  if (n == 13 && memcmp(m, "concentration", 13) == 0) return "co";
+  if (n == 8 && memcmp(m, "distance", 8) == 0) return "d";
+  if (n == 6 && memcmp(m, "energy", 6) == 0) return "e";
+  if (n == 9 && memcmp(m, "frequency", 9) == 0) return "f";
+  if (n == 9 && memcmp(m, "direction", 9) == 0) return "dr";
+  if (n == 6 && memcmp(m, "analog", 6) == 0) return "an";
+  if (n == 7 && memcmp(m, "generic", 7) == 0) return "g";
+  return nullptr;
+}
+
+inline bool sensorReadValidNum(const char* s, size_t n) {
+  if (!n || n > 20) return false;
+  size_t i = 0;
+  if (s[i] == '-') i++;
+  if (i >= n || s[i] < '0' || s[i] > '9') return false;
+  bool dot = false;
+  for (; i < n; i++) {
+    char c = s[i];
+    if (c >= '0' && c <= '9') continue;
+    if (c == '.' && !dot && i + 1 < n) { dot = true; continue; }
+    return false;
+  }
+  return true;
+}
+
+inline size_t sensorReadToCompactJson(const char* text, char* out, size_t cap) {
+  if (!out || cap < 3) return 0;
+  out[0] = 0;
+  if (!text || !text[0] || strncmp(text, "sensors:", 8) == 0 || strncmp(text, "Err", 3) == 0) return 0;
+  size_t w = 0;
+  out[w++] = '{';
+  int count = 0;
+  const char* p = text;
+  while (*p) {
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p) break;
+    const char* tok = p;
+    while (*p && *p != ' ' && *p != '\t') p++;
+    size_t tl = (size_t)(p - tok);
+    const char* eq = (const char*)memchr(tok, '=', tl);
+    if (!eq || eq == tok) continue;
+    size_t kl = (size_t)(eq - tok);
+    const char* val = eq + 1;
+    size_t vl = tl - kl - 1;
+    if (!sensorReadValidNum(val, vl)) continue;
+
+    // Build compact key (prefix.shortMetric[digit] or mt)
+    char ck[44];
+    size_t cl = 0;
+    if (kl == 15 && memcmp(tok, "mcu_temperature", 15) == 0) {
+      ck[0] = 'm'; ck[1] = 't'; cl = 2;
+    } else {
+      const char* dot = nullptr;
+      for (size_t k = 0; k < kl; k++) if (tok[k] == '.') dot = tok + k;
+      size_t preLen = dot ? (size_t)(dot - tok) : 0;
+      const char* met = dot ? (dot + 1) : tok;
+      size_t metLen = dot ? (kl - preLen - 1) : kl;
+      char digit = 0;
+      if (metLen > 1 && met[metLen - 1] >= '2' && met[metLen - 1] <= '9') {
+        digit = met[metLen - 1];
+        metLen--;
+      }
+      const char* sm = sensorReadShortMetric(met, metLen);
+      if (preLen > 0) {
+        if (preLen + 1 >= sizeof(ck)) continue;
+        memcpy(ck, tok, preLen);
+        cl = preLen;
+        ck[cl++] = '.';
+      }
+      if (sm) {
+        size_t sml = strlen(sm);
+        if (cl + sml + (digit ? 1u : 0u) >= sizeof(ck)) continue;
+        memcpy(ck + cl, sm, sml);
+        cl += sml;
+        if (digit) ck[cl++] = digit;
+      } else {
+        size_t origMetLen = dot ? (kl - preLen - 1) : kl;
+        if (cl + origMetLen >= sizeof(ck)) continue;
+        memcpy(ck + cl, met, origMetLen);
+        cl += origMetLen;
+      }
+    }
+    ck[cl] = 0;
+    // Validate key chars (only safe JSON key chars)
+    bool okKey = cl > 0;
+    for (size_t k = 0; k < cl; k++) {
+      char c = ck[k];
+      if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-')) { okKey = false; break; }
+    }
+    if (!okKey) continue;
+
+    // Need: optional ',' + '"' + ck + '":' + val + '}' + '\0'
+    size_t need = (count ? 1u : 0u) + 1u + cl + 2u + vl + 2u;
+    if (w + need > cap) break;
+    if (count) out[w++] = ',';
+    out[w++] = '"';
+    memcpy(out + w, ck, cl);
+    w += cl;
+    out[w++] = '"';
+    out[w++] = ':';
+    memcpy(out + w, val, vl);
+    w += vl;
+    count++;
+  }
+  if (!count) {
+    out[0] = 0;
+    return 0;
+  }
+  out[w++] = '}';
+  out[w] = 0;
+  return w;
+}

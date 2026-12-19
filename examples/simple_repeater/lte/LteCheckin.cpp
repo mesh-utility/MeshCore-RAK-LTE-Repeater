@@ -18,6 +18,7 @@
 #include "TlsSock.h"
 #include "CliParse.h"
 #include "LteCliTable.h"
+#include "SensorRead.h"
 #include <nrf.h>
 #if defined(LTE_OTA) && LTE_OTA
 #include "LteOta.h"
@@ -187,7 +188,7 @@ static char gId[40];
 static char gToken[88];
 static char gEnroll[68];
 static char gApn[64];
-static LteLocPolicy gLocPol = LteLocPolicy::Hidden;
+static LteLocPolicy gLocPol = LteLocPolicy::Precise;
 static char gIccid[24];
 static bool gDoEnroll = false;
 static uint32_t gInterval = LTE_DEFAULT_INTERVAL_SEC;
@@ -420,6 +421,26 @@ static bool startTlsJob();
 static void tlsDeliver();
 static uint8_t gDnsCount = 0;  // DNS retries this check-in (lookup retries, rebuilds, request retries)
 static int gHttpPhase = 0; // 0 deferred, 1 status, 2 get, 3 acks, 4 done, 5 enroll
+static bool gSkipPhase2 = false;
+
+// Tracks static/semi-static v2 status fields already delivered to the portal this boot.
+// Committed ONLY when Phase 1 POST /ingest/:id returns HTTP 200.
+struct V2SentState {
+  bool bootSent;
+  char op[40];
+  char ip[24];
+  char modemFw[40];
+  char modemWord[16];
+  char simState[16];
+  char qs[16];
+  char qd[16];
+  int qi;
+  char push[24];
+  uint32_t interval;
+  char iccid[24];
+};
+static V2SentState gV2Sent = {};
+static V2SentState gV2Cand = {};
 static int gHttpIndex = 0;
 static bool gHttpOk = false;
 
@@ -1306,7 +1327,7 @@ static void applyDefaults() {
   gExactSats = 0;
   gExactMs = 0;
   gEnroll[0] = 0;
-  gLocPol = LteLocPolicy::Hidden;
+  gLocPol = LteLocPolicy::Precise;
   gSimDet = SIMDET_AUTO;
   gPushOn = 1;
   gPushPort = PUSH_PORT_DEFAULT;
@@ -1354,7 +1375,7 @@ static void loadCfg() {
       char tmp[16];
       copyClip(tmp, sizeof(tmp), v);
       lteCfgStripCr(tmp);
-      LteLocPolicy pol = LteLocPolicy::Hidden;
+      LteLocPolicy pol = LteLocPolicy::Precise;
       lteLocParse(tmp, &pol);
       gLocPol = pol;
     }
@@ -1895,64 +1916,124 @@ static bool jsonShapeOk(const char* j) {
 static bool buildStatusJson() {
   size_t u = 0;
   gJson[0] = 0;
-  // 64, not 24: ,"battery_v":4.03,"battery_pct":98 is 34 chars and was cut to
-  // ,"battery_v":4.03,"batt, which made invalid JSON that the portal answered 200 and dropped.
+  gV2Cand = gV2Sent;
+  const bool full = !gV2Sent.bootSent;
   char num[64];
-  if (!jbAdd(gJson, sizeof(gJson), &u, "{\"type\":\"status\",\"fw\":\"")) return false;
-  if (!appendFwFields(gJson, sizeof(gJson), &u)) return false;
-  snprintf(num, sizeof(num), "\",\"uptime\":%lu,\"wake\":%d", (unsigned long)(millis() / 1000UL), gWakeCode);
+  if (!jbAdd(gJson, sizeof(gJson), &u, "{\"v\":2")) return false;
+  if (full) {
+    if (!jbAdd(gJson, sizeof(gJson), &u, ",\"vr\":\"")) return false;
+    if (!jbAdd(gJson, sizeof(gJson), &u, FORK_VERSION)) return false;
+    if (!jbAdd(gJson, sizeof(gJson), &u, "\",\"b\":\"")) return false;
+    if (!jbAdd(gJson, sizeof(gJson), &u, FORK_BUILD_ID)) return false;
+    snprintf(num, sizeof(num), "\",\"sq\":%lu", (unsigned long)FW_OTA_SEQ);
+    if (!jbAdd(gJson, sizeof(gJson), &u, num)) return false;
+  }
+  snprintf(num, sizeof(num), ",\"u\":%lu,\"w\":%d", (unsigned long)(millis() / 1000UL), gWakeCode);
   if (!jbAdd(gJson, sizeof(gJson), &u, num)) return false;
   if (gIdleMv > 0) {
-    snprintf(num, sizeof(num), ",\"battery_v\":%u.%02u,\"battery_pct\":%d",
+    snprintf(num, sizeof(num), ",\"bv\":%u.%02u,\"bp\":%d",
              (unsigned)(gIdleMv / 1000), (unsigned)((gIdleMv % 1000) / 10), battPct(gIdleMv));
     if (!jbAdd(gJson, sizeof(gJson), &u, num)) return false;
   }
   if (gLoadMv > 0) {
-    snprintf(num, sizeof(num), ",\"battery_load_v\":%u.%02u",
+    snprintf(num, sizeof(num), ",\"bl\":%u.%02u",
              (unsigned)(gLoadMv / 1000), (unsigned)((gLoadMv % 1000) / 10));
     if (!jbAdd(gJson, sizeof(gJson), &u, num)) return false;
   }
-  snprintf(num, sizeof(num), ",\"csq\":%d", gCsq);
+  snprintf(num, sizeof(num), ",\"c\":%d", gCsq);
   if (!jbAdd(gJson, sizeof(gJson), &u, num)) return false;
   if (gHaveRf) {
-    snprintf(num, sizeof(num), ",\"rsrp\":%d,\"rsrq\":%d", gRsrp, gRsrq);
+    snprintf(num, sizeof(num), ",\"rp\":%d,\"rq\":%d", gRsrp, gRsrq);
     if (!jbAdd(gJson, sizeof(gJson), &u, num)) return false;
-  }
-  if (gOp[0]) {
-    if (!jbAdd(gJson, sizeof(gJson), &u, ",\"operator\":\"")) return false;
-    if (!appendEsc(gJson, sizeof(gJson), &u, gOp)) return false;
-    if (!jbAdd(gJson, sizeof(gJson), &u, "\"")) return false;
   }
   if (gReg >= 0) {
-    snprintf(num, sizeof(num), ",\"reg\":%d", gReg);
+    snprintf(num, sizeof(num), ",\"r\":%d", gReg);
     if (!jbAdd(gJson, sizeof(gJson), &u, num)) return false;
   }
-  if (gIp[0]) {
+  if (gOp[0] && (full || strcmp(gOp, gV2Sent.op) != 0)) {
+    if (!jbAdd(gJson, sizeof(gJson), &u, ",\"o\":\"")) return false;
+    if (!appendEsc(gJson, sizeof(gJson), &u, gOp)) return false;
+    if (!jbAdd(gJson, sizeof(gJson), &u, "\"")) return false;
+    copyClip(gV2Cand.op, sizeof(gV2Cand.op), gOp);
+  }
+  if (gIp[0] && (full || strcmp(gIp, gV2Sent.ip) != 0)) {
     if (!jbAdd(gJson, sizeof(gJson), &u, ",\"ip\":\"")) return false;
     if (!appendEsc(gJson, sizeof(gJson), &u, gIp)) return false;
     if (!jbAdd(gJson, sizeof(gJson), &u, "\"")) return false;
+    copyClip(gV2Cand.ip, sizeof(gV2Cand.ip), gIp);
   }
-  if (gModemFw[0]) {
-    if (!jbAdd(gJson, sizeof(gJson), &u, ",\"modem_fw\":\"")) return false;
+  if (gModemFw[0] && (full || strcmp(gModemFw, gV2Sent.modemFw) != 0)) {
+    if (!jbAdd(gJson, sizeof(gJson), &u, ",\"mf\":\"")) return false;
     if (!appendEsc(gJson, sizeof(gJson), &u, gModemFw)) return false;
     if (!jbAdd(gJson, sizeof(gJson), &u, "\"")) return false;
+    copyClip(gV2Cand.modemFw, sizeof(gV2Cand.modemFw), gModemFw);
   }
-  if (!jbAdd(gJson, sizeof(gJson), &u, ",\"modem\":\"")) return false;
-  if (!jbAdd(gJson, sizeof(gJson), &u, modemReportWord(currentModemReport()))) return false;
-  if (!jbAdd(gJson, sizeof(gJson), &u, "\"")) return false;
-  if (!jbAdd(gJson, sizeof(gJson), &u, ",\"msg\":\"")) return false;
-  char msg[180];
-  snapFromSession();
-  // The post is built mid-session: this session has no result yet, so the previous one's
-  // failure must not be reported as if it were this check-in (beta.3 rolling fix).
-  simFormatMsgTrack(msg, sizeof(msg), gMeshVer, lteMsgResultWord(gSessResult, gLastResult), &gSnap, &gTrack,
-                    millis());
-  if (!appendEsc(gJson, sizeof(gJson), &u, msg)) return false;
-  if (!jbAdd(gJson, sizeof(gJson), &u, "\"")) return false;
   {
-    // hidden: no lat/lon and no loc_src/hdop/sats/age. coarse: loc_src plus
-    // 0.01 deg. precise: the previous 6-decimal fix, including fresh hdop.
-    // loc_mesh, loc_res, and loc_req stay. A locate while hidden still runs.
+    const char* mw = modemReportWord(currentModemReport());
+    if (full || strcmp(mw, gV2Sent.modemWord) != 0) {
+      if (!jbAdd(gJson, sizeof(gJson), &u, ",\"md\":\"")) return false;
+      if (!jbAdd(gJson, sizeof(gJson), &u, mw)) return false;
+      if (!jbAdd(gJson, sizeof(gJson), &u, "\"")) return false;
+      copyClip(gV2Cand.modemWord, sizeof(gV2Cand.modemWord), mw);
+    }
+  }
+  // Diagnostic fields that replace the redundant beta.5 "msg" string
+  {
+    snapFromSession();
+    const char* simSt = gSnap.state[0] ? gSnap.state : "unknown";
+    if (full || strcmp(simSt, gV2Sent.simState) != 0) {
+      if (!jbAdd(gJson, sizeof(gJson), &u, ",\"ss\":\"")) return false;
+      if (!appendEsc(gJson, sizeof(gJson), &u, simSt)) return false;
+      if (!jbAdd(gJson, sizeof(gJson), &u, "\"")) return false;
+      copyClip(gV2Cand.simState, sizeof(gV2Cand.simState), simSt);
+    }
+    const char* resW = lteMsgResultWord(gSessResult, gLastResult);
+    if (!resW || !resW[0]) resW = "boot";
+    if (full || strcmp(resW, "ok") != 0) {
+      if (!jbAdd(gJson, sizeof(gJson), &u, ",\"rs\":\"")) return false;
+      if (!appendEsc(gJson, sizeof(gJson), &u, resW)) return false;
+      if (!jbAdd(gJson, sizeof(gJson), &u, "\"")) return false;
+    }
+    if (gSnap.cme >= 0) {
+      snprintf(num, sizeof(num), ",\"cm\":%d", gSnap.cme);
+      if (!jbAdd(gJson, sizeof(gJson), &u, num)) return false;
+    }
+    if (gSnap.statEn >= 0) {
+      char qs[16];
+      snprintf(qs, sizeof(qs), "%d,%d", gSnap.statEn, gSnap.statIns);
+      if (full || strcmp(qs, gV2Sent.qs) != 0) {
+        snprintf(num, sizeof(num), ",\"qs\":\"%s\"", qs);
+        if (!jbAdd(gJson, sizeof(gJson), &u, num)) return false;
+        copyClip(gV2Cand.qs, sizeof(gV2Cand.qs), qs);
+      }
+    }
+    if (gSnap.detEn >= 0) {
+      char qd[16];
+      snprintf(qd, sizeof(qd), "%d,%d", gSnap.detEn, gSnap.detLvl);
+      if (full || strcmp(qd, gV2Sent.qd) != 0) {
+        snprintf(num, sizeof(num), ",\"qd\":\"%s\"", qd);
+        if (!jbAdd(gJson, sizeof(gJson), &u, num)) return false;
+        copyClip(gV2Cand.qd, sizeof(gV2Cand.qd), qd);
+      }
+    }
+    if (gSnap.qini >= 0 && (full || gSnap.qini != gV2Sent.qi)) {
+      snprintf(num, sizeof(num), ",\"qi\":%d", gSnap.qini);
+      if (!jbAdd(gJson, sizeof(gJson), &u, num)) return false;
+      gV2Cand.qi = gSnap.qini;
+    }
+    uint32_t nowMs = millis();
+    if (gTrack.lastReadyMs && nowMs >= gTrack.lastReadyMs) {
+      snprintf(num, sizeof(num), ",\"ag\":%lu", (unsigned long)((nowMs - gTrack.lastReadyMs) / 1000UL));
+      if (!jbAdd(gJson, sizeof(gJson), &u, num)) return false;
+    }
+    snprintf(num, sizeof(num), ",\"sf\":%u", (unsigned)gTrack.failCount);
+    if (!jbAdd(gJson, sizeof(gJson), &u, num)) return false;
+    if (gTrack.flap && gTrack.cme >= 0) {
+      snprintf(num, sizeof(num), ",\"fl\":%d", gTrack.cme);
+      if (!jbAdd(gJson, sizeof(gJson), &u, num)) return false;
+    }
+  }
+  {
     double lat = 0, lon = 0;
     const char* src = nullptr;
     bool fresh = false;
@@ -1966,59 +2047,71 @@ static bool buildStatusJson() {
     }
     if (gLocPol != LteLocPolicy::Hidden) {
       if (!src) {
-        if (!jbAdd(gJson, sizeof(gJson), &u, ",\"loc_src\":\"none\"")) return false;
+        if (!jbAdd(gJson, sizeof(gJson), &u, ",\"ls\":\"none\"")) return false;
       } else {
         char piece[96];
-        snprintf(piece, sizeof(piece), ",\"loc_src\":\"%s\"", src);
+        snprintf(piece, sizeof(piece), ",\"ls\":\"%s\"", src);
         if (!jbAdd(gJson, sizeof(gJson), &u, piece)) return false;
         char frag[80];
-        if (lteLocCoordJson(gLocPol, lat, lon, frag, sizeof(frag)) < 0) return false;
+        if (lteLocCoordJsonV2(gLocPol, lat, lon, frag, sizeof(frag)) < 0) return false;
         if (!jbAdd(gJson, sizeof(gJson), &u, ",")) return false;
         if (!jbAdd(gJson, sizeof(gJson), &u, frag)) return false;
         if (gLocPol == LteLocPolicy::Precise && fresh) {
-          snprintf(piece, sizeof(piece), ",\"loc_hdop\":%.1f,\"loc_sats\":%d,\"loc_age_s\":%lu",
+          snprintf(piece, sizeof(piece), ",\"lh\":%.1f,\"lt\":%d,\"lg\":%lu",
                    (double)gExactHdop, gExactSats, (unsigned long)((millis() - gExactMs) / 1000UL));
           if (!jbAdd(gJson, sizeof(gJson), &u, piece)) return false;
         }
       }
     }
-    if (!jbAdd(gJson, sizeof(gJson), &u, ",\"loc_mesh\":\"")) return false;
+    if (!jbAdd(gJson, sizeof(gJson), &u, ",\"lm\":\"")) return false;
     if (!jbAdd(gJson, sizeof(gJson), &u, gGpsMesh == GpsMesh::Coarse ? "coarse" : "off")) return false;
     if (!jbAdd(gJson, sizeof(gJson), &u, "\"")) return false;
     const char* res = locResWord(gLocRes);
     if (res) {
-      if (!jbAdd(gJson, sizeof(gJson), &u, ",\"loc_res\":\"")) return false;
+      if (!jbAdd(gJson, sizeof(gJson), &u, ",\"lr\":\"")) return false;
       if (!jbAdd(gJson, sizeof(gJson), &u, res)) return false;
       if (!jbAdd(gJson, sizeof(gJson), &u, "\"")) return false;
     }
     if (gLocReqJson == LocReq::Server) {
-      if (!jbAdd(gJson, sizeof(gJson), &u, ",\"loc_req\":\"server\"")) return false;
+      if (!jbAdd(gJson, sizeof(gJson), &u, ",\"lq\":\"server\"")) return false;
       gLocReqJson = LocReq::None;
+    }
+  }
+  // Inline local environmental/power sensors ("sn") via the same read-only "sensors read" path (never GPS).
+  if (gExec) {
+    char scmd[16];
+    memcpy(scmd, "sensors read", 13);
+    char sbuf[180];
+    sbuf[0] = 0;
+    gExec(scmd, sbuf);
+    char snJson[220];
+    if (sensorReadToCompactJson(sbuf, snJson, sizeof(snJson)) > 0) {
+      size_t m0 = u;
+      if (!jbAdd(gJson, sizeof(gJson), &u, ",\"sn\":") || !jbAdd(gJson, sizeof(gJson), &u, snJson) ||
+          u + 80 >= sizeof(gJson)) {
+        u = m0;
+        gJson[u] = 0;
+      }
     }
   }
 #if defined(LTE_OTA) && LTE_OTA
   {
-    // Extra field: last update phase and result, so the portal can end a failed update without a
-    // status read. Left out at idle/none. Dropped if the buffer is tight, like dns_retries.
     char ot[72];
     if (lteOtaReportText(ot, sizeof(ot)) > 0) {
       size_t m0 = u;
-      if (!jbAdd(gJson, sizeof(gJson), &u, ",\"ota\":\"") || !appendEsc(gJson, sizeof(gJson), &u, ot) ||
-          !jbAdd(gJson, sizeof(gJson), &u, "\"") || u + 80 >= sizeof(gJson)) {
+      if (!jbAdd(gJson, sizeof(gJson), &u, ",\"ot\":\"") || !appendEsc(gJson, sizeof(gJson), &u, ot) ||
+          !jbAdd(gJson, sizeof(gJson), &u, "\"") || u + 64 >= sizeof(gJson)) {
         u = m0;
         gJson[u] = 0;
       }
     }
   }
 #endif
-  // push, then int, then iccid. Each rolls back on its own so a tight buffer
-  // keeps the listener field ahead of the ICCID.
   if (gDnsCount) {
-    // Extra field: the portal ignores unknown keys. Dropped if the buffer is tight.
     size_t m0 = u;
     char dn[32];
-    snprintf(dn, sizeof(dn), ",\"dns_retries\":%u", (unsigned)gDnsCount);
-    if (!jbAdd(gJson, sizeof(gJson), &u, dn) || u + 80 >= sizeof(gJson)) {
+    snprintf(dn, sizeof(dn), ",\"dn\":%u", (unsigned)gDnsCount);
+    if (!jbAdd(gJson, sizeof(gJson), &u, dn) || u + 64 >= sizeof(gJson)) {
       u = m0;
       gJson[u] = 0;
     }
@@ -2027,27 +2120,35 @@ static bool buildStatusJson() {
     size_t mark = u;
     char extra[48];
     char pfield[24];
-    if (pushStatusField(pfield, sizeof(pfield), gPushUp ? 1 : 0, gPushPort) > 0) {
-      snprintf(extra, sizeof(extra), ",\"push\":\"%s\"", pfield);
+    if (pushStatusField(pfield, sizeof(pfield), gPushUp ? 1 : 0, gPushPort) > 0 &&
+        (full || strcmp(pfield, gV2Sent.push) != 0)) {
+      snprintf(extra, sizeof(extra), ",\"p\":\"%s\"", pfield);
       if (!jbAdd(gJson, sizeof(gJson), &u, extra) || u + 1 >= sizeof(gJson)) {
         u = mark;
         gJson[u] = 0;
+      } else {
+        copyClip(gV2Cand.push, sizeof(gV2Cand.push), pfield);
       }
     }
     gPushReported = gPushUp;
-    mark = u;
-    snprintf(extra, sizeof(extra), ",\"int\":%lu", (unsigned long)gInterval);
-    // Leave one byte for the closing brace. A field that would fill the
-    // buffer is rolled back so the status object still ends.
-    if (!jbAdd(gJson, sizeof(gJson), &u, extra) || u + 1 >= sizeof(gJson)) {
-      u = mark;
-      gJson[u] = 0;
-    } else if (gIccid[0]) {
+    if (full || gInterval != gV2Sent.interval) {
       mark = u;
-      snprintf(extra, sizeof(extra), ",\"iccid\":\"%s\"", gIccid);
+      snprintf(extra, sizeof(extra), ",\"i\":%lu", (unsigned long)gInterval);
       if (!jbAdd(gJson, sizeof(gJson), &u, extra) || u + 1 >= sizeof(gJson)) {
         u = mark;
         gJson[u] = 0;
+      } else {
+        gV2Cand.interval = gInterval;
+      }
+    }
+    if (gIccid[0] && (full || strcmp(gIccid, gV2Sent.iccid) != 0)) {
+      mark = u;
+      snprintf(extra, sizeof(extra), ",\"ic\":\"%s\"", gIccid);
+      if (!jbAdd(gJson, sizeof(gJson), &u, extra) || u + 1 >= sizeof(gJson)) {
+        u = mark;
+        gJson[u] = 0;
+      } else {
+        copyClip(gV2Cand.iccid, sizeof(gV2Cand.iccid), gIccid);
       }
     }
   }
@@ -2058,17 +2159,15 @@ static bool buildStatusJson() {
 static bool buildCmdJson(const char* id, const char* cmd, const char* output, const char* error) {
   size_t u = 0;
   gJson[0] = 0;
-  if (!jbAdd(gJson, sizeof(gJson), &u, "{\"type\":\"cmd\",\"fw\":\"")) return false;
-  if (!appendFwFields(gJson, sizeof(gJson), &u)) return false;
-  if (!jbAdd(gJson, sizeof(gJson), &u, "\",\"cmd_id\":\"")) return false;
+  if (!jbAdd(gJson, sizeof(gJson), &u, "{\"v\":2,\"t\":\"c\",\"i\":\"")) return false;
   if (!appendEsc(gJson, sizeof(gJson), &u, id)) return false;
-  if (!jbAdd(gJson, sizeof(gJson), &u, "\",\"cmd\":\"")) return false;
+  if (!jbAdd(gJson, sizeof(gJson), &u, "\",\"c\":\"")) return false;
   if (!appendEsc(gJson, sizeof(gJson), &u, cmd)) return false;
-  if (!jbAdd(gJson, sizeof(gJson), &u, "\",\"output\":\"")) return false;
+  if (!jbAdd(gJson, sizeof(gJson), &u, "\",\"o\":\"")) return false;
   if (!appendEsc(gJson, sizeof(gJson), &u, output ? output : "")) return false;
   if (!jbAdd(gJson, sizeof(gJson), &u, "\"")) return false;
   if (error && error[0]) {
-    if (!jbAdd(gJson, sizeof(gJson), &u, ",\"error\":\"")) return false;
+    if (!jbAdd(gJson, sizeof(gJson), &u, ",\"e\":\"")) return false;
     if (!appendEsc(gJson, sizeof(gJson), &u, error)) return false;
     if (!jbAdd(gJson, sizeof(gJson), &u, "\"")) return false;
   }
@@ -2535,11 +2634,21 @@ static void advanceHttpJob(bool ok) {
     else gHttpIndex++;
   } else if (gHttpPhase == 1) {
     gHttpOk = ok;
-    if (!ok) {
+    if (ok) {
+      gV2Sent = gV2Cand;
+      gV2Sent.bootSent = true;
+      if (gSkipPhase2) {
+        gHttpIndex = 0;
+        gHttpPhase = (gAckN > 0 || gUserAtN > 0) ? 3 : 4;
+      } else {
+        gHttpPhase = 2;
+      }
+    } else {
+      gSkipPhase2 = false;
       lteHttpFailText(why, sizeof(why), "status post failed", gHttpWhy);
       resultSet(why);
+      gHttpPhase = 2;
     }
-    gHttpPhase = 2;
   } else if (gHttpPhase == 2) {
     gHttpPhase = 3;
     gHttpIndex = 0;
@@ -2897,7 +3006,17 @@ static void tlsDeliver() {
     enrollFromReply(resp);
     return;
   }
-  if (gHttpPhase == 2) {
+  if (gHttpPhase == 1) {
+    int b = tsHttpBodyOffset(resp, j.respLen);
+    const char* body = (b >= 0) ? (resp + b) : "";
+    bool oldPortal = (strcmp(body, "ok\n") == 0 || strcmp(body, "ok\r\n") == 0 || strcmp(body, "ok") == 0);
+    if (oldPortal) {
+      gSkipPhase2 = false;
+    } else {
+      gSkipPhase2 = true;
+      parseCommandBody(body);
+    }
+  } else if (gHttpPhase == 2) {
     int b = tsHttpBodyOffset(resp, j.respLen);
     parseCommandBody(b >= 0 ? resp + b : resp);
   }
