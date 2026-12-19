@@ -149,10 +149,11 @@ python3 "$HERE/make-ota-manifest.py" "$TD/fw.bin" \
   --url https://example.com/fw.bin \
   --no-seq \
   -o "$TD/defver.txt" || { say "FAIL default version"; exit 1; }
-if grep -q '^version=1.0.0-beta.5$' "$TD/defver.txt"; then
-  say "PASS default version 1.0.0-beta.5"
+EXPECT_VER="$(sed -n 's/.*-D FORK_VERSION=\x27"\([^"]*\)"\x27.*/\1/p' "$ROOT/variants/rak4631/platformio.ini" | head -n 1)"
+if [ -n "$EXPECT_VER" ] && grep -q "^version=${EXPECT_VER}$" "$TD/defver.txt"; then
+  say "PASS default version $EXPECT_VER"
 else
-  say "FAIL default version"
+  say "FAIL default version (expected $EXPECT_VER)"
   fail=1
 fi
 
