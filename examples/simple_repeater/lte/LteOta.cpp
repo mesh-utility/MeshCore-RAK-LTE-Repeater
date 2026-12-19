@@ -6,6 +6,7 @@
 #include "HttpRedirect.h"
 #include "OtaFlasher.h"
 #include "OtaStaleOpen.h"
+#include "OtaDelta.h"
 #include "OtaManifest.h"
 #include "TlsSock.h"
 #include "LteCheckin.h"
@@ -80,7 +81,7 @@ static bool gRegDeniedSeen = false;  // CEREG 3 seen this job (reported only at 
 static bool gPendingDelete = false;
 
 enum class Job : uint8_t { None, Check, Start, Local, Clear, Ls, Rm };
-enum class Ph : uint8_t { Power, At, Del, Net, Man, Hash, Dl, Local, Ver, Clean };
+enum class Ph : uint8_t { Power, At, Del, Net, Man, Hash, DeltaHash, Dl, DeltaApply, Local, Ver, Clean };
 enum class Pol : uint8_t { Manual, Force, Auto };
 
 static Job gJob = Job::None;
@@ -126,6 +127,13 @@ static uint16_t gCrc16 = 0xFFFF;
 static uint8_t gVec[8];
 static bool gHaveVec = false;
 static bool gDelBin = false;
+static const char kDeltaFile[] = "ota.pat";
+static bool gDeltaMode = false;
+static bool gDeltaTried = false;
+static bool gDelPat = false;
+static int gPatHandle = -1;
+static uint32_t gPatOff = 0;
+static OtaDelta gDelta;
 static char gFailWhy[64];
 static int gLastTenth = -1;
 static char gCmd[200];
@@ -338,6 +346,9 @@ static void stopJob(const char* phase, const char* result) {
   gJob = Job::None;
   gWait = false;
   gHandle = -1;
+  gPatHandle = -1;
+  gDeltaMode = false;
+  gDelPat = false;
 }
 
 static void fail(const char* why) {
@@ -910,6 +921,26 @@ static void finishHash() {
     fail(gate.err);
     return;
   }
+  if (!gDeltaTried && gMan.have_delta) {
+    feedWdt();
+    yield();
+    bool dsigOk = otaManifestDeltaVerify(&gMan, activePub());
+    feedWdt();
+    yield();
+    if (dsigOk) {
+      shaInit(&gRun);
+      gOff = 0;
+      gPh = Ph::DeltaHash;
+      gStep = 0;
+      gWait = false;
+      setWord("checking delta");
+      return;
+    }
+    Serial.println("lte ota: delta sig invalid, using full image");
+    gDeltaTried = true;
+  }
+  gDeltaMode = false;
+  copyClip(gFile, sizeof(gFile), "ota.bin");
   copyClip(urlBuf(), urlCap(), gMan.url);
   gHops = 0;
   gOtaTlsTry = 0;
@@ -917,6 +948,89 @@ static void finishHash() {
   gStep = 0;
   gWait = false;
   setWord("downloading");
+  Serial.print("lte ota: full download ");
+  Serial.print((unsigned long)gSize);
+  Serial.println(" B");
+}
+
+static void startFullDownload() {
+  gDeltaMode = false;
+  gDeltaTried = true;
+  copyClip(gFile, sizeof(gFile), "ota.bin");
+  copyClip(urlBuf(), urlCap(), gMan.url);
+  gHops = 0;
+  gOtaTlsTry = 0;
+  gPh = Ph::Dl;
+  gStep = 0;
+  gWait = false;
+  setWord("downloading");
+  Serial.print("lte ota: full download ");
+  Serial.print((unsigned long)gSize);
+  Serial.println(" B");
+}
+
+static void syncCloseHandle(int* h) {
+  if (!h || *h < 0) return;
+  snprintf(gCmd, sizeof(gCmd), "AT+QFCLOSE=%d", *h);
+  if (issue(gCmd, 5000)) {
+    BG77Modem::Status st;
+    spinStatus(5000, &st);
+  }
+  *h = -1;
+}
+
+static void syncDelFile(const char* name) {
+  if (!name || !name[0]) return;
+  snprintf(gCmd, sizeof(gCmd), "AT+QFDEL=\"UFS:%s\"", name);
+  if (issue(gCmd, 5000)) {
+    BG77Modem::Status st;
+    spinStatus(5000, &st);
+  }
+}
+
+static void fallbackToFull(const char* why) {
+  Serial.print("lte ota: delta fallback (");
+  Serial.print(why ? why : "err");
+  Serial.println(") -> full image");
+  syncCloseHandle(&gPatHandle);
+  syncCloseHandle(&gHandle);
+  syncDelFile(kDeltaFile);
+  gDelPat = false;
+  startFullDownload();
+}
+
+static void pumpDeltaHash() {
+  if (gOff >= gMan.delta_from_size) {
+    uint8_t dig[32];
+    shaFinal(&gRun, dig);
+    if (memcmp(dig, gMan.delta_from_sha256, 32) == 0) {
+      gDeltaMode = true;
+      gDeltaTried = true;
+      gDelPat = true;
+      copyClip(gFile, sizeof(gFile), kDeltaFile);
+      copyClip(urlBuf(), urlCap(), gMan.delta_url);
+      gHops = 0;
+      gOtaTlsTry = 0;
+      gPh = Ph::Dl;
+      gStep = 0;
+      gWait = false;
+      setWord("downloading delta");
+      Serial.print("lte ota: delta match (");
+      Serial.print((unsigned long)gMan.delta_size);
+      Serial.print(" B vs ");
+      Serial.print((unsigned long)gSize);
+      Serial.println(" B full)");
+      return;
+    }
+    Serial.println("lte ota: delta base mismatch, using full image");
+    startFullDownload();
+    return;
+  }
+  uint32_t n = gMan.delta_from_size - gOff;
+  if (n > 4096u) n = 4096u;
+  const uint8_t* p = (const uint8_t*)(kOtaAppBase + gOff);
+  shaUpdate(&gRun, p, n);
+  gOff += n;
 }
 
 static void pumpHash() {
@@ -946,6 +1060,10 @@ static bool followRedirect(int code) {
     copyClip(urlBuf(), urlCap(), dec->next);
     gHops++;
     return true;
+  }
+  if (gPh == Ph::Dl && gDeltaMode) {
+    fallbackToFull(dec->err ? dec->err : "redirect");
+    return false;
   }
   fail(dec->err ? dec->err : "redirect");
   return false;
@@ -1138,6 +1256,10 @@ static void pumpDl() {
         gWaitUntil = millis() + 3000UL;
         return;
       }
+      if (gDeltaMode) {
+        fallbackToFull(j.why[0] ? j.why : "delta tls");
+        return;
+      }
       gDelBin = true;
       fail(j.why[0] ? j.why : "image tls");
       return;
@@ -1148,6 +1270,10 @@ static void pumpDl() {
       return;
     }
     if (j.status != 200) {
+      if (gDeltaMode) {
+        fallbackToFull("delta http");
+        return;
+      }
       fail("image http");
       return;
     }
@@ -1172,12 +1298,29 @@ static void pumpDl() {
     }
     if (gStep == 6) {
       uint32_t sz = 0;
-      if (st != BG77Modem::Status::Ok || !qflstSize(httpStageBuf(), &sz) || sz != gSize) {
+      uint32_t wantSz = gDeltaMode ? gMan.delta_size : gSize;
+      if (st != BG77Modem::Status::Ok || !qflstSize(httpStageBuf(), &sz) || sz != wantSz) {
+        if (gDeltaMode) {
+          fallbackToFull("delta size");
+          return;
+        }
         gDelBin = true;
         copyClip(gFailWhy, sizeof(gFailWhy), "size mismatch");
         gPh = Ph::Clean;
         gStep = 0;
         gWait = false;
+        return;
+      }
+      if (gDeltaMode) {
+        gPh = Ph::DeltaApply;
+        gStep = 0;
+        gWait = false;
+        gPatHandle = -1;
+        gHandle = -1;
+        gPatOff = 0;
+        gLastTenth = -1;
+        shaInit(&gSha);
+        setWord("patching 0%");
         return;
       }
       beginVerify();
@@ -1202,6 +1345,184 @@ static void pumpDl() {
     // Image: the modem writes the 200 body straight into UFS:<file>. 20 min covers ~580 KB on LTE-M.
     if (!otaTlsStart(urlBuf(), gFile, 1200000UL)) return;
     gStep = 10;
+  }
+}
+
+
+static bool deltaOutWrite(void* ctx, const uint8_t* data, size_t len) {
+  (void)ctx;
+  if (gHandle < 0) return false;
+  BG77Modem& m = lteBridgeModem();
+  while (len > 0) {
+    size_t k = len > 1024u ? 1024u : len;
+    snprintf(gCmd, sizeof(gCmd), "AT+QFWRITE=%d,%u,10", gHandle, (unsigned)k);
+    if (!issue(gCmd, 10000)) return false;
+    BG77Modem::Status st;
+    if (!spinStatus(10000, &st) || st != BG77Modem::Status::Connect) return false;
+    if (!m.startRaw(data, k, 15000, nullptr)) return false;
+    gWait = true;
+    if (!spinStatus(15000, &st) || st != BG77Modem::Status::Ok) return false;
+    if (!strstr(httpStageBuf(), "+QFWRITE:")) return false;
+    data += k;
+    len -= k;
+  }
+  return true;
+}
+
+static void notePatchProgress() {
+  uint32_t pct = gSize ? (gDelta.out_pos * 100u / gSize) : 0;
+  if (pct > 100u) pct = 100u;
+  snprintf(gPhaseWord, sizeof(gPhaseWord), "patching %lu%%", (unsigned long)pct);
+  int tenth = (int)(pct / 10u);
+  if (tenth != gLastTenth) {
+    gLastTenth = tenth;
+    Serial.print("lte ota: patching ");
+    Serial.print((unsigned long)pct);
+    Serial.println("%");
+  }
+}
+
+static void pumpDeltaApply() {
+  BG77Modem::Status st;
+  if (gWait) {
+    if (!take(&st)) return;
+    if (gStep == 0) {  // QFOPEN ota.pat
+      if (st != BG77Modem::Status::Ok || !qfopenHandle(httpStageBuf(), &gPatHandle)) {
+        fallbackToFull("pat open");
+        return;
+      }
+      gPatOff = 0;
+      gStep = 1;
+      return;
+    }
+    if (gStep == 2) {  // QFSEEK ota.pat -> 0
+      if (st != BG77Modem::Status::Ok) {
+        fallbackToFull("pat seek");
+        return;
+      }
+      gStep = 3;
+      return;
+    }
+    if (gStep == 3) {  // staleList for ota.bin
+      staleParse(st, "ota.bin");
+      gStep = 4;
+      return;
+    }
+    if (gStep == 4) return;  // staleCloseNext
+    if (gStep == 5) {        // QFDEL ota.bin
+      gStep = 6;
+      return;
+    }
+    if (gStep == 6) {  // QFOPEN ota.bin for write
+      if (st != BG77Modem::Status::Ok || !qfopenHandle(httpStageBuf(), &gHandle)) {
+        fallbackToFull("bin open");
+        return;
+      }
+      otaDeltaInit(&gDelta, (const uint8_t*)kOtaAppBase, gMan.delta_from_size, gSize, deltaOutWrite, nullptr);
+      gPatOff = 0;
+      gLastTenth = -1;
+      gStep = 7;
+      return;
+    }
+    return;
+  }
+
+  // Step 0: open UFS:ota.pat read-only
+  if (gStep == 0) {
+    snprintf(gCmd, sizeof(gCmd), "AT+QFOPEN=\"UFS:%s\",2", kDeltaFile);
+    if (!issue(gCmd, 8000)) fallbackToFull("pat open");
+    return;
+  }
+
+  // Step 1: verify delta_sha256 of UFS:ota.pat in 1 KB ticks
+  if (gStep == 1) {
+    if (gPatOff >= gMan.delta_size) {
+      uint8_t dig[32];
+      shaFinal(&gSha, dig);
+      if (memcmp(dig, gMan.delta_sha256, 32) != 0) {
+        fallbackToFull("delta sha");
+        return;
+      }
+      snprintf(gCmd, sizeof(gCmd), "AT+QFSEEK=%d,0,0", gPatHandle);
+      gStep = 2;
+      if (!issue(gCmd, 8000)) fallbackToFull("pat seek");
+      return;
+    }
+    uint32_t want = gMan.delta_size - gPatOff;
+    if (want > 1024u) want = 1024u;
+    snprintf(gCmd, sizeof(gCmd), "AT+QFREAD=%d,%lu", gPatHandle, (unsigned long)want);
+    bool ok = false;
+    if (lteBridgeModem().startCapture(gCmd, otaPageBuf(), 1024, 8000)) {
+      gWait = true;
+      BG77Modem::Status cst;
+      ok = spinStatus(8000, &cst) && cst == BG77Modem::Status::Ok;
+    }
+    uint16_t n = lteBridgeModem().captureLen();
+    if (!ok || n != want) {
+      fallbackToFull("pat read");
+      return;
+    }
+    shaUpdate(&gSha, otaPageBuf(), n);
+    gPatOff += n;
+    return;
+  }
+
+  // Step 3-6: clean UFS:ota.bin and open for write
+  if (gStep == 3) {
+    if (!staleList()) gStep = 4;
+    return;
+  }
+  if (gStep == 4) {
+    if (staleCloseNext()) return;
+    gStep = 5;
+    if (!issue("AT+QFDEL=\"UFS:ota.bin\"", 8000)) fallbackToFull("bin del");
+    return;
+  }
+  if (gStep == 6) {
+    if (!issue("AT+QFOPEN=\"UFS:ota.bin\",1", 8000)) fallbackToFull("bin open");
+    return;
+  }
+
+  // Step 7: stream UFS:ota.pat -> OtaDelta -> UFS:ota.bin
+  if (gStep == 7) {
+    if (gPatOff >= gMan.delta_size) {
+      if (!otaDeltaFinish(&gDelta)) {
+        fallbackToFull(gDelta.err ? gDelta.err : "delta fin");
+        return;
+      }
+      syncCloseHandle(&gHandle);
+      syncCloseHandle(&gPatHandle);
+      syncDelFile(kDeltaFile);
+      gDelPat = false;
+      copyClip(gFile, sizeof(gFile), "ota.bin");
+      Serial.print("lte ota: delta applied (");
+      Serial.print((unsigned long)gMan.delta_size);
+      Serial.print(" B -> ");
+      Serial.print((unsigned long)gSize);
+      Serial.println(" B)");
+      beginVerify();
+      return;
+    }
+    uint32_t want = gMan.delta_size - gPatOff;
+    if (want > 512u) want = 512u;
+    snprintf(gCmd, sizeof(gCmd), "AT+QFREAD=%d,%lu", gPatHandle, (unsigned long)want);
+    bool ok = false;
+    if (lteBridgeModem().startCapture(gCmd, otaPageBuf(), 512, 8000)) {
+      gWait = true;
+      BG77Modem::Status cst;
+      ok = spinStatus(8000, &cst) && cst == BG77Modem::Status::Ok;
+    }
+    uint16_t n = lteBridgeModem().captureLen();
+    if (!ok || n != want) {
+      fallbackToFull("pat read");
+      return;
+    }
+    gPatOff += n;
+    if (!otaDeltaFeed(&gDelta, otaPageBuf(), n)) {
+      fallbackToFull(gDelta.err ? gDelta.err : "delta apply");
+      return;
+    }
+    notePatchProgress();
   }
 }
 
@@ -1233,6 +1554,10 @@ static void finishVerify() {
   uint8_t dig[32];
   shaFinal(&gSha, dig);
   if (memcmp(dig, gExpect, 32) != 0) {
+    if (gDeltaMode) {
+      fallbackToFull("rebuilt sha");
+      return;
+    }
     goClean("sha mismatch", true);
     return;
   }
@@ -1553,7 +1878,11 @@ static void startJob(Job job) {
   gAbort = false;
   gBusy = true;
   gHandle = -1;
+  gPatHandle = -1;
   gDelBin = false;
+  gDelPat = false;
+  gDeltaMode = false;
+  gDeltaTried = false;
   gHaveMan = false;
   lteBridgeClearHold();
   setWord("checking");
@@ -1683,7 +2012,9 @@ void lteOtaLoop() {
     case Ph::Net: pumpNet(); break;
     case Ph::Man: pumpMan(); break;
     case Ph::Hash: pumpHash(); break;
+    case Ph::DeltaHash: pumpDeltaHash(); break;
     case Ph::Dl: pumpDl(); break;
+    case Ph::DeltaApply: pumpDeltaApply(); break;
     case Ph::Local: pumpLocal(); break;
     case Ph::Ver: pumpVer(); break;
     case Ph::Clean: pumpClean(); break;

@@ -65,11 +65,26 @@ static bool urlOk(const char* u) {
   return true;
 }
 
+static bool parseU32Strict(const char* s, uint32_t* out) {
+  if (!s || !s[0]) return false;
+  uint32_t v = 0;
+  for (const char* c = s; *c; c++) {
+    if (*c < '0' || *c > '9') return false;
+    uint32_t d = (uint32_t)(*c - '0');
+    if (v > 429496729u || (v == 429496729u && d > 5)) return false;
+    v = v * 10u + d;
+  }
+  *out = v;
+  return true;
+}
+
 bool otaManifestParse(const char* text, size_t len, OtaManifest* out, const char** why) {
   setWhy(why, "manifest");
   if (!text || !out) return false;
   memset(out, 0, sizeof(*out));
   bool gotB = false, gotV = false, gotS = false, gotH = false, gotU = false;
+  bool gotDFS = false, gotDFH = false, gotDS = false, gotDH = false, gotDU = false;
+  bool deltaBad = false;
   size_t i = 0;
   while (i < len) {
     size_t start = i;
@@ -108,6 +123,7 @@ bool otaManifestParse(const char* text, size_t len, OtaManifest* out, const char
         setWhy(why, strcmp(key, "sha256") == 0 ? "sha" : key);
         return false;
       }
+      if (strncmp(key, "delta_", 6) == 0) deltaBad = true;
       continue;
     }
     memcpy(tmp, vs, vn);
@@ -154,22 +170,10 @@ bool otaManifestParse(const char* text, size_t len, OtaManifest* out, const char
       }
       gotU = true;
     } else if (strcmp(key, "seq") == 0) {
-      if (tmp[0] == 0) {
+      uint32_t v = 0;
+      if (!parseU32Strict(tmp, &v)) {
         setWhy(why, "seq");
         return false;
-      }
-      uint32_t v = 0;
-      for (const char* c = tmp; *c; c++) {
-        if (*c < '0' || *c > '9') {
-          setWhy(why, "seq");
-          return false;
-        }
-        uint32_t d = (uint32_t)(*c - '0');
-        if (v > 429496729u || (v == 429496729u && d > 5)) {
-          setWhy(why, "seq");
-          return false;
-        }
-        v = v * 10u + d;
       }
       out->seq = v;
       out->have_seq = true;
@@ -193,6 +197,52 @@ bool otaManifestParse(const char* text, size_t len, OtaManifest* out, const char
       }
       memcpy(out->sig, sig, 64);
       out->have_sig = true;
+    } else if (strcmp(key, "delta_from_size") == 0) {
+      uint32_t v = 0;
+      if (!parseU32Strict(tmp, &v) || v <= kMinExclusive || v > kMaxSize) {
+        deltaBad = true;
+      } else {
+        out->delta_from_size = v;
+        gotDFS = true;
+      }
+    } else if (strcmp(key, "delta_from_sha256") == 0) {
+      if (!hexLower(tmp, strlen(tmp), out->delta_from_sha_hex, sizeof(out->delta_from_sha_hex)) ||
+          strlen(out->delta_from_sha_hex) != 64 ||
+          !otaHexToBytes(out->delta_from_sha_hex, out->delta_from_sha256, 32)) {
+        deltaBad = true;
+      } else {
+        gotDFH = true;
+      }
+    } else if (strcmp(key, "delta_size") == 0) {
+      uint32_t v = 0;
+      if (!parseU32Strict(tmp, &v) || v <= 16u || v > kMaxSize) {
+        deltaBad = true;
+      } else {
+        out->delta_size = v;
+        gotDS = true;
+      }
+    } else if (strcmp(key, "delta_sha256") == 0) {
+      if (!hexLower(tmp, strlen(tmp), out->delta_sha_hex, sizeof(out->delta_sha_hex)) ||
+          strlen(out->delta_sha_hex) != 64 ||
+          !otaHexToBytes(out->delta_sha_hex, out->delta_sha256, 32)) {
+        deltaBad = true;
+      } else {
+        gotDH = true;
+      }
+    } else if (strcmp(key, "delta_url") == 0) {
+      if (!copyTok(out->delta_url, sizeof(out->delta_url), tmp, strlen(tmp)) || !urlOk(out->delta_url)) {
+        deltaBad = true;
+      } else {
+        gotDU = true;
+      }
+    } else if (strcmp(key, "delta_sig") == 0) {
+      uint8_t sig[64];
+      if (strlen(tmp) != 128 || !otaHexToBytes(tmp, sig, 64)) {
+        deltaBad = true;
+      } else {
+        memcpy(out->delta_sig, sig, 64);
+        out->have_delta_sig = true;
+      }
     }
   }
   if (!gotB || !gotV || !gotS || !gotH || !gotU) {
@@ -202,6 +252,12 @@ bool otaManifestParse(const char* text, size_t len, OtaManifest* out, const char
   if (out->size <= kMinExclusive || out->size > kMaxSize) {
     setWhy(why, "size");
     return false;
+  }
+  if (!deltaBad && gotDFS && gotDFH && gotDS && gotDH && gotDU) {
+    out->have_delta = true;
+  } else {
+    out->have_delta = false;
+    out->have_delta_sig = false;
   }
   setWhy(why, nullptr);
   return true;
@@ -242,6 +298,45 @@ size_t otaManifestCanonical(const OtaManifest* m, char* out, size_t cap) {
   return (size_t)n;
 }
 
+size_t otaManifestDeltaCanonical(const OtaManifest* m, char* out, size_t cap) {
+  if (!m || !out || cap == 0 || !m->have_delta) return 0;
+  out[0] = 0;
+  int n = snprintf(out, cap,
+                   "rak-lte-ota-delta-v1\n"
+                   "board=%s\n"
+                   "version=%s\n"
+                   "build=%s\n"
+                   "size=%lu\n"
+                   "sha256=%s\n",
+                   m->board, m->version, m->build, (unsigned long)m->size, m->sha_hex);
+  if (n < 0 || (size_t)n >= cap) {
+    out[0] = 0;
+    return 0;
+  }
+  if (m->have_seq) {
+    int mseq = snprintf(out + n, cap - (size_t)n, "seq=%lu\n", (unsigned long)m->seq);
+    if (mseq < 0 || (size_t)mseq >= cap - (size_t)n) {
+      out[0] = 0;
+      return 0;
+    }
+    n += mseq;
+  }
+  int md = snprintf(out + n, cap - (size_t)n,
+                    "delta_from_size=%lu\n"
+                    "delta_from_sha256=%s\n"
+                    "delta_size=%lu\n"
+                    "delta_sha256=%s\n"
+                    "delta_url=%s\n",
+                    (unsigned long)m->delta_from_size, m->delta_from_sha_hex,
+                    (unsigned long)m->delta_size, m->delta_sha_hex, m->delta_url);
+  if (md < 0 || (size_t)md >= cap - (size_t)n) {
+    out[0] = 0;
+    return 0;
+  }
+  n += md;
+  return (size_t)n;
+}
+
 OtaSeqKind otaSeqClassify(bool haveSeq, uint32_t seq, uint32_t running) {
   if (!haveSeq) return OTA_SEQ_ABSENT;
   if (seq > running) return OTA_SEQ_NEWER;
@@ -250,10 +345,10 @@ OtaSeqKind otaSeqClassify(bool haveSeq, uint32_t seq, uint32_t running) {
 }
 
 bool otaSeqAllowsApply(OtaSeqKind kind, bool force, bool automatic) {
-  if (kind == OTA_SEQ_NEWER) return true;
   if (kind == OTA_SEQ_SAME) return false;
-  if (automatic || !force) return false;
-  return kind == OTA_SEQ_OLDER || kind == OTA_SEQ_ABSENT;
+  if (kind == OTA_SEQ_NEWER) return true;
+  if (automatic) return false;
+  return force;
 }
 
 bool otaManifestVerify(const OtaManifest* m, const uint8_t pub[32]) {
@@ -264,23 +359,31 @@ bool otaManifestVerify(const OtaManifest* m, const uint8_t pub[32]) {
   return ed25519_verify(m->sig, (const unsigned char*)msg, n, pub) == 1;
 }
 
+bool otaManifestDeltaVerify(const OtaManifest* m, const uint8_t pub[32]) {
+  if (!m || !pub || !m->have_delta || !m->have_delta_sig) return false;
+  char msg[768];
+  size_t n = otaManifestDeltaCanonical(m, msg, sizeof(msg));
+  if (n == 0) return false;
+  return ed25519_verify(m->delta_sig, (const unsigned char*)msg, n, pub) == 1;
+}
+
 bool otaParseQfupl(const char* line, uint32_t* size, uint16_t* xor16) {
   if (!line || !size || !xor16) return false;
   const char* p = strstr(line, "+QFUPL:");
   if (!p) return false;
   p += 7;
   while (*p == ' ' || *p == '\t') p++;
-  char* end = nullptr;
-  unsigned long sz = strtoul(p, &end, 10);
-  if (end == p || *end != ',') return false;
-  p = end + 1;
+  char* e = nullptr;
+  unsigned long sz = strtoul(p, &e, 10);
+  if (e == p || *e != ',' || sz > 0xFFFFFFFFul) return false;
+  p = e + 1;
   while (*p == ' ' || *p == '\t') p++;
-  if (*p == '+') return false;
-  unsigned long x = strtoul(p, &end, 16);
-  if (end == p || x > 0xFFFFUL) return false;
-  while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') end++;
-  if (*end != 0) return false;
+  if (*p == '0' && (p[1] == 'x' || p[1] == 'X')) return false;
+  unsigned long cs = strtoul(p, &e, 16);
+  if (e == p || cs > 0xFFFFul) return false;
+  while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++;
+  if (*e != 0) return false;
   *size = (uint32_t)sz;
-  *xor16 = (uint16_t)x;
+  *xor16 = (uint16_t)cs;
   return true;
 }
