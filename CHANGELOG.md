@@ -12,6 +12,7 @@ MeshCore RAK LTE Repeater firmware (`RAK_4631_repeater_lte`). Newest first.
 
 ### Notes
 - Repeaters on beta.8 need this beta.9 update before the portal can switch their channel. Until then the channel can be switched over USB serial or by a logged-in mesh admin.
+- **Upgrading from dev-signed betas (`err sig`):** if an OTA update fails with `err sig`, the repeater's OTA signing key does not match the release signature (for example, a dev-key override is still set). Run `set lte.ota.pubkey default` over the MeshCore admin CLI or USB serial to restore the built-in production signing key, then retry the update.
 
 ## [1.0.0] - Stable 1 (seq 3966) - tagged, not yet published
 
