@@ -4,21 +4,35 @@
 The .bin is the application only: the vector table is at byte 0, which the
 nRF52840 runs at flash address 0x26000. Stdlib only.
 
-With --key <seed file> the file gains a last line `sig=<128 hex>`. The
-signature is over the canonical message (not the raw file bytes):
+With --key <seed file> the file gains a 'sig=<128 hex>' line over the
+canonical message (not the raw file bytes):
 
-    rak-lte-ota-v1\\n
-    board=<board>\\n
-    version=<version>\\n
-    build=<build>\\n
-    size=<decimal>\\n
-    sha256=<64 lowercase hex>\\n
-    url=<url>\\n
-    seq=<decimal>\\n         only when a seq is present
-    next_pub=<64 hex>\\n     only when --next-pub is set, after seq
+    rak-lte-ota-v1\n
+    board=<board>\n
+    version=<version>\n
+    build=<build>\n
+    size=<decimal>\n
+    sha256=<64 lowercase hex>\n
+    url=<url>\n
+    seq=<decimal>\n         only when a seq is present
+    next_pub=<64 hex>\n     only when --next-pub is set, after seq
+
+Optional binary delta OTA metadata (--delta, --delta-from, --delta-url) adds:
+
+    delta_from_size=<decimal>\n
+    delta_from_sha256=<64 lowercase hex>\n
+    delta_size=<decimal>\n
+    delta_sha256=<64 lowercase hex>\n
+    delta_url=<url>\n
+    delta_sig=<128 hex>\n   when --key is set, over rak-lte-ota-delta-v1
+
+Because sig= still covers only rak-lte-ota-v1 and older firmware ignores
+unknown keys, beta.5-beta.7 devices verify sig= unchanged and download the
+full .bin while delta-capable firmware verifies delta_sig= and downloads the
+delta patch.
 
 Without --key the output is unsigned. --verify checks a manifest and never
-prints a seed. --seq defaults to `git rev-list --count HEAD` (0 if git
+prints a seed. --seq defaults to 'git rev-list --count HEAD' (0 if git
 fails). --no-seq omits the field so an older verifier still accepts it.
 --version defaults to FORK_VERSION in variants/rak4631/platformio.ini.
 """
@@ -61,6 +75,20 @@ def check_image(blob):
         die("reset vector 0x%08x is outside the image" % reset)
 
 
+def check_delta_patch(patch_blob, base_size, target_size):
+    if len(patch_blob) <= 16 or len(patch_blob) > APP_MAX:
+        die("delta size %d is not in (16, 0xC7000]" % len(patch_blob))
+    magic, flags, reserved, bsz, tsz = struct.unpack_from("<4sB3sII", patch_blob, 0)
+    if magic != b"RKD1":
+        die("delta file does not start with RKD1 magic")
+    if flags not in (0, 1) or reserved != b"\x00\x00\x00":
+        die("delta file has unsupported flags/reserved header bytes")
+    if bsz != base_size:
+        die("delta header base_size %d != --delta-from size %d" % (bsz, base_size))
+    if tsz != target_size:
+        die("delta header target_size %d != firmware size %d" % (tsz, target_size))
+
+
 def canonical(board, version, build, size, sha_hex, url, seq=None, next_pub=None):
     text = (
         "rak-lte-ota-v1\n"
@@ -75,6 +103,28 @@ def canonical(board, version, build, size, sha_hex, url, seq=None, next_pub=None
         text += "seq=%d\n" % int(seq)
     if next_pub:
         text += "next_pub=%s\n" % next_pub
+    return text
+
+
+def delta_canonical(board, version, build, size, sha_hex, seq,
+                    delta_from_size, delta_from_sha256, delta_size, delta_sha256, delta_url):
+    text = (
+        "rak-lte-ota-delta-v1\n"
+        "board=%s\n"
+        "version=%s\n"
+        "build=%s\n"
+        "size=%d\n"
+        "sha256=%s\n"
+    ) % (board, version, build, int(size), sha_hex)
+    if seq is not None:
+        text += "seq=%d\n" % int(seq)
+    text += (
+        "delta_from_size=%d\n"
+        "delta_from_sha256=%s\n"
+        "delta_size=%d\n"
+        "delta_sha256=%s\n"
+        "delta_url=%s\n"
+    ) % (int(delta_from_size), delta_from_sha256, int(delta_size), delta_sha256, delta_url)
     return text
 
 
@@ -106,6 +156,13 @@ def parse_next_pub(spec):
     except ValueError:
         die("next_pub must be 64 hex characters")
     return raw
+
+
+def check_url(u, label):
+    if not u.startswith("https://") or len(u) < 12 or len(u) > 255:
+        die("%s must be https and at most 255 characters" % label)
+    if any(c <= " " or ord(c) >= 127 or c == '"' for c in u):
+        die("%s has whitespace, quote, or non-ascii" % label)
 
 
 def git_seq():
@@ -177,6 +234,7 @@ def read_pub(spec):
 def parse_manifest(text):
     fields = {}
     sig = None
+    delta_sig = None
     for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         s = line.strip()
         if not s or s.startswith("#"):
@@ -188,9 +246,11 @@ def parse_manifest(text):
         val = val.strip()
         if key == "sig":
             sig = val
+        elif key == "delta_sig":
+            delta_sig = val
         elif key:
             fields[key] = val
-    return fields, sig
+    return fields, sig, delta_sig
 
 
 def verify_manifest(path, pub_spec):
@@ -199,7 +259,7 @@ def verify_manifest(path, pub_spec):
             text = f.read()
     except OSError:
         die("cannot read manifest")
-    fields, sig = parse_manifest(text)
+    fields, sig, delta_sig = parse_manifest(text)
     need = ("board", "version", "build", "size", "sha256", "url")
     if any(k not in fields for k in need) or not sig:
         print("FAIL")
@@ -241,11 +301,40 @@ def verify_manifest(path, pub_spec):
         next_pub = raw
     pub = read_pub(pub_spec)
     msg = canonical(fields["board"], fields["version"], fields["build"], size, sha, fields["url"], seq, next_pub)
-    if ota_ed25519.verify(pub, sig_b, msg.encode("ascii")):
-        print("ok")
-        return 0
-    print("FAIL")
-    return 1
+    if not ota_ed25519.verify(pub, sig_b, msg.encode("ascii")):
+        print("FAIL")
+        return 1
+
+    delta_keys = ("delta_from_size", "delta_from_sha256", "delta_size", "delta_sha256", "delta_url")
+    has_any_delta = any(k in fields for k in delta_keys) or (delta_sig is not None)
+    if has_any_delta:
+        if any(k not in fields for k in delta_keys) or not delta_sig or len(delta_sig) != 128:
+            print("FAIL")
+            return 1
+        try:
+            dfs = int(fields["delta_from_size"], 10)
+            ds = int(fields["delta_size"], 10)
+            dfh = fields["delta_from_sha256"].lower()
+            dh = fields["delta_sha256"].lower()
+            bytes.fromhex(dfh)
+            bytes.fromhex(dh)
+            dsig_b = bytes.fromhex(delta_sig)
+        except ValueError:
+            print("FAIL")
+            return 1
+        if len(dfh) != 64 or len(dh) != 64:
+            print("FAIL")
+            return 1
+        dmsg = delta_canonical(
+            fields["board"], fields["version"], fields["build"], size, sha, seq,
+            dfs, dfh, ds, dh, fields["delta_url"]
+        )
+        if not ota_ed25519.verify(pub, dsig_b, dmsg.encode("ascii")):
+            print("FAIL")
+            return 1
+
+    print("ok")
+    return 0
 
 
 def main():
@@ -265,8 +354,11 @@ def main():
     p.add_argument("--seq", type=int, default=None, help="monotonic seq (default: git rev-list --count HEAD)")
     p.add_argument("--no-seq", action="store_true", help="omit seq so the signature matches a pre-seq manifest")
     p.add_argument("--next-pub", default=None, help="optional 64 hex pubkey to install when this image is flashed")
+    p.add_argument("--delta", default=None, help="optional RKD1 .delta patch file (requires --delta-from and --delta-url)")
+    p.add_argument("--delta-from", default=None, help="base firmware .bin used to build --delta")
+    p.add_argument("--delta-url", default=None, help="https URL of the .delta patch (max 255)")
     p.add_argument("-o", dest="out", help="write this path instead of stdout")
-    p.add_argument("--key", help="seed file (64 hex chars). Appends sig= over the canonical message.")
+    p.add_argument("--key", help="seed file (64 hex chars). Appends sig= (and delta_sig= when --delta is set).")
     args = p.parse_args()
 
     if args.no_seq and args.seq is not None:
@@ -277,10 +369,7 @@ def main():
     next_pub = parse_next_pub(args.next_pub) if args.next_pub else None
     if not args.build or len(args.build) > 16:
         die("build sha must be 1..16 characters")
-    if not args.url.startswith("https://") or len(args.url) < 12 or len(args.url) > 255:
-        die("url must be https and at most 255 characters")
-    if any(c <= " " or ord(c) >= 127 for c in args.url):
-        die("url has whitespace or non-ascii")
+    check_url(args.url, "url")
     if len(args.board) < 1 or len(args.board) > 39:
         die("board must be 1..39 characters")
     seq = None
@@ -289,10 +378,32 @@ def main():
         if seq < 0 or seq > 0xFFFFFFFF:
             die("seq out of range")
 
+    delta_args = (args.delta, args.delta_from, args.delta_url)
+    if any(delta_args) and not all(delta_args):
+        die("--delta, --delta-from, and --delta-url must be provided together")
+
     with open(args.firmware, "rb") as f:
         blob = f.read()
     check_image(blob)
     digest = hashlib.sha256(blob).hexdigest()
+
+    delta_info = None
+    if args.delta:
+        check_url(args.delta_url, "delta-url")
+        with open(args.delta_from, "rb") as f:
+            base_blob = f.read()
+        check_image(base_blob)
+        with open(args.delta, "rb") as f:
+            patch_blob = f.read()
+        check_delta_patch(patch_blob, len(base_blob), len(blob))
+        delta_info = {
+            "from_size": len(base_blob),
+            "from_sha256": hashlib.sha256(base_blob).hexdigest(),
+            "size": len(patch_blob),
+            "sha256": hashlib.sha256(patch_blob).hexdigest(),
+            "url": args.delta_url,
+        }
+
     text = (
         "board=%s\n"
         "version=%s\n"
@@ -305,11 +416,41 @@ def main():
         text += "seq=%d\n" % seq
     if next_pub:
         text += "next_pub=%s\n" % next_pub
+    if delta_info:
+        text += (
+            "delta_from_size=%d\n"
+            "delta_from_sha256=%s\n"
+            "delta_size=%d\n"
+            "delta_sha256=%s\n"
+            "delta_url=%s\n"
+        ) % (
+            delta_info["from_size"],
+            delta_info["from_sha256"],
+            delta_info["size"],
+            delta_info["sha256"],
+            delta_info["url"],
+        )
     if args.key:
         seed = read_seed(args.key)
         msg = canonical(args.board, version, args.build, len(blob), digest, args.url, seq, next_pub)
         sig = ota_ed25519.sign(seed, msg.encode("ascii"))
         text += "sig=%s\n" % sig.hex()
+        if delta_info:
+            dmsg = delta_canonical(
+                args.board, version, args.build, len(blob), digest, seq,
+                delta_info["from_size"], delta_info["from_sha256"],
+                delta_info["size"], delta_info["sha256"], delta_info["url"]
+            )
+            dsig = ota_ed25519.sign(seed, dmsg.encode("ascii"))
+            text += "delta_sig=%s\n" % dsig.hex()
+
+    if len(text.encode("ascii")) >= 1025:
+        print(
+            "make-ota-manifest: WARNING manifest is %d bytes (>= 1025); beta.5-beta.7 cap is 1024 bytes"
+            % len(text.encode("ascii")),
+            file=sys.stderr,
+        )
+
     image = os.path.basename(args.firmware)
     beta = "https://github.com/mesh-utility/MeshCore-RAK-LTE-Repeater/releases/download/beta/rak-lte.manifest"
     print("release recipe:", file=sys.stderr)
