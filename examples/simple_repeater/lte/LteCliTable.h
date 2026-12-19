@@ -107,6 +107,8 @@ inline const LteCliRow* lteCliRows(int* n) {
        (uint8_t)(LTE_ACC_SERIAL | LTE_ACC_ADMIN | LTE_ACC_MESH), 2},
       {"lte.simdet", "auto|on|off", "get/set lte.simdet auto|on|off  same as lte simdet. Serial or admin",
        (uint8_t)(LTE_ACC_SERIAL | LTE_ACC_ADMIN), 2},
+      {"lte.udp", "on|off", "get/set lte.udp on|off  encrypted binary UDP check-in (HTTPS fallback), default on",
+       (uint8_t)(LTE_ACC_SERIAL | LTE_ACC_ADMIN | LTE_ACC_MESH | LTE_ACC_REMOTE), 2},
       {"lte.push", "on|off", "get/set lte.push on|off  UDP listen while registered, default on. Serial or admin",
        (uint8_t)(LTE_ACC_SERIAL | LTE_ACC_ADMIN), 2},
       {"lte.push.port", "<port>", "get/set lte.push.port <1024..65535>  default 4010. Serial or admin",

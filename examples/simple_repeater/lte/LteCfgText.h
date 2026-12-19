@@ -96,6 +96,8 @@ struct LteCfgScan {
   bool saw_simdet;
   int push_on;
   int saw_push;
+  int udp_on;
+  int saw_udp;
   uint16_t push_port;
   int saw_push_port;
   int legacy_sms;
@@ -119,6 +121,7 @@ inline bool lteCfgScan(const char* text, LteCfgScan* out) {
   out->mode = LteCfgMode::Periodic;
   out->interval = LTE_CFG_DEFAULT_INTERVAL;
   out->push_on = 1;
+  out->udp_on = 1;
   out->push_port = LTE_CFG_DEFAULT_PUSH_PORT;
   lteCfgCopyN(out->loc, sizeof(out->loc), "hidden", 6);
   lteCfgCopyN(out->simdet, sizeof(out->simdet), "auto", 4);
@@ -185,6 +188,14 @@ inline bool lteCfgScan(const char* text, LteCfgScan* out) {
         if (strcmp(tmp, "off") == 0) out->push_on = 0;
         else if (strcmp(tmp, "on") == 0) out->push_on = 1;
         out->saw_push = 1;
+      } else if (strcmp(key, "udp") == 0) {
+        char tmp[16];
+        strncpy(tmp, val, sizeof(tmp) - 1);
+        tmp[sizeof(tmp) - 1] = 0;
+        lteCfgStripCr(tmp);
+        if (strcmp(tmp, "off") == 0) out->udp_on = 0;
+        else if (strcmp(tmp, "on") == 0) out->udp_on = 1;
+        out->saw_udp = 1;
       } else if (strcmp(key, "push_port") == 0) {
         char tmp[8];
         lteCfgCopyN(tmp, sizeof(tmp), val, vn);
@@ -257,6 +268,11 @@ inline int lteCfgFormat(const LteCfgScan* in, char* dst, size_t cap) {
   }
   // Default listener (on, 4010) is omitted. push=off and a non-default port
   // are written only after the scanner saw the key.
+  if (in->saw_udp && !in->udp_on) {
+    m = snprintf(dst + n, cap - (size_t)n, "udp=off\n");
+    if (m < 0 || (size_t)(n + m) >= cap) return -1;
+    n += m;
+  }
   if (in->saw_push && !in->push_on) {
     m = snprintf(dst + n, cap - (size_t)n, "push=off\n");
     if (m < 0 || (size_t)n + (size_t)m >= cap) return -1;
