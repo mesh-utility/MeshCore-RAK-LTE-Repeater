@@ -2421,7 +2421,8 @@ bool lteOtaHandleCli(char* command, char* reply, bool remote, bool adminAuth) {
       return lteBridgeReply(reply, "OK");
     }
     if (strncmp(rest, "channel", 7) == 0 && (rest[7] == 0 || rest[7] == ' ')) {
-      if (remote && !adminAuth) return lteBridgeReply(reply, "Err - not allowed remotely");
+      // Allowed from the portal too (remoteCmdAllowed passes only beta|stable).
+      // Only the two built-in channels are accepted below; never a URL.
       const char* v = (rest[7] == ' ') ? rest + 8 : "";
       while (*v == ' ') v++;
       if (strcmp(v, "beta") == 0) gStable = false;

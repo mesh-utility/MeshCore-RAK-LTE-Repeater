@@ -82,7 +82,23 @@ int main() {
   expect("lte off refused", !remoteCmdAllowed("cli lte off") && !remoteCmdAllowed("lte off"));
   expect("ota url refused", !remoteCmdAllowed("cli set lte.ota.url https://example.com/a"));
   expect("pubkey refused", !remoteCmdAllowed("cli set lte.ota.pubkey default"));
-  expect("channel refused", !remoteCmdAllowed("cli set lte.ota.channel beta"));
+  expect("channel beta", remoteCmdAllowed("cli set lte.ota.channel beta"));
+  expect("channel stable", remoteCmdAllowed("cli set lte.ota.channel stable"));
+  expect("channel get", remoteCmdAllowed("cli get lte.ota.channel"));
+  expect("channel other value refused", !remoteCmdAllowed("cli set lte.ota.channel") &&
+                                            !remoteCmdAllowed("cli set lte.ota.channel ") &&
+                                            !remoteCmdAllowed("cli set lte.ota.channel nightly") &&
+                                            !remoteCmdAllowed("cli set lte.ota.channel Beta") &&
+                                            !remoteCmdAllowed("cli set lte.ota.channel STABLE") &&
+                                            !remoteCmdAllowed("cli set lte.ota.channel beta ") &&
+                                            !remoteCmdAllowed("cli set lte.ota.channel  beta") &&
+                                            !remoteCmdAllowed("cli set lte.ota.channel beta stable"));
+  expect("channel url refused", !remoteCmdAllowed("cli set lte.ota.channel https://example.com/a.manifest") &&
+                                    !remoteCmdAllowed("cli set lte.ota.channel stable https://example.com/a") &&
+                                    !remoteCmdAllowed("cli set lte.ota.url stable") &&
+                                    !remoteCmdAllowed("cli set lte.url stable"));
+  expect("channel newline inject refused", !remoteCmdAllowed("cli set lte.ota.channel beta\ncli set lte.url x") &&
+                                               !remoteCmdAllowed("cli set lte.ota.channel stable\rreboot"));
   expect("tls refused", !remoteCmdAllowed("cli set lte.tls off"));
   expect("enroll refused", !remoteCmdAllowed("cli set lte.enroll abcdefghijklmnopqrst"));
   expect("unenroll refused", !remoteCmdAllowed("cli lte unenroll") && !remoteCmdAllowed("lte unenroll"));
