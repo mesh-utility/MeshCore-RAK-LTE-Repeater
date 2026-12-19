@@ -174,7 +174,7 @@ inline bool lteCfgScan(const char* text, LteCfgScan* out) {
         char tmp[16];
         lteCfgCopyN(tmp, sizeof(tmp), val, vn);
         lteCfgStripCr(tmp);
-        LteLocPolicy pol = LteLocPolicy::Hidden;
+        LteLocPolicy pol = LteLocPolicy::Precise;
         lteLocParse(tmp, &pol);
         lteCfgCopyN(out->loc, sizeof(out->loc), lteLocName(pol), strlen(lteLocName(pol)));
         out->saw_loc = true;

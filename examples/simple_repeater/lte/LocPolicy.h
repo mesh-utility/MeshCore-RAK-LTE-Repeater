@@ -79,3 +79,22 @@ inline int lteLocCoordJson(LteLocPolicy pol, double lat, double lon, char* out, 
   if (n < 0 || (size_t)n >= cap) return -1;
   return n;
 }
+
+// Compact v2 status JSON coordinate fragment: "la":..,"lo":.. with no leading comma.
+inline int lteLocCoordJsonV2(LteLocPolicy pol, double lat, double lon, char* out, size_t cap) {
+  if (!out || cap == 0) return -1;
+  out[0] = 0;
+  if (pol == LteLocPolicy::Hidden) return 0;
+  if (pol == LteLocPolicy::Precise) {
+    int n = snprintf(out, cap, "\"la\":%.6f,\"lo\":%.6f", lat, lon);
+    if (n < 0 || (size_t)n >= cap) return -1;
+    return n;
+  }
+  char ls[24];
+  char os[24];
+  if (lteLocFormatDeg(lat, ls, sizeof(ls)) < 0) return -1;
+  if (lteLocFormatDeg(lon, os, sizeof(os)) < 0) return -1;
+  int n = snprintf(out, cap, "\"la\":%s,\"lo\":%s", ls, os);
+  if (n < 0 || (size_t)n >= cap) return -1;
+  return n;
+}
