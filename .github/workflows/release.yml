@@ -97,6 +97,14 @@ jobs:
         run: |
           version="${TAG#v}"
           seq="$(git rev-list --count HEAD)"
+          # Optional pinned sequence (variants/rak4631/ota_seq), same value build_id.py compiles in.
+          if [ -f variants/rak4631/ota_seq ]; then
+            pinned="$(tr -d '[:space:]' < variants/rak4631/ota_seq)"
+            case "$pinned" in
+              ''|*[!0-9]*) echo "::error::variants/rak4631/ota_seq is not a decimal number"; exit 1 ;;
+            esac
+            seq="$pinned"
+          fi
           sha="$(git rev-parse --short=8 HEAD)"
           bin_file="RAK4631_repeater_lte-${version}.bin"
           bin_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${bin_file}"

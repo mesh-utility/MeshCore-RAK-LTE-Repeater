@@ -1,11 +1,12 @@
 # PlatformIO pre-script for the LTE repeater env.
 # -D FORK_BUILD_ID="<git short sha>[-dirty]"  (or "unknown")
-# -D FW_OTA_SEQ=<git rev-list --count HEAD>  (or 0)
+# -D FW_OTA_SEQ=<variants/rak4631/ota_seq if present, else git rev-list --count HEAD>  (or 0)
 # -D FORK_BUILD_DATE="<UTC YYYY-MM-DD>"
 # -D FIRMWARE_BUILD_DATE="<same date>"  replaces the hard-coded "3 Dec 2026"
 
 Import("env")
 
+import os
 import subprocess
 from datetime import datetime, timezone
 
@@ -41,6 +42,16 @@ def build_id():
 
 
 def ota_seq():
+    # Optional pinned sequence: variants/rak4631/ota_seq (one decimal number).
+    # Used when a release must sit below an already-tagged later sequence.
+    # The release workflow reads the same file for the manifest seq.
+    try:
+        with open(os.path.join(env.subst("$PROJECT_DIR"), "variants", "rak4631", "ota_seq")) as f:
+            pinned = f.read().strip()
+        if pinned.isdigit():
+            return int(pinned)
+    except OSError:
+        pass
     raw = _git(["rev-list", "--count", "HEAD"])
     n = (raw or "").strip()
     if n.isdigit():

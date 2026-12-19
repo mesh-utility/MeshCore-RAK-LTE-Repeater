@@ -132,11 +132,15 @@ static bool setAllowed(const char* kv) {
   if ((v = afterKey(kv, "name")) != nullptr) return strlen(v) >= 1 && strlen(v) <= 31;
   if ((v = afterKey(kv, "owner.info")) != nullptr) return strlen(v) >= 1 && strlen(v) <= 90;
   // LTE settings that do not touch the update key, URLs, TLS, APN, token, enroll key,
-  // check-in mode, SIM detect, push listener, or the update channel.
+  // check-in mode, SIM detect, or push listener.
   if ((v = afterKey(kv, "lte.ota.auto")) != nullptr) return eq(v, "on") || eq(v, "off");
   if ((v = afterKey(kv, "lte.ota.check")) != nullptr) return prefixedNumber(v, "", 1, 720, 1, 3);
   if ((v = afterKey(kv, "lte.ota.auto.hours")) != nullptr) return allDigits(v, 1, 3);
   if ((v = afterKey(kv, "lte.ota.minv")) != nullptr) return allDigits(v, 4, 4);
+  // Update channel: only the two built-in rolling channels. The channel picks
+  // one of two fixed manifest URLs; it never takes a URL, and every image it
+  // finds is still signature-checked.
+  if ((v = afterKey(kv, "lte.ota.channel")) != nullptr) return eq(v, "beta") || eq(v, "stable");
   if ((v = afterKey(kv, "lte.gps")) != nullptr) return eq(v, "on") || eq(v, "off");
   if ((v = afterKey(kv, "lte.gps.interval")) != nullptr) return prefixedNumber(v, "", 0, 168, 1, 3);
   if ((v = afterKey(kv, "lte.gps.mesh")) != nullptr) return eq(v, "off") || eq(v, "coarse");
