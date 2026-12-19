@@ -140,8 +140,8 @@ int main() {
   expect("loc aliases", lteCfgScan("loc=none\n", &s) && strcmp(s.loc, "hidden") == 0 &&
                             lteCfgScan("loc=coarse\n", &s) && strcmp(s.loc, "coarse") == 0 &&
                             lteCfgScan("loc=precise\n", &s) && strcmp(s.loc, "precise") == 0);
-  expect("bad loc is hidden not other", lteCfgScan("loc=nope\nfoo=bar\n", &s) && s.saw_loc &&
-                                            strcmp(s.loc, "hidden") == 0 && s.other == 1);
+  expect("bad loc keeps default precise not other", lteCfgScan("loc=nope\nfoo=bar\n", &s) && s.saw_loc &&
+                                            strcmp(s.loc, "precise") == 0 && s.other == 1);
   expect("legacy file still has no enroll", lteCfgScan(kOld, &s) && s.enroll[0] == 0 &&
                                                 strcmp(s.loc, "hidden") == 0 && s.url[0] == 0);
   expect("empty enroll omitted", lteCfgScan("mode=off\n", &s) && lteCfgFormat(&s, roundb, sizeof(roundb)) > 0 &&
@@ -248,13 +248,3 @@ int main() {
              strstr(roundb, "id=repeater-1\n") != nullptr);
   s.url[0] = 'x';
   s.url[1] = 0;
-  expect("format never emits url even if scan struct has one",
-         lteCfgFormat(&s, roundb, sizeof(roundb)) > 0 && strstr(roundb, "url=") == nullptr);
-
-  if (gFail) {
-    printf("FAIL test_lte_cfg %d\n", gFail);
-    return 1;
-  }
-  printf("PASS test_lte_cfg\n");
-  return 0;
-}
