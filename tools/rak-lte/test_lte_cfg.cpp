@@ -248,3 +248,13 @@ int main() {
              strstr(roundb, "id=repeater-1\n") != nullptr);
   s.url[0] = 'x';
   s.url[1] = 0;
+  expect("format never emits url even if scan struct has one",
+         lteCfgFormat(&s, roundb, sizeof(roundb)) > 0 && strstr(roundb, "url=") == nullptr);
+
+  if (gFail) {
+    printf("FAIL test_lte_cfg %d\n", gFail);
+    return 1;
+  }
+  printf("PASS test_lte_cfg\n");
+  return 0;
+}
