@@ -753,7 +753,7 @@ void jobBody() {
   j->tlsErr = 0;
   j->bodyLen = 0;
   j->rebuilt = false;
-  if (j->epoch < 1700000000UL) {
+  if (!j->udpMode && j->epoch < 1700000000UL) {
     fail("clock not set");
     return;
   }
@@ -811,6 +811,55 @@ void jobBody() {
   }
   j->why[0] = 0;  // the first server may have failed before the second answered
   j->dnsMs = millis() - t;
+  if (j->udpMode) {
+    // 2u. UDP datagram exchange to the fresh network-DNS address (no cached IP).
+    t = millis();
+    uint16_t port = j->udpPort ? j->udpPort : 443;
+    uint32_t rxLim = j->udpRxTimeoutMs ? j->udpRxTimeoutMs : 6000UL;
+    closeSock(kUdpId, 2000);
+    char ucmd[88];
+    snprintf(ucmd, sizeof(ucmd), "AT+QIOPEN=1,%d,\"UDP\",\"%s\",%u,0,0", kUdpId, j->ip, (unsigned)port);
+    char uurc[20];
+    snprintf(uurc, sizeof(uurc), "+QIOPEN: %d,", kUdpId);
+    if (atUrc(ucmd, 15000, uurc) != St::Urc) {
+      closeSock(kUdpId, 2000);
+      fail("udp open timeout");
+      return;
+    }
+    int oe = openErr(kUdpId);
+    if (oe != 0) {
+      closeSock(kUdpId, 2000);
+      char w[32];
+      snprintf(w, sizeof(w), "udp open %d", oe);
+      fail(w);
+      return;
+    }
+    if (!sendHex(kUdpId, (const uint8_t*)j->req, j->reqLen, 10000UL)) {
+      closeSock(kUdpId, 2000);
+      fail("udp send");
+      return;
+    }
+    uint32_t rxT0 = millis();
+    int got = 0;
+    while ((uint32_t)(millis() - rxT0) < rxLim && !overLimit()) {
+      got = qird(kUdpId, (uint8_t*)j->resp, j->respCap, 3000UL);
+      if (got > 0) break;
+      if (got < 0) {
+        fail("udp read");
+        break;
+      }
+      vTaskDelay(pdMS_TO_TICKS(120));
+    }
+    closeSock(kUdpId, 2000);
+    j->tcpMs = millis() - t;
+    if (got > 0) {
+      j->respLen = (uint16_t)got;
+      j->status = 200;
+    } else if (!j->why[0]) {
+      fail("udp timeout");
+    }
+    return;
+  }
   // 2. TCP to the fresh address.
   t = millis();
   closeSock(kTcpId);

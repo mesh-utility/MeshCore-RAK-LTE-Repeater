@@ -16,6 +16,7 @@
 #include "PdpPolicy.h"
 #include "PushWake.h"
 #include "TlsSock.h"
+#include "UdpProto.h"
 #include "CliParse.h"
 #include "LteCliTable.h"
 #include "SensorRead.h"
@@ -222,6 +223,23 @@ static int gWakeCode = 0;
 // UDP SERVICE listener on the registered modem. Default on. No eDRX, no
 // AT+QSCLK, no RI pin, no DTR. lte.push only means "listen on this port".
 static uint8_t gPushOn = 1;
+#ifndef LTE_UDP_HOST
+#define LTE_UDP_HOST "udp.mesh-utility.org"
+#endif
+#ifndef LTE_UDP_PORT
+#define LTE_UDP_PORT 443
+#endif
+static const char* kUdpCtrPath = "/lte_udp.ctr";
+static uint8_t gUdpOn = 1;
+static bool gUdpFallbackHttp = false;
+static bool gUdpCtrLoaded = false;
+static uint16_t gUdpEpoch = 0;
+static uint32_t gUdpCtr = 0;
+static uint16_t gUdpSentEpoch = 0;
+static uint32_t gUdpSentCtr = 0;
+static uint8_t gUdpSentOp = 0;
+static uint8_t gUdpDgram[UDP_MAX_DGRAM];
+static uint16_t gUdpDgramLen = 0;
 static uint16_t gPushPort = PUSH_PORT_DEFAULT;
 static uint8_t gPushUp = 0;
 static uint8_t gPushWake = 0;
@@ -1220,6 +1238,11 @@ static bool saveCfg() {
                    gGpsMesh == GpsMesh::Coarse ? "coarse" : "off", (unsigned long)gGpsGridM,
                    gClockAuto ? "on" : "off", lteLocName(gLocPol), simDetName(gSimDet));
   if (n < 0 || (size_t)n >= sizeof(buf)) return false;
+  if (!gUdpOn) {
+    int m = snprintf(buf + n, sizeof(buf) - (size_t)n, "udp=off\n");
+    if (m < 0 || (size_t)m >= sizeof(buf) - (size_t)n) return false;
+    n += m;
+  }
   if (!gPushOn) {
     int m = snprintf(buf + n, sizeof(buf) - (size_t)n, "push=off\n");
     if (m < 0 || (size_t)m >= sizeof(buf) - (size_t)n) return false;
@@ -1331,6 +1354,7 @@ static void applyDefaults() {
   gSimDet = SIMDET_AUTO;
   gPushOn = 1;
   gPushPort = PUSH_PORT_DEFAULT;
+  gUdpOn = 1;
 #if defined(LTE_OTA) && LTE_OTA
   lteOtaApplyDefaults();
 #endif
@@ -1381,6 +1405,13 @@ static void loadCfg() {
     }
     else if (strcmp(line, "apn") == 0) copyClip(gApn, sizeof(gApn), v);
     else if (strcmp(line, "interval") == 0) gInterval = (uint32_t)strtoul(v, nullptr, 10);
+    else if (strcmp(line, "udp") == 0) {
+      char tmp[8];
+      copyClip(tmp, sizeof(tmp), v);
+      lteCfgStripCr(tmp);
+      int on = 1;
+      if (pushParseOn(tmp, &on)) gUdpOn = (uint8_t)on;
+    }
     else if (strcmp(line, "push") == 0) {
       char tmp[8];
       copyClip(tmp, sizeof(tmp), v);
@@ -2552,6 +2583,288 @@ static void failHttp(const char* why) {
   failSession(why);
 }
 
+static void loadUdpCtr() {
+  if (gUdpCtrLoaded || !gFs) return;
+  gUdpCtrLoaded = true;
+  if (!gFs->exists(kUdpCtrPath)) return;
+  File f = gFs->open(kUdpCtrPath, FILE_O_READ);
+  if (!f) return;
+  char b[32];
+  size_t n = 0;
+  while (f.available() && n + 1 < sizeof(b)) b[n++] = (char)f.read();
+  f.close();
+  b[n] = 0;
+  unsigned long ep = 0, ct = 0;
+  if (sscanf(b, "%lu %lu", &ep, &ct) == 2 && ep <= 65535UL && ct <= 0xFFFFFFUL) {
+    gUdpEpoch = (uint16_t)ep;
+    gUdpCtr = (uint32_t)ct;
+  }
+}
+
+static uint32_t nextUdpCtr(uint16_t epoch) {
+  loadUdpCtr();
+  if (epoch > gUdpEpoch) {
+    gUdpEpoch = epoch;
+    gUdpCtr = 1;
+  } else {
+    gUdpCtr++;
+    if (gUdpCtr == 0 || gUdpCtr > 0xFFFFFEUL) gUdpCtr = 1;
+  }
+  if (gFs) {
+    char b[32];
+    snprintf(b, sizeof(b), "%u %lu\n", (unsigned)gUdpEpoch, (unsigned long)gUdpCtr);
+    gFs->remove(kUdpCtrPath);
+    writeWhole(kUdpCtrPath, b);
+  }
+  return gUdpCtr;
+}
+
+static int buildUdpCheckin(uint8_t* out, size_t cap) {
+  gV2Cand = gV2Sent;
+  const bool full = !gV2Sent.bootSent;
+  UdpCheckinEnc e;
+  udpCiBegin(&e, out, cap, (uint32_t)(millis() / 1000UL), (uint8_t)gWakeCode, false);
+
+  // Bit 0..6: battery, signal, registration
+  if (gIdleMv > 0) {
+    udpCiPutU16(&e, 0, (uint16_t)((gIdleMv + 5) / 10));  // bv centivolts
+    udpCiPutU8(&e, 1, (uint8_t)battPct(gIdleMv));        // bp
+  }
+  if (gLoadMv > 0) udpCiPutU16(&e, 2, (uint16_t)((gLoadMv + 5) / 10));  // bl centivolts
+  udpCiPutU8(&e, 3, (uint8_t)gCsq);                                      // c
+  if (gHaveRf) {
+    udpCiPutI16(&e, 4, (int16_t)gRsrp);  // rp
+    udpCiPutI8(&e, 5, (int8_t)gRsrq);    // rq
+  }
+  if (gReg >= 0) udpCiPutU8(&e, 6, (uint8_t)gReg);  // r
+
+  // Bit 7..11: version, build, seq, operator, modem_fw
+  if (full) {
+    udpCiPutStr(&e, 7, FORK_VERSION, 32);
+    udpCiPutStr(&e, 8, FORK_BUILD_ID, 16);
+    udpCiPutU32(&e, 9, (uint32_t)FW_OTA_SEQ);
+  }
+  if (gOp[0] && (full || strcmp(gOp, gV2Sent.op) != 0)) {
+    if (udpCiPutStr(&e, 10, gOp, 40)) copyClip(gV2Cand.op, sizeof(gV2Cand.op), gOp);
+  }
+  if (gModemFw[0] && (full || strcmp(gModemFw, gV2Sent.modemFw) != 0)) {
+    if (udpCiPutStr(&e, 11, gModemFw, 40)) copyClip(gV2Cand.modemFw, sizeof(gV2Cand.modemFw), gModemFw);
+  }
+
+  // Bit 12..21: modem/SIM diagnostics
+  {
+    const char* mw = modemReportWord(currentModemReport());
+    if (full || strcmp(mw, gV2Sent.modemWord) != 0) {
+      if (udpCiPutStr(&e, 12, mw, 16)) copyClip(gV2Cand.modemWord, sizeof(gV2Cand.modemWord), mw);
+    }
+    snapFromSession();
+    const char* simSt = gSnap.state[0] ? gSnap.state : "unknown";
+    if (full || strcmp(simSt, gV2Sent.simState) != 0) {
+      if (udpCiPutStr(&e, 13, simSt, 16)) copyClip(gV2Cand.simState, sizeof(gV2Cand.simState), simSt);
+    }
+    const char* resW = lteMsgResultWord(gSessResult, gLastResult);
+    if (!resW || !resW[0]) resW = "boot";
+    if (full || strcmp(resW, "ok") != 0) udpCiPutStr(&e, 14, resW, 22);
+    if (gSnap.cme >= 0) udpCiPutI16(&e, 15, (int16_t)gSnap.cme);
+    if (gSnap.statEn >= 0) {
+      char qs[16];
+      snprintf(qs, sizeof(qs), "%d,%d", gSnap.statEn, gSnap.statIns);
+      if (full || strcmp(qs, gV2Sent.qs) != 0) {
+        if (udpCiPutStr(&e, 16, qs, 12)) copyClip(gV2Cand.qs, sizeof(gV2Cand.qs), qs);
+      }
+    }
+    if (gSnap.detEn >= 0) {
+      char qd[16];
+      snprintf(qd, sizeof(qd), "%d,%d", gSnap.detEn, gSnap.detLvl);
+      if (full || strcmp(qd, gV2Sent.qd) != 0) {
+        if (udpCiPutStr(&e, 17, qd, 12)) copyClip(gV2Cand.qd, sizeof(gV2Cand.qd), qd);
+      }
+    }
+    if (gSnap.qini >= 0 && (full || gSnap.qini != gV2Sent.qi)) {
+      if (udpCiPutI16(&e, 18, (int16_t)gSnap.qini)) gV2Cand.qi = gSnap.qini;
+    }
+    uint32_t nowMs = millis();
+    if (gTrack.lastReadyMs && nowMs >= gTrack.lastReadyMs) {
+      udpCiPutU32(&e, 19, (uint32_t)((nowMs - gTrack.lastReadyMs) / 1000UL));
+    }
+    udpCiPutU16(&e, 20, (uint16_t)gTrack.failCount);
+    if (gTrack.flap && gTrack.cme >= 0) udpCiPutI16(&e, 21, (int16_t)gTrack.cme);
+  }
+
+  // Bit 22..29: location
+  bool sendLqServer = false;
+  {
+    double lat = 0, lon = 0;
+    const char* lsrc = nullptr;
+    bool fresh = false;
+    if (gExactValid && gpsCoordValid(gExactLat, gExactLon)) {
+      lat = gExactLat;
+      lon = gExactLon;
+      lsrc = "gps";
+      fresh = gExactFresh;
+    } else if (gGetStored && gGetStored(&lat, &lon) && gpsCoordValid(lat, lon)) {
+      lsrc = "manual";
+    }
+    if (gLocPol != LteLocPolicy::Hidden) {
+      if (!lsrc) {
+        udpCiPutStr(&e, 22, "none", 8);
+      } else {
+        udpCiPutStr(&e, 22, lsrc, 8);
+        if (gLocPol == LteLocPolicy::Coarse) {
+          lat = round(lat * 100.0) / 100.0;
+          lon = round(lon * 100.0) / 100.0;
+        }
+        udpCiPutCoord(&e, 23, lat);
+        udpCiPutCoord(&e, 24, lon);
+        if (gLocPol == LteLocPolicy::Precise && fresh) {
+          int hd = (int)lround((double)gExactHdop * 10.0);
+          if (hd < 0) hd = 0;
+          if (hd > 255) hd = 255;
+          udpCiPutU8(&e, 25, (uint8_t)hd);
+          udpCiPutU8(&e, 26, (uint8_t)(gExactSats > 255 ? 255 : (gExactSats < 0 ? 0 : gExactSats)));
+          udpCiPutU32(&e, 27, (uint32_t)((millis() - gExactMs) / 1000UL));
+        }
+      }
+    }
+    udpCiPutStr(&e, 28, gGpsMesh == GpsMesh::Coarse ? "coarse" : "off", 8);
+    const char* res = locResWord(gLocRes);
+    if (res) udpCiPutStr(&e, 29, res, 12);
+    if (gLocReqJson == LocReq::Server) {
+      sendLqServer = true;
+      gLocReqJson = LocReq::None;
+    }
+  }
+
+  // Bit 30..31: push status, interval
+  {
+    char pfield[24];
+    if (pushStatusField(pfield, sizeof(pfield), gPushUp ? 1 : 0, gPushPort) > 0 &&
+        (full || strcmp(pfield, gV2Sent.push) != 0)) {
+      if (udpCiPutStr(&e, 30, pfield, 32)) copyClip(gV2Cand.push, sizeof(gV2Cand.push), pfield);
+    }
+    gPushReported = gPushUp;
+    if (full || gInterval != gV2Sent.interval) {
+      if (udpCiPutU32(&e, 31, (uint32_t)gInterval)) gV2Cand.interval = gInterval;
+    }
+  }
+
+  // Optional tagged fields (silently omitted if near 484-byte plaintext limit)
+  if (gIp[0] && (full || strcmp(gIp, gV2Sent.ip) != 0)) {
+    if (udpCiAddTagStr(&e, UDP_TAG_IP, gIp, 48)) copyClip(gV2Cand.ip, sizeof(gV2Cand.ip), gIp);
+  }
+  if (gIccid[0] && (full || strcmp(gIccid, gV2Sent.iccid) != 0)) {
+    if (udpCiAddTagStr(&e, UDP_TAG_IC, gIccid, 24)) copyClip(gV2Cand.iccid, sizeof(gV2Cand.iccid), gIccid);
+  }
+#if defined(LTE_OTA) && LTE_OTA
+  {
+    char ot[72];
+    if (lteOtaReportText(ot, sizeof(ot)) > 0) udpCiAddTagStr(&e, UDP_TAG_OT, ot, 72);
+  }
+#endif
+  if (gDnsCount) udpCiAddTagU16(&e, UDP_TAG_DN, (uint16_t)gDnsCount);
+  if (sendLqServer) udpCiAddTagStr(&e, UDP_TAG_LQ, "server", 8);
+  if (gExec) {
+    char scmd[16];
+    memcpy(scmd, "sensors read", 13);
+    char sbuf[180];
+    sbuf[0] = 0;
+    gExec(scmd, sbuf);
+    char snJson[220];
+    if (sensorReadToCompactJson(sbuf, snJson, sizeof(snJson)) > 0) {
+      udpCiAddTagLongStr(&e, UDP_TAG_SN, snJson, sizeof(snJson));
+    }
+  }
+  return udpCiFinish(&e);
+}
+
+static bool startUdpJob(uint8_t op, const uint8_t* pt, size_t ptLen) {
+  uint8_t key[16];
+  udpDeriveKey(gSessToken, strlen(gSessToken), key);
+  uint32_t nowSec = gClockGet ? gClockGet() : 0;
+  uint16_t epoch = (nowSec >= 1700000000UL) ? udpEpoch(nowSec) : (gUdpEpoch ? gUdpEpoch : 1);
+  uint32_t ctr = nextUdpCtr(epoch);
+  int n = udpSeal(key, UDP_DIR_REQ, op, gSessId, epoch, ctr, pt, ptLen, gUdpDgram, sizeof(gUdpDgram));
+  if (n <= 0) return false;
+  gUdpDgramLen = (uint16_t)n;
+  gUdpSentEpoch = epoch;
+  gUdpSentCtr = ctr;
+  gUdpSentOp = op;
+
+  crumbAt("udp job");
+  Serial.print("lte udp: send op=");
+  Serial.print((int)op);
+  Serial.print(" len=");
+  Serial.print(n);
+  Serial.print(" ctr=");
+  Serial.println((unsigned long)ctr);
+
+  gHsub = HSub::TlsWait;
+  gAwait = false;
+  TlsSockJob& j = gTlsJob;
+  memset(&j, 0, sizeof(j));
+  copyClip(j.host, sizeof(j.host), LTE_UDP_HOST);
+  j.req = (const char*)gUdpDgram;
+  j.reqLen = gUdpDgramLen;
+  j.epoch = nowSec;
+  j.resp = (char*)gCap;
+  j.respCap = (uint16_t)sizeof(gCap);
+  j.limitMs = 25000UL;
+  j.udpMode = true;
+  j.udpPort = (uint16_t)LTE_UDP_PORT;
+  j.udpRxTimeoutMs = 6000UL;
+  j.pdpSeqValid = true;
+  j.pdpSeq0 = gPdpSeq0;
+  j.allowRebuild = false;
+  gTlsPending = true;
+  if (!tlsSockStart(&gModem, &j)) {
+    gTlsPending = false;
+    return false;
+  }
+  return true;
+}
+
+static bool tryStartUdpPhase() {
+  if (!gUdpOn || gUdpFallbackHttp) return false;
+  if (gHttpPhase != 0 && gHttpPhase != 1 && gHttpPhase != 3) return false;
+  uint8_t devBin[7];
+  if (!gSessId[0] || !gSessToken[0] || !udpPackId(gSessId, devBin)) return false;
+
+  uint32_t nowSec = gClockGet ? gClockGet() : 0;
+  if (nowSec < 1700000000UL) {
+    // Clock not synced yet: send PING to get server_unix from PONG.
+    return startUdpJob(UDP_OP_PING, nullptr, 0);
+  }
+  uint8_t pt[UDP_MAX_DGRAM - UDP_OVERHEAD];
+  if (gHttpPhase == 0) {
+    Pend& p = gPend[gHttpIndex];
+    int n = udpBuildCmdAck(p.id, p.cmd, p.output, nullptr, pt, sizeof(pt), false);
+    if (n < 0) return false;
+    return startUdpJob(UDP_OP_CMDACK, pt, (size_t)n);
+  }
+  if (gHttpPhase == 1) {
+    gLoadMv = gLastMv;
+    if (gBoard) {
+      uint16_t mv = gBoard->getBattMilliVolts();
+      if (mv) gLoadMv = mv;
+    }
+    int n = buildUdpCheckin(pt, sizeof(pt));
+    if (n < 0) return false;
+    return startUdpJob(UDP_OP_CHECKIN, pt, (size_t)n);
+  }
+  if (gHttpPhase == 3) {
+    if (gHttpIndex == 0 && startUserAt()) return true;
+    if (gHttpIndex >= gAckN) {
+      gHttpPhase = 4;
+      return true;
+    }
+    Ack& a = gAcks[gHttpIndex];
+    int n = udpBuildCmdAck(a.id, a.cmd, a.output, a.error[0] ? a.error : nullptr, pt, sizeof(pt), false);
+    if (n < 0) return false;
+    return startUdpJob(UDP_OP_CMDACK, pt, (size_t)n);
+  }
+  return false;
+}
+
 static bool prepHttp() {
   gHttpWhy[0] = 0;
   char path[80];
@@ -2560,6 +2873,7 @@ static bool prepHttp() {
     gHttpPhase = 1;
     gHttpIndex = 0;
   }
+  if (tryStartUdpPhase()) return true;
   if (gHttpPhase == 0) {
     Pend& p = gPend[gHttpIndex];
     if (!buildCmdJson(p.id, p.cmd, p.output, nullptr)) return false;
@@ -2927,8 +3241,87 @@ static void tlsBackToPrep() {
   }
 }
 
+static void udpFallback(const char* why) {
+  Serial.print("lte udp: fallback to https (");
+  Serial.print(why);
+  Serial.println(")");
+  gUdpFallbackHttp = true;
+  tlsBackToPrep();
+}
+
+static void udpDeliver() {
+  TlsSockJob& j = gTlsJob;
+  if (gPhase != Phase::Http || gHsub != HSub::TlsWait) return;
+  if (j.status <= 0 || j.respLen < UDP_OVERHEAD) {
+    udpFallback(j.why[0] ? j.why : "no reply");
+    return;
+  }
+  gCtxGoodValid = true;
+  gCtxGoodMs = millis();
+
+  uint8_t key[16];
+  udpDeriveKey(gSessToken, strlen(gSessToken), key);
+  UdpHeader hdr;
+  uint8_t pt[UDP_MAX_DGRAM];
+  int ptLen = udpOpen(key, UDP_DIR_RESP, gUdpSentEpoch, (const uint8_t*)j.resp, j.respLen, &hdr, pt, sizeof(pt));
+  if (ptLen < 0 || hdr.ctr != gUdpSentCtr) {
+    udpFallback("bad reply");
+    return;
+  }
+  if (gUdpSentOp == UDP_OP_PING && hdr.op == UDP_OP_PONG) {
+    uint8_t st = 0;
+    uint32_t srvUnix = 0;
+    if (udpParsePong(pt, (size_t)ptLen, &st, &srvUnix) && st == UDP_ST_OK && srvUnix >= 1700000000UL) {
+      if (gClockSet) gClockSet(srvUnix);
+      Serial.print("lte udp: pong clock ");
+      Serial.println((unsigned long)srvUnix);
+      tlsBackToPrep();
+      return;
+    }
+    udpFallback("bad pong");
+    return;
+  }
+  uint8_t st = UDP_ST_UPSTREAM;
+  UdpCmdItem cmds[kMaxAcks];
+  int cmdN = 0;
+  if (!udpParseResp(pt, (size_t)ptLen, &st, cmds, kMaxAcks, &cmdN)) {
+    udpFallback("bad resp");
+    return;
+  }
+  if (st == UDP_ST_GONE) {
+    onPortalGone();
+    return;
+  }
+  if (st != UDP_ST_OK) {
+    udpFallback(st == UDP_ST_AUTH ? "auth" : (st == UDP_ST_BAD_BODY ? "bad body" : "upstream"));
+    return;
+  }
+  Serial.print("lte udp: ok len=");
+  Serial.print((unsigned)j.respLen);
+  Serial.print(" cmds=");
+  Serial.print(cmdN);
+  Serial.print(" dns=");
+  Serial.print((unsigned long)j.dnsMs);
+  Serial.print("ms udp=");
+  Serial.print((unsigned long)j.tcpMs);
+  Serial.println("ms");
+  if (gHttpPhase == 1) {
+    gSkipPhase2 = true;
+    gAckN = 0;
+    gUserAtN = 0;
+    gUserAtIdx = 0;
+    for (int i = 0; i < cmdN; i++) handleWorkerCmd(cmds[i].id, cmds[i].text);
+  }
+  advanceHttpJob(true);
+  tlsBackToPrep();
+}
+
 static void tlsDeliver() {
   TlsSockJob& j = gTlsJob;
+  if (j.udpMode) {
+    udpDeliver();
+    return;
+  }
   tlsNote("lte tls");
   if (j.status > 0) {
     gCtxGoodValid = true;  // this context carries data (lteCheckinStartReusesCtx)
@@ -3380,6 +3773,7 @@ static TlsRes tlsResOf(BG77Modem::Status st) {
 
 static void enterHttpPhase() {
   gPhase = Phase::Http;
+  gUdpFallbackHttp = false;
   gHttpPhase = lteHttpFirstPhase(gDoEnroll ? 1 : 0);
   gHttpIndex = 0;
   gHttpOk = false;
@@ -6133,6 +6527,9 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
       if (gWorkerCli || (remote && !gAdminAuth)) return putReply(reply, "Err - not allowed remotely");
       return putReply(reply, simDetName(gSimDet));
     }
+    if (strcmp(k, "udp") == 0) {
+      return putReply(reply, gUdpOn ? "on" : "off");
+    }
     if (strcmp(k, "push") == 0) {
       if (gWorkerCli || (remote && !gAdminAuth)) return putReply(reply, "Err - not allowed remotely");
       return putReply(reply, gPushOn ? "on" : "off");
@@ -6329,6 +6726,12 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
       gPushCloseFirst = 1;
       gPushRetry = 0;
     }
+    ok = true;
+  } else if (strncmp(rest, "udp", 3) == 0 && (rest[3] == 0 || rest[3] == ' ')) {
+    const char* v = (rest[3] == ' ') ? rest + 4 : "";
+    int on = 0;
+    if (!cliParseOnOff(v, &on)) return putReply(reply, "Err - on|off");
+    gUdpOn = (uint8_t)on;
     ok = true;
   } else if (strncmp(rest, "push", 4) == 0 && (rest[4] == 0 || rest[4] == ' ')) {
     if (gWorkerCli || (remote && !gAdminAuth)) return putReply(reply, "Err - not allowed remotely");

@@ -53,6 +53,9 @@ struct TlsSockJob {
   // lookup at once. Not valid (0): the count when the job starts.
   bool pdpSeqValid;
   uint16_t pdpSeq0;
+  bool udpMode;       // true: single encrypted UDP datagram exchange on udpPort instead of TCP+TLS
+  uint16_t udpPort;   // UDP destination port when udpMode=true (default 443)
+  uint32_t udpRxTimeoutMs; // UDP reply wait timeout when udpMode=true (default 6000)
   bool allowRebuild;  // still no answer after the settle rounds (registration wait, lookup again): QIDEACT/QIACT once (no modem restart), then retry
   // Out
   volatile bool done;
