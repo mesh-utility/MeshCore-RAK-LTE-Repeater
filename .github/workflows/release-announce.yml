@@ -51,8 +51,8 @@ jobs:
               sys.exit(0)
 
           tag = (os.environ.get("TAG") or "").strip()
-          if not tag or tag == "beta":
-              print("Discord announcement skipped: no tag or rolling tag beta")
+          if not tag or tag in ("beta", "stable"):
+              print("Discord announcement skipped: no tag or rolling channel tag")
               sys.exit(0)
 
           repo = os.environ.get("GITHUB_REPOSITORY") or ""

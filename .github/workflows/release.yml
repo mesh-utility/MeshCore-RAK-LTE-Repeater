@@ -1,20 +1,42 @@
-name: Release (beta)
+name: Release (beta/stable)
 
-# Builds the RAK4631 LTE repeater on a v* tag, signs the OTA manifest with the
-# offline-generated release key (GitHub environment "release", owner approval
-# required), and publishes a GitHub prerelease. The rolling "beta" release gets
-# the new rak-lte.manifest, which is the default OTA manifest URL in firmware.
+# Builds the RAK4631 LTE repeater on a v* tag (or workflow_dispatch), signs the
+# OTA manifest with the offline-generated release key (GitHub environment
+# "release", owner approval required), and publishes the GitHub release plus
+# the rolling "beta" or "stable" channel manifest.
+#
+# workflow_dispatch also supports mode=resign-existing to re-sign an already
+# published release's manifest (and its rolling channel) with the production key.
 
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build or re-sign (e.g. v1.0.0 or v1.0.0-beta.8)"
+        required: true
+        type: string
+      mode:
+        description: "build-and-publish (build from tag) or resign-existing (re-sign existing release assets)"
+        required: false
+        default: "build-and-publish"
+        type: choice
+        options:
+          - build-and-publish
+          - resign-existing
+      delta_from_tag:
+        description: "Optional base release tag for delta patch (auto-detected if empty)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: release
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
@@ -28,51 +50,260 @@ jobs:
     permissions:
       contents: read
     outputs:
-      version: ${{ steps.meta.outputs.version }}
-      seq: ${{ steps.meta.outputs.seq }}
-      sha: ${{ steps.meta.outputs.sha }}
+      tag: ${{ steps.params.outputs.tag }}
+      mode: ${{ steps.params.outputs.mode }}
+      channel: ${{ steps.params.outputs.channel }}
+      version: ${{ steps.params.outputs.mode == 'resign-existing' && steps.meta_resign.outputs.version || steps.meta_build.outputs.version }}
+      seq: ${{ steps.params.outputs.mode == 'resign-existing' && steps.meta_resign.outputs.seq || steps.meta_build.outputs.seq }}
+      sha: ${{ steps.params.outputs.mode == 'resign-existing' && steps.meta_resign.outputs.sha || steps.meta_build.outputs.sha }}
+      bin_file: ${{ steps.params.outputs.mode == 'resign-existing' && steps.meta_resign.outputs.bin_file || steps.meta_build.outputs.bin_file }}
+      bin_url: ${{ steps.params.outputs.mode == 'resign-existing' && steps.meta_resign.outputs.bin_url || steps.meta_build.outputs.bin_url }}
+      has_delta: ${{ steps.params.outputs.mode == 'resign-existing' && steps.meta_resign.outputs.has_delta || steps.pkg_build.outputs.has_delta }}
+      delta_file: ${{ steps.params.outputs.mode == 'resign-existing' && steps.meta_resign.outputs.delta_file || steps.pkg_build.outputs.delta_file }}
+      delta_url: ${{ steps.params.outputs.mode == 'resign-existing' && steps.meta_resign.outputs.delta_url || steps.pkg_build.outputs.delta_url }}
     steps:
+      - name: Resolve inputs
+        id: params
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_MODE: ${{ github.event.inputs.mode }}
+          INPUT_DELTA_FROM: ${{ github.event.inputs.delta_from_tag }}
+        run: |
+          tag="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          mode="${INPUT_MODE:-build-and-publish}"
+          case "$tag" in
+            *-beta*|*-alpha*|*-rc*) channel="beta" ;;
+            *) channel="stable" ;;
+          esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "delta_from_tag=${INPUT_DELTA_FROM}" >> "$GITHUB_OUTPUT"
+          echo "Resolved: tag=$tag mode=$mode channel=$channel delta_from_tag=${INPUT_DELTA_FROM}"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ steps.params.outputs.tag }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+
       - name: Version metadata
-        id: meta
+        id: meta_build
+        if: steps.params.outputs.mode == 'build-and-publish'
+        env:
+          TAG: ${{ steps.params.outputs.tag }}
         run: |
-          tag="${GITHUB_REF_NAME}"
-          version="${tag#v}"
+          version="${TAG#v}"
           seq="$(git rev-list --count HEAD)"
           sha="$(git rev-parse --short=8 HEAD)"
+          bin_file="RAK4631_repeater_lte-${version}.bin"
+          bin_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${bin_file}"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "seq=$seq" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "bin_file=$bin_file" >> "$GITHUB_OUTPUT"
+          echo "bin_url=$bin_url" >> "$GITHUB_OUTPUT"
       - name: Install PlatformIO
+        if: steps.params.outputs.mode == 'build-and-publish'
         run: python -m pip install --upgrade platformio
       - name: Host tests
+        if: steps.params.outputs.mode == 'build-and-publish'
         run: |
           bash tools/rak-lte/test-ota-sign.sh
           bash tools/rak-lte/test-gpsloc.sh
+          bash tools/rak-lte/test-ota-delta.sh
       - name: Build
+        if: steps.params.outputs.mode == 'build-and-publish'
         run: pio run -e "$ENV_NAME"
       - name: OTA RAM check
+        if: steps.params.outputs.mode == 'build-and-publish'
         run: python3 tools/rak-lte/check-ota-ram.py ".pio/build/$ENV_NAME/firmware.elf"
-      - name: Package
+      - name: Package and generate optional delta
+        id: pkg_build
+        if: steps.params.outputs.mode == 'build-and-publish'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.params.outputs.tag }}
+          VERSION: ${{ steps.meta_build.outputs.version }}
+          DELTA_FROM_TAG: ${{ steps.params.outputs.delta_from_tag }}
         run: |
-          v="${{ steps.meta.outputs.version }}"
+          set -euo pipefail
+          v="$VERSION"
           b=".pio/build/$ENV_NAME"
-          mkdir -p dist-release
+          mkdir -p dist-release delta-base
           cp "$b/firmware.zip" "dist-release/RAK4631_repeater_lte-$v.zip"
           python3 bin/uf2conv/uf2conv.py "$b/firmware.hex" -c -o "dist-release/RAK4631_repeater_lte-$v.uf2" -f 0xADA52840
           arm="$(ls -d ~/.platformio/packages/toolchain-gccarmnoneeabi/bin)"
           "$arm/arm-none-eabi-objcopy" -O binary "$b/firmware.elf" "dist-release/RAK4631_repeater_lte-$v.bin"
+
+          has_delta="false"
+          delta_file=""
+          delta_url=""
+
+          prev_tag="$DELTA_FROM_TAG"
+          if [ -z "$prev_tag" ]; then
+            prev_tag="$(python3 - <<'PY'
+          import json, os, subprocess
+          repo = os.environ["GITHUB_REPOSITORY"]
+          cur = os.environ["TAG"]
+          raw = subprocess.check_output(
+              ["gh", "release", "list", "--repo", repo, "--limit", "20", "--json", "tagName"],
+              text=True,
+          )
+          for r in json.loads(raw):
+              t = r.get("tagName") or ""
+              if t.startswith("v") and t != cur:
+                  print(t)
+                  break
+          PY
+          )"
+          fi
+
+          if [ -n "$prev_tag" ]; then
+            prev_ver="${prev_tag#v}"
+            prev_asset="$(python3 - "$prev_tag" "$prev_ver" <<'PY'
+          import json, os, subprocess, sys
+          repo = os.environ["GITHUB_REPOSITORY"]
+          ptag, pver = sys.argv[1], sys.argv[2]
+          try:
+              raw = subprocess.check_output(
+                  ["gh", "release", "view", ptag, "--repo", repo, "--json", "assets"],
+                  text=True,
+              )
+          except subprocess.CalledProcessError:
+              sys.exit(0)
+          assets = [a["name"] for a in json.loads(raw).get("assets", []) if a["name"].endswith(".bin")]
+          preferred = f"RAK4631_repeater_lte-{pver}.bin"
+          if preferred in assets:
+              print(preferred)
+          elif assets:
+              print(assets[0])
+          PY
+          )"
+            if [ -n "$prev_asset" ]; then
+              echo "Downloading base firmware $prev_asset from $prev_tag for delta patch..."
+              gh release download "$prev_tag" --repo "$GITHUB_REPOSITORY" -p "$prev_asset" -O delta-base/base.bin
+              if ! cmp -s delta-base/base.bin "dist-release/RAK4631_repeater_lte-$v.bin"; then
+                delta_file="RAK4631_repeater_lte-${prev_ver}-to-${v}.delta"
+                python3 tools/rak-lte/make-ota-delta.py delta-base/base.bin "dist-release/RAK4631_repeater_lte-$v.bin" -o "dist-release/${delta_file}"
+                delta_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${delta_file}"
+                has_delta="true"
+                echo "Generated delta patch: ${delta_file} ($(wc -c < "dist-release/${delta_file}") bytes)"
+              else
+                echo "Base firmware matches target byte-for-byte; skipping delta patch."
+              fi
+            fi
+          fi
+
           (cd dist-release && sha256sum * > SHA256SUMS)
+          echo "has_delta=$has_delta" >> "$GITHUB_OUTPUT"
+          echo "delta_file=$delta_file" >> "$GITHUB_OUTPUT"
+          echo "delta_url=$delta_url" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch existing release assets for re-signing
+        id: meta_resign
+        if: steps.params.outputs.mode == 'resign-existing'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.params.outputs.tag }}
+          DELTA_FROM_TAG: ${{ steps.params.outputs.delta_from_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-release delta-base
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -p rak-lte.manifest -O existing.manifest
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess, sys
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["TAG"]
+          delta_from_tag = os.environ.get("DELTA_FROM_TAG", "").strip()
+
+          fields = {}
+          with open("existing.manifest", "r", encoding="utf-8") as f:
+              for line in f:
+                  line = line.strip()
+                  if not line or line.startswith("#") or "=" not in line:
+                      continue
+                  k, v = line.split("=", 1)
+                  fields[k.strip()] = v.strip()
+
+          for req in ("version", "build", "seq", "sha256", "url"):
+              if req not in fields:
+                  sys.exit(f"Missing required field {req} in existing rak-lte.manifest")
+
+          bin_url = fields["url"]
+          bin_file = os.path.basename(bin_url)
+          bin_path = os.path.join("dist-release", bin_file)
+          subprocess.check_call(["gh", "release", "download", tag, "--repo", repo, "-p", bin_file, "-O", bin_path])
+          got_sha = hashlib.sha256(open(bin_path, "rb").read()).hexdigest()
+          if got_sha != fields["sha256"].lower():
+              sys.exit(f"SHA256 mismatch for {bin_file}: got {got_sha}, expected {fields['sha256']}")
+
+          has_delta = "false"
+          delta_file = ""
+          delta_url = ""
+          if "delta_url" in fields and "delta_sha256" in fields and "delta_from_sha256" in fields:
+              delta_url = fields["delta_url"]
+              delta_file = os.path.basename(delta_url)
+              delta_path = os.path.join("dist-release", delta_file)
+              subprocess.check_call(["gh", "release", "download", tag, "--repo", repo, "-p", delta_file, "-O", delta_path])
+              got_dsha = hashlib.sha256(open(delta_path, "rb").read()).hexdigest()
+              if got_dsha != fields["delta_sha256"].lower():
+                  sys.exit(f"SHA256 mismatch for {delta_file}")
+
+              want_base = fields["delta_from_sha256"].lower()
+              candidates = [delta_from_tag] if delta_from_tag else []
+              if not candidates:
+                  raw = subprocess.check_output(
+                      ["gh", "release", "list", "--repo", repo, "--limit", "20", "--json", "tagName"],
+                      text=True,
+                  )
+                  candidates = [r["tagName"] for r in json.loads(raw) if r["tagName"].startswith("v") and r["tagName"] != tag]
+
+              found_base = False
+              for ctag in candidates:
+                  raw = subprocess.check_output(["gh", "release", "view", ctag, "--repo", repo, "--json", "assets"], text=True)
+                  bins = [a["name"] for a in json.loads(raw).get("assets", []) if a["name"].endswith(".bin")]
+                  for bname in bins:
+                      subprocess.check_call(["gh", "release", "download", ctag, "--repo", repo, "-p", bname, "-O", "delta-base/base.bin"])
+                      bsha = hashlib.sha256(open("delta-base/base.bin", "rb").read()).hexdigest()
+                      if bsha == want_base:
+                          print(f"Matched base firmware {ctag}/{bname} ({bsha[:12]}...)")
+                          found_base = True
+                          break
+                  if found_base:
+                      break
+              if not found_base:
+                  sys.exit(f"Could not locate base .bin matching delta_from_sha256={want_base}")
+              has_delta = "true"
+
+          out = {
+              "version": fields["version"],
+              "seq": fields["seq"],
+              "sha": fields["build"],
+              "bin_file": bin_file,
+              "bin_url": bin_url,
+              "has_delta": has_delta,
+              "delta_file": delta_file,
+              "delta_url": delta_url,
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as gh_out:
+              for k, v in out.items():
+                  gh_out.write(f"{k}={v}\n")
+          PY
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: firmware
           path: dist-release/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: (steps.params.outputs.mode == 'resign-existing' && steps.meta_resign.outputs.has_delta == 'true') || (steps.params.outputs.mode == 'build-and-publish' && steps.pkg_build.outputs.has_delta == 'true')
+        with:
+          name: delta-base
+          path: delta-base/
           if-no-files-found: error
           retention-days: 7
 
@@ -85,6 +316,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.build.outputs.tag }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -93,6 +325,11 @@ jobs:
         with:
           name: firmware
           path: dist-release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.build.outputs.has_delta == 'true'
+        with:
+          name: delta-base
+          path: delta-base
       - name: Check the built-in key matches
         run: |
           grep -rqi "$RELEASE_PUBKEY" examples/simple_repeater variants/rak4631 || { echo "built-in pubkey not found in source"; exit 1; }
@@ -102,54 +339,110 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
           SEQ: ${{ needs.build.outputs.seq }}
           SHA: ${{ needs.build.outputs.sha }}
+          BIN_FILE: ${{ needs.build.outputs.bin_file }}
+          BIN_URL: ${{ needs.build.outputs.bin_url }}
+          HAS_DELTA: ${{ needs.build.outputs.has_delta }}
+          DELTA_FILE: ${{ needs.build.outputs.delta_file }}
+          DELTA_URL: ${{ needs.build.outputs.delta_url }}
         run: |
           set +x
+          set -euo pipefail
           umask 077
           keyfile="$(mktemp)"
           trap 'rm -f "$keyfile"' EXIT
           printf '%s\n' "$RAK_OTA_SIGNING_KEY" > "$keyfile"
-          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/RAK4631_repeater_lte-${VERSION}.bin"
-          python3 tools/rak-lte/make-ota-manifest.py "dist-release/RAK4631_repeater_lte-${VERSION}.bin" \
-            --version "${VERSION}" --build "${SHA}" --url "$url" --seq "${SEQ}" \
-            --key "$keyfile" -o dist-release/rak-lte.manifest > /dev/null
+
+          signed_with_delta="false"
+          if [ "$HAS_DELTA" = "true" ] && [ -f "dist-release/${DELTA_FILE}" ] && [ -f "delta-base/base.bin" ]; then
+            python3 tools/rak-lte/make-ota-manifest.py "dist-release/${BIN_FILE}" \
+              --version "${VERSION}" --build "${SHA}" --url "${BIN_URL}" --seq "${SEQ}" \
+              --delta "dist-release/${DELTA_FILE}" --delta-from "delta-base/base.bin" --delta-url "${DELTA_URL}" \
+              --key "$keyfile" -o dist-release/rak-lte.manifest > /dev/null
+            sz="$(wc -c < dist-release/rak-lte.manifest)"
+            if [ "$sz" -lt 1025 ]; then
+              signed_with_delta="true"
+              echo "Signed dual-sig delta manifest (${sz} bytes < 1025)"
+            else
+              echo "::warning::Delta manifest was ${sz} bytes (>= 1025); falling back to full-image manifest"
+            fi
+          fi
+
+          if [ "$signed_with_delta" != "true" ]; then
+            python3 tools/rak-lte/make-ota-manifest.py "dist-release/${BIN_FILE}" \
+              --version "${VERSION}" --build "${SHA}" --url "${BIN_URL}" --seq "${SEQ}" \
+              --key "$keyfile" -o dist-release/rak-lte.manifest > /dev/null
+            echo "Signed full-image manifest ($(wc -c < dist-release/rak-lte.manifest) bytes)"
+          fi
+
           rm -f "$keyfile"
           python3 tools/rak-lte/make-ota-manifest.py dist-release/rak-lte.manifest --verify "$RELEASE_PUBKEY"
           grep -q "^seq=${SEQ}$" dist-release/rak-lte.manifest
-      - name: Publish prerelease and update the beta channel
+      - name: Publish release and update rolling channel
         id: publish
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          MODE: ${{ needs.build.outputs.mode }}
+          CHANNEL: ${{ needs.build.outputs.channel }}
           VERSION: ${{ needs.build.outputs.version }}
         run: |
-          # A release for this tag was already published by hand (with its own
-          # signed manifest): leave it and the beta channel untouched instead of
-          # failing or overwriting its files. Its Discord post comes from
-          # release-announce.yml, which fired when it was published.
-          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" > /dev/null 2>&1; then
-            echo "::notice::Release ${GITHUB_REF_NAME} already exists; not overwriting it or the beta channel"
+          set -euo pipefail
+          if [ "$MODE" = "resign-existing" ]; then
+            gh release upload "$TAG" dist-release/rak-lte.manifest --repo "${GITHUB_REPOSITORY}" --clobber
+            echo "created=false" >> "$GITHUB_OUTPUT"
+          elif gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" > /dev/null 2>&1; then
+            echo "::notice::Release ${TAG} already exists; not overwriting it or the ${CHANNEL} channel"
             echo "created=false" >> "$GITHUB_OUTPUT"
             exit 0
           else
-            gh release create "${GITHUB_REF_NAME}" dist-release/* \
-              --repo "${GITHUB_REPOSITORY}" --prerelease --verify-tag \
-              --title "MeshCore RAK LTE Repeater ${VERSION}" \
-              --notes "Beta build. Flash the .uf2 or .zip by USB, or update over LTE (signed manifest: rak-lte.manifest)."
+            if [ "$CHANNEL" = "beta" ]; then
+              gh release create "$TAG" dist-release/* \
+                --repo "${GITHUB_REPOSITORY}" --prerelease --verify-tag \
+                --title "MeshCore RAK LTE Repeater ${VERSION}" \
+                --notes "Beta build. Flash the .uf2 or .zip by USB, or update over LTE (signed manifest: rak-lte.manifest)."
+            else
+              if [ "$VERSION" = "1.0.0" ]; then
+                notes="$(cat <<'EOF'
+          First stable release (Stable 1) of MeshCore RAK LTE Repeater firmware, promoted from 1.0.0-beta.8.
+
+          - Binary delta OTA patches (`RKD1`) with signed delta metadata and automatic full-image fallback
+          - Encrypted binary UDP check-ins (`udp.mesh-utility.org:443`) with automatic HTTPS fallback
+          - Compact v2 check-ins, single-request inline commands, and inline sensor reporting
+          - Support for switching between `beta` and `stable` OTA channels
+          - Production-signed OTA manifest verifying against the firmware's built-in public key
+          EOF
+          )"
+              else
+                notes="Stable release ${VERSION}. Flash the .uf2 or .zip by USB, or update over LTE (signed manifest: rak-lte.manifest)."
+              fi
+              gh release create "$TAG" dist-release/* \
+                --repo "${GITHUB_REPOSITORY}" --latest --verify-tag \
+                --title "MeshCore RAK LTE Repeater ${VERSION}" \
+                --notes "$notes"
+            fi
             echo "created=true" >> "$GITHUB_OUTPUT"
           fi
-          if ! gh release view beta --repo "${GITHUB_REPOSITORY}" > /dev/null 2>&1; then
-            gh release create beta --repo "${GITHUB_REPOSITORY}" --prerelease --target "${GITHUB_SHA}" \
-              --title "Beta channel" --notes "Rolling beta OTA channel. Holds only rak-lte.manifest, which points at the newest beta image."
+
+          if [ "$CHANNEL" = "beta" ]; then
+            if ! gh release view beta --repo "${GITHUB_REPOSITORY}" > /dev/null 2>&1; then
+              gh release create beta --repo "${GITHUB_REPOSITORY}" --prerelease --target "${GITHUB_SHA}" \
+                --title "Beta channel" --notes "Rolling beta OTA channel. Holds only rak-lte.manifest, which points at the newest beta image."
+            fi
+            gh release upload beta dist-release/rak-lte.manifest --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            if ! gh release view stable --repo "${GITHUB_REPOSITORY}" > /dev/null 2>&1; then
+              gh release create stable --repo "${GITHUB_REPOSITORY}" --latest=false --target "${GITHUB_SHA}" \
+                --title "Stable channel" --notes "Rolling stable OTA channel. Holds only rak-lte.manifest, which points at the newest stable image."
+            fi
+            gh release upload stable dist-release/rak-lte.manifest --repo "${GITHUB_REPOSITORY}" --clobber
           fi
-          gh release upload beta dist-release/rak-lte.manifest --repo "${GITHUB_REPOSITORY}" --clobber
       - name: Announce to Discord
-        # Only for a release this run created with GITHUB_TOKEN (that does not
-        # fire the release event). Hand-published releases are announced by
-        # release-announce.yml.
         if: steps.publish.outputs.created == 'true'
         continue-on-error: true
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_LTE_REPEATER_RELEASE_WEBHOOK }}
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
         run: |
           set +x
           python3 <<'PY'
@@ -165,9 +458,9 @@ jobs:
               print("Discord announcement skipped: webhook secret is empty")
               sys.exit(0)
 
-          tag = os.environ.get("GITHUB_REF_NAME") or ""
-          if tag == "beta":
-              print("Discord announcement skipped: rolling tag beta")
+          tag = (os.environ.get("TAG") or "").strip()
+          if not tag or tag in ("beta", "stable"):
+              print("Discord announcement skipped: rolling tag")
               sys.exit(0)
 
           repo = os.environ.get("GITHUB_REPOSITORY") or ""
@@ -203,7 +496,7 @@ jobs:
               "allowed_mentions": {"parse": []},
               "embeds": [
                   {
-                      "title": rel.get("name") or "",
+                      "title": rel.get("name") or tag,
                       "url": f"https://github.com/{repo}/releases/tag/{tag}",
                       "description": notes,
                   }
@@ -213,7 +506,10 @@ jobs:
           req = urllib.request.Request(
               webhook,
               data=data,
-              headers={"Content-Type": "application/json"},
+              headers={
+                  "Content-Type": "application/json",
+                  "User-Agent": "mesh-utility-release-announce",
+              },
               method="POST",
           )
           try:
