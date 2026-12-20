@@ -1,5 +1,6 @@
 #include "LteOta.h"
 #include "OtaReport.h"
+#include "OtaFlashWay.h"
 
 #if defined(LTE_OTA) && LTE_OTA
 
@@ -50,6 +51,8 @@ extern size_t lteBridgeCapCap();
 extern uint32_t lteBridgeClockNow();
 extern bool lteBridgeCtxFresh();
 extern void lteBridgeNoteOtaFailed();
+extern bool lteBridgeOtaWaySave(const char* text);
+extern bool lteBridgeOtaWayLoad(char* out, size_t cap);
 
 static const uint32_t kSessionMs = 900000UL;
 static const int kUrlMax = 255;
@@ -130,6 +133,10 @@ static bool gDelBin = false;
 static const char kDeltaFile[] = "ota.pat";
 static bool gDeltaMode = false;
 static bool gDeltaTried = false;
+// How this job got its image, saved to LittleFS just before flashing (OtaFlashWay.h).
+static char gDeltaWhy[kOtaWayReasonMax + 1] = "";
+static void saveOtaWay();
+static uint32_t gDeltaPatch = 0;
 static bool gDelPat = false;
 static int gPatHandle = -1;
 static uint32_t gPatOff = 0;
@@ -937,6 +944,7 @@ static void finishHash() {
       return;
     }
     Serial.println("lte ota: delta sig invalid, using full image");
+    otaWayCleanReason("delta sig", gDeltaWhy, sizeof(gDeltaWhy));
     gDeltaTried = true;
   }
   gDeltaMode = false;
@@ -989,6 +997,7 @@ static void syncDelFile(const char* name) {
 }
 
 static void fallbackToFull(const char* why) {
+  otaWayCleanReason(why, gDeltaWhy, sizeof(gDeltaWhy));
   Serial.print("lte ota: delta fallback (");
   Serial.print(why ? why : "err");
   Serial.println(") -> full image");
@@ -1015,6 +1024,7 @@ static void pumpDeltaHash() {
       gStep = 0;
       gWait = false;
       setWord("downloading delta");
+      gDeltaPatch = gMan.delta_size;
       Serial.print("lte ota: delta match (");
       Serial.print((unsigned long)gMan.delta_size);
       Serial.print(" B vs ");
@@ -1023,6 +1033,7 @@ static void pumpDeltaHash() {
       return;
     }
     Serial.println("lte ota: delta base mismatch, using full image");
+    otaWayCleanReason("base mismatch", gDeltaWhy, sizeof(gDeltaWhy));
     startFullDownload();
     return;
   }
@@ -1601,8 +1612,27 @@ static void finishVerify() {
   Serial.println("lte ota: ready");
   setWord("flashing");
   gBusy = true;
+  saveOtaWay();
   otaEnterFlasher(args);
   fail("flash refused");
+}
+
+// Records how the image about to be flashed was obtained, so the next boot can add it to
+// "lte update status". Best effort: a failed write only means the plain "flash ok <size>B".
+static void saveOtaWay() {
+  OtaWay w;
+  memset(&w, 0, sizeof(w));
+  if (gDeltaMode) {
+    w.kind = OTA_WAY_DELTA;
+    w.patch = gDeltaPatch ? gDeltaPatch : gMan.delta_size;
+  } else if (gDeltaWhy[0]) {
+    w.kind = OTA_WAY_FALLBACK;
+    otaWayCleanReason(gDeltaWhy, w.reason, sizeof(w.reason));
+  } else {
+    w.kind = OTA_WAY_FULL;
+  }
+  char text[40];
+  if (otaWayFormat(&w, text, sizeof(text))) lteBridgeOtaWaySave(text);
 }
 
 static void pumpVer() {
@@ -1883,6 +1913,8 @@ static void startJob(Job job) {
   gDelPat = false;
   gDeltaMode = false;
   gDeltaTried = false;
+  gDeltaWhy[0] = 0;
+  gDeltaPatch = 0;
   gHaveMan = false;
   lteBridgeClearHold();
   setWord("checking");
@@ -1896,6 +1928,17 @@ void lteOtaBoot() {
   char text[64];
   otaPersistBoot(text, sizeof(text));
   gPendingDelete = otaPersistOk();
+  {
+    // Delta/full record written by the firmware that ran the last OTA (absent on older firmware).
+    char way[40];
+    if (lteBridgeOtaWayLoad(way, sizeof(way)) && otaPersistOk()) {
+      OtaWay w;
+      if (otaWayParse(way, &w)) {
+        otaWayAppend(text, sizeof(text), &w);
+        otaPersistSetText(text);
+      }
+    }
+  }
   setWord("idle");
   Serial.print("lte ota: last flash: ");
   Serial.println(otaPersistText());
@@ -2038,10 +2081,10 @@ static bool replyStatus(char* reply) {
   const char* pub = gOverride ? "override" : "default";
   const char* au = gAutoOn ? "on" : "off";
   if (gHaveMan && gVer[0]) {
-    snprintf(line, sizeof(line), "%s | %.32s | %.12s %lu | flash %.16s | pub=%s | auto=%s", gPhaseWord, gResult, gVer,
+    snprintf(line, sizeof(line), "%s | %.32s | %.12s %lu | flash %.44s | pub=%s | auto=%s", gPhaseWord, gResult, gVer,
              (unsigned long)gSize, otaPersistText(), pub, au);
   } else {
-    snprintf(line, sizeof(line), "%s | %.40s | flash %.24s | pub=%s | auto=%s", gPhaseWord, gResult, otaPersistText(),
+    snprintf(line, sizeof(line), "%s | %.40s | flash %.44s | pub=%s | auto=%s", gPhaseWord, gResult, otaPersistText(),
              pub, au);
   }
   return lteBridgeReply(reply, line);

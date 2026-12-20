@@ -6821,6 +6821,38 @@ void lteBridgeHoldModem(uint32_t ms) {
 }
 void lteBridgeClearHold() { gOtaHold = false; }
 bool lteBridgeReply(char* reply, const char* s) { return putReply(reply, s); }
+
+#if defined(LTE_OTA) && LTE_OTA
+// Delta/full record for the last LTE OTA (OtaFlashWay.h). Load reads and deletes it, so it is
+// only ever applied to the boot right after the flash that wrote it.
+static const char kOtaWayPath[] = "/lte.otaway";
+bool lteBridgeOtaWaySave(const char* text) {
+  if (!gFs || !text || !text[0]) return false;
+  gFs->remove(kOtaWayPath);
+  File f = gFs->open(kOtaWayPath, FILE_O_WRITE);
+  if (!f) return false;
+  size_t n = strlen(text);
+  size_t w = f.write((const uint8_t*)text, n);
+  f.close();
+  return w == n;
+}
+bool lteBridgeOtaWayLoad(char* out, size_t cap) {
+  if (!out || cap == 0) return false;
+  out[0] = 0;
+  if (!gFs || !gFs->exists(kOtaWayPath)) return false;
+  File f = gFs->open(kOtaWayPath, FILE_O_READ);
+  if (!f) {
+    gFs->remove(kOtaWayPath);
+    return false;
+  }
+  size_t n = 0;
+  while (f.available() && n + 1 < cap) out[n++] = (char)f.read();
+  f.close();
+  out[n] = 0;
+  gFs->remove(kOtaWayPath);
+  return n > 0;
+}
+#endif
 char* lteBridgeUrlBuf() { return gActiveUrl; }
 size_t lteBridgeUrlCap() { return sizeof(gActiveUrl); }
 uint32_t lteBridgeClockNow() { return gClockGet ? gClockGet() : 0; }

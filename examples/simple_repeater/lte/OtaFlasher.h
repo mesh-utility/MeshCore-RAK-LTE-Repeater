@@ -42,6 +42,8 @@ uint32_t* otaPageCrcs();
 // without the "last flash: " prefix. Cleared after it is read.
 void otaPersistBoot(char* text, size_t cap);
 const char* otaPersistText();
+// Replaces the stored result text (used to add the delta/full suffix after boot).
+void otaPersistSetText(const char* text);
 // True when the last flash recorded success. The caller deletes UFS:ota.bin
 // on a later modem session; this flag is not cleared by that.
 bool otaPersistOk();

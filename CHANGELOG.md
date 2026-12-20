@@ -3,6 +3,17 @@
 MeshCore RAK LTE Repeater firmware (`RAK_4631_repeater_lte`). Newest first.
 `seq` is the OTA downgrade counter: a repeater only installs a manifest whose `seq` is higher than its own.
 
+## [1.0.1-beta.1] - 2026-12-19 (seq 3953)
+
+First beta after Stable 1. The version is `1.0.1-beta.1` (not `1.0.0-beta.10`) so it sorts above `1.0.0` by semver: the release workflow then builds the delta patch from Stable 1 (`v1.0.0`), and the web flasher lists it as newer. `seq 3953` is higher than Stable 1 (`seq 3952`), so repeaters on 1.0.0 or beta.9 are offered this update on the Beta channel.
+
+### Added
+- **Delta vs full result in `lte update status`:** after an LTE OTA reboot, the `flash` field now says how the image was obtained: `flash ok 688204B delta <patch>B` when an `RKD1` delta patch was applied, `flash ok 688204B full` when the full image was downloaded and no delta was offered, or `flash ok 688204B full (fb: <reason>)` when a delta was offered or tried and the repeater fell back to the full image (for example `base mismatch`, `delta sig`, `delta sha`, `rebuilt sha`). The result is saved in LittleFS just before flashing and read once on the next boot. Updates installed by older firmware (1.0.0 and earlier) still show the plain `flash ok <size>B`.
+
+### Notes
+- Checked the Stable 1 delta path: the published `1.0.0-beta.9 -> 1.0.0` patch (9,139 B) rebuilds the 1.0.0 image exactly, and the Stable 1 manifest `sig=` and `delta_sig=` both verify with the built-in production key. No delta bug was found in the firmware.
+- An LTE OTA takes about 6.5 minutes even with a small delta, because most of the time is not the download: manifest and patch fetches from GitHub (DNS, TLS and redirects), hashing the running image, writing the rebuilt ~688 KB image into modem storage in 1 KB pieces, the verify pass that reads it back (~1 min), and the flash dry-run, erase and write plus reboot and re-registration (~2.5 min).
+
 ## [1.0.0] - 2026-12-19 (Stable 1, seq 3952)
 
 First stable release (Stable 1) of MeshCore RAK LTE Repeater firmware, promoted from 1.0.0-beta.9. It has the same firmware features as beta.9, with the version set to `1.0.0` and `seq 3952`, so a repeater on beta.9 (`seq 3951`) can move to Stable 1 over LTE.

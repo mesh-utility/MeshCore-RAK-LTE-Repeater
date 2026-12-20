@@ -125,6 +125,7 @@ void otaPersistBoot(char* text, size_t cap) {
 }
 
 const char* otaPersistText() { return gFlashText; }
+void otaPersistSetText(const char* text) { copyText(gFlashText, sizeof(gFlashText), text); }
 bool otaPersistOk() { return gFlashOk; }
 
 uint16_t otaCrc16(const uint8_t* data, size_t len, uint16_t crc) {
