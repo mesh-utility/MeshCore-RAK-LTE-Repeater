@@ -128,6 +128,19 @@ A RAK4631 already running stock MeshCore repeater v1.19.x (or an older 1.1x imag
 
 The full preference table, command table, check-in JSON, location privacy rules, telemetry channel map, pin map and the release recipe are in [docs/rak-lte/README.md](docs/rak-lte/README.md).
 
+## MeshCore Open Telemetry Profile
+
+[MeshCore Open](https://github.com/zjs81/meshcore-open) can label telemetry readings with a telemetry profile. The profile for this firmware is [telemetry/mesh-utility.rak-lte-repeater.json](telemetry/mesh-utility.rak-lte-repeater.json) ([raw file](https://raw.githubusercontent.com/mesh-utility/MeshCore-RAK-LTE-Repeater/main/telemetry/mesh-utility.rak-lte-repeater.json)). Download it or copy its text into the app's telemetry profile settings.
+
+It labels:
+
+- **Repeater** (channel 1): battery voltage and MCU temperature.
+- **LTE** (admin-only channels 110-115): LTE signal in dBm, modem state (Registered, Searching, No SIM, Error, ...), time since the last check-in, consecutive check-in failures, the legacy battery gate, and the exact GPS fix.
+- **Environmental sensor**: a BME280 (temperature, humidity, pressure, altitude) found on channels 2-17.
+- **Solar**: an INA219 current/voltage sensor such as the RAK16000 (bus voltage, current, power) found on channels 2-17.
+
+The same file is also served by the [LTE Portal](https://lte-portal.mesh-utility.org/telemetry-profile.json) and the [web flasher](https://flasher.mesh-utility.org/telemetry/mesh-utility.rak-lte-repeater.json).
+
 ## Tests
 
 Host-side tests need only a C++ compiler and Python, no hardware:
