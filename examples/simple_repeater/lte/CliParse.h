@@ -48,3 +48,26 @@ inline bool cliParseLong(const char* s, long lo, long hi, long* out) {
   *out = v;
   return true;
 }
+
+// Case-insensitive ASCII compare for short CLI preset names.
+inline bool cliEqNoCase(const char* a, const char* b) {
+  if (!a || !b) return false;
+  while (*a && *b) {
+    char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a;
+    char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b + 32) : *b;
+    if (ca != cb) return false;
+    a++;
+    b++;
+  }
+  return *a == 0 && *b == 0;
+}
+
+// Resolve short APN preset names (1nce -> iot.1nce.net, simbase -> simbase,
+// hologram -> hologram). Full APN strings, custom APNs, and blank pass through unchanged.
+inline const char* lteResolveApnPreset(const char* apn) {
+  if (!apn || !*apn) return apn;
+  if (cliEqNoCase(apn, "1nce")) return "iot.1nce.net";
+  if (cliEqNoCase(apn, "simbase")) return "simbase";
+  if (cliEqNoCase(apn, "hologram")) return "hologram";
+  return apn;
+}

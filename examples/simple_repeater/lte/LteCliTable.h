@@ -77,7 +77,7 @@ inline const LteCliRow* lteCliRows(int* n) {
        (uint8_t)(LTE_ACC_SERIAL | LTE_ACC_ADMIN), 2},
       {"lte.loc", "hidden|coarse|precise", "get/set lte.loc hidden|coarse|precise  default precise",
        (uint8_t)(LTE_ACC_SERIAL | LTE_ACC_ADMIN), 2},
-      {"lte.apn", "<apn>", "get/set lte.apn <apn>  blank clears it",
+      {"lte.apn", "1nce|simbase|hologram|<apn>", "get/set lte.apn 1nce|simbase|hologram|<apn>  presets: iot.1nce.net, simbase, hologram; blank clears",
        (uint8_t)(LTE_ACC_SERIAL | LTE_ACC_ADMIN | LTE_ACC_MESH), 2},
       {"lte.interval", "<sec>", "get/set lte.interval <sec>  60..604800, default 86400 (24 h heartbeat)",
        (uint8_t)(LTE_ACC_SERIAL | LTE_ACC_ADMIN | LTE_ACC_MESH), 2},

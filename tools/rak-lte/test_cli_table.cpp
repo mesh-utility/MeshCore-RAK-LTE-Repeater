@@ -1,3 +1,4 @@
+#include "CliParse.h"
 #include "LteCliTable.h"
 #include "RemoteCmd.h"
 
@@ -165,6 +166,14 @@ int main() {
                                        std::strstr(lteCliHelpPage1(1), "reset abort") != nullptr);
   expect("help page 2 get url", std::strstr(lteCliHelpPage2(), "get lte.url") != nullptr &&
                                     std::strstr(lteCliHelpPage2(), "set/get lte.url") == nullptr);
+
+  expect("apn preset 1nce", std::strcmp(lteResolveApnPreset("1nce"), "iot.1nce.net") == 0);
+  expect("apn preset 1NCE case", std::strcmp(lteResolveApnPreset("1NCE"), "iot.1nce.net") == 0);
+  expect("apn preset simbase", std::strcmp(lteResolveApnPreset("simbase"), "simbase") == 0);
+  expect("apn preset hologram", std::strcmp(lteResolveApnPreset("hologram"), "hologram") == 0);
+  expect("apn full string passthrough", std::strcmp(lteResolveApnPreset("iot.1nce.net"), "iot.1nce.net") == 0);
+  expect("apn custom passthrough", std::strcmp(lteResolveApnPreset("custom.iot.apn"), "custom.iot.apn") == 0);
+  expect("apn blank clears", std::strcmp(lteResolveApnPreset(""), "") == 0);
 
   if (gFail) {
     std::printf("FAIL test_cli_table %d\n", gFail);

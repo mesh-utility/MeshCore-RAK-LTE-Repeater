@@ -3,6 +3,23 @@
 MeshCore RAK LTE Repeater firmware (`RAK_4631_repeater_lte`). Newest first.
 `seq` is the OTA downgrade counter: a repeater only installs a manifest whose `seq` is higher than its own.
 
+## [Unreleased] - 2026-12-20 (local staging)
+
+- **APN preset selector (`set lte.apn`):** Added case-insensitive short presets `1nce` (`iot.1nce.net`), `simbase` (`simbase`), and `hologram` (`hologram`) alongside full APN strings, custom APNs, and blank-to-clear (`CliParse.h`, `LteCheckin.cpp`, `LteCliTable.h`). Default stays `hologram`.
+
+## [1.0.1-beta.2] - 2026-12-24 (seq 3954)
+
+### Fixed
+- **UDP check-in sensor length bug (`UdpProto.cpp`):** `udpCiAddTagLongStr()` wrote the 2-byte big-endian length for `UDP_TAG_SN` and omitted `e->len += 2;` before `memcpy()`, overwriting the length with `{"` (31,522 B). Every UDP check-in from repeaters with attached sensors failed `DecodeCheckin` on the bridge (`OpError / StBadBody`) and silently fell back to full HTTPS (~8–10 KB per 15-min check-in, ~25.8 MB/month).
+
+### Added
+- **UDP Protocol v2 (`UdpProto.h`, `UdpProto.cpp`, `LteCheckin.cpp`):**
+  - 1-byte shared carrier ID table (Verizon Wireless, T-Mobile, AT&T, US Cellular, Dish, Rogers, Bell, Telus) with `0xFF` + 3-byte numeric MCC-MNC fallback (`0xFE` string fallback), sent only on boot or when changed.
+  - Binary fixed-point sensor encoding (`UDP_TAG_SN_BIN = 9`), replacing ~136 B JSON with 26 B full (8 sensors) or 8 B delta (2 changed sensors).
+  - Delta / changed-only telemetry (`UDP_FLAG_DELTA = 0x02`) with `u16` uptime delta, 1-byte offset RSRP (`rp + 140`), and change thresholds for battery, RF, location, OTA status, and sensors, plus automatic full resync every 16 check-ins (4 h).
+  - Compact v2 downlink reply (`udpParseRespV2`, 1 B plaintext / 29 B datagram when idle) carrying optional `latest_ota_seq` so daily 24 h HTTPS GitHub manifest checks are skipped while UDP v2 is healthy.
+  - Alternate UDP port retry (`LTE_UDP_ALT_PORT = 4500`) and UDP-only policy for routine check-ins, falling back to HTTPS only after 4 consecutive UDP failures.
+
 ## [1.0.1-beta.1] - 2026-12-19 (seq 3953)
 
 First beta after Stable 1. The version is `1.0.1-beta.1` (not `1.0.0-beta.10`) so it sorts above `1.0.0` by semver: the release workflow then builds the delta patch from Stable 1 (`v1.0.0`), and the web flasher lists it as newer. `seq 3953` is higher than Stable 1 (`seq 3952`), so repeaters on 1.0.0 or beta.9 are offered this update on the Beta channel.

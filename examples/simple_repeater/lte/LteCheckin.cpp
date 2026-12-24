@@ -229,6 +229,14 @@ static uint8_t gPushOn = 1;
 #ifndef LTE_UDP_PORT
 #define LTE_UDP_PORT 443
 #endif
+#ifndef LTE_UDP_ALT_PORT
+#define LTE_UDP_ALT_PORT 4500
+#endif
+static uint8_t gUdpConsecFails = 0;
+static bool gUdpTriedAltPort = false;
+static uint32_t gUdpLatestOtaSeq = 0;
+static const uint8_t kUdpFullResyncEvery = 16;   // full snapshot every 16 check-ins (4 h at 15 min)
+static const uint8_t kUdpHttpFallbackAfter = 4;  // rare HTTPS fallback only after 4 consecutive UDP failures
 static const char* kUdpCtrPath = "/lte_udp.ctr";
 static uint8_t gUdpOn = 1;
 static bool gUdpFallbackHttp = false;
@@ -445,6 +453,25 @@ static bool gSkipPhase2 = false;
 // Committed ONLY when Phase 1 POST /ingest/:id returns HTTP 200.
 struct V2SentState {
   bool bootSent;
+  uint8_t deltaCount;
+  uint32_t uptimeS;
+  uint16_t bvCv;
+  uint8_t bp;
+  uint16_t blCv;
+  uint8_t csq;
+  int16_t rsrp;
+  int8_t rsrq;
+  int8_t reg;
+  bool haveRf;
+  bool haveLoc;
+  double lat;
+  double lon;
+  char locSrc[8];
+  char locMesh[8];
+  char locRes[12];
+  char ota[72];
+  UdpSensorPrev sensors[UDP_MAX_TRACKED_SENSORS];
+  uint8_t sensorN;
   char op[40];
   char ip[24];
   char modemFw[40];
@@ -2528,9 +2555,21 @@ static void noteModemFw(const char* buf) {
 static bool maybeOtaAfter(bool checkinOk) {
   if (gReboot || gPowerOff) return false;
 #if defined(LTE_OTA) && LTE_OTA
-  if (checkinOk && lteOtaAutoDue(millis())) {
-    lteOtaAutoStamp(millis());
-    if (lteOtaBegin(5)) return true;
+  if (checkinOk) {
+    // When UDP v2 is active and healthy, update availability rides in the 29-byte UDP reply
+    // (X-Ota-Latest-Seq -> RespFlagOta), eliminating daily HTTPS GitHub manifest checks.
+    if (gUdpOn && !gUdpFallbackHttp) {
+      if (gUdpLatestOtaSeq > (uint32_t)FW_OTA_SEQ && lteOtaAutoDue(millis())) {
+        gUdpLatestOtaSeq = 0;
+        lteOtaAutoStamp(millis());
+        if (lteOtaBegin(5)) return true;
+      }
+      return false;
+    }
+    if (lteOtaAutoDue(millis())) {
+      lteOtaAutoStamp(millis());
+      if (lteOtaBegin(5)) return true;
+    }
   }
 #else
   (void)checkinOk;
@@ -2621,77 +2660,102 @@ static uint32_t nextUdpCtr(uint16_t epoch) {
 
 static int buildUdpCheckin(uint8_t* out, size_t cap) {
   gV2Cand = gV2Sent;
-  const bool full = !gV2Sent.bootSent;
+  const uint32_t upS = (uint32_t)(millis() / 1000UL);
+  const bool full = !gV2Sent.bootSent || gV2Sent.deltaCount >= kUdpFullResyncEvery || upS < gV2Sent.uptimeS || (upS - gV2Sent.uptimeS) > 65535UL;
+  const bool isDelta = !full;
+  gV2Cand.uptimeS = upS;
+  gV2Cand.deltaCount = full ? 0 : (uint8_t)(gV2Sent.deltaCount + 1);
+
   UdpCheckinEnc e;
-  udpCiBegin(&e, out, cap, (uint32_t)(millis() / 1000UL), (uint8_t)gWakeCode, false);
+  udpCiBeginV2(&e, out, cap, isDelta ? (upS - gV2Sent.uptimeS) : upS, (uint8_t)gWakeCode, false, isDelta);
 
-  // Bit 0..6: battery, signal, registration
+  // Bit 0..6: battery, signal, registration (changed-only beyond threshold on delta)
   if (gIdleMv > 0) {
-    udpCiPutU16(&e, 0, (uint16_t)((gIdleMv + 5) / 10));  // bv centivolts
-    udpCiPutU8(&e, 1, (uint8_t)battPct(gIdleMv));        // bp
+    uint16_t bvCv = (uint16_t)((gIdleMv + 5) / 10);
+    uint8_t bp = (uint8_t)battPct(gIdleMv);
+    if (full || abs((int)bvCv - (int)gV2Sent.bvCv) >= 2) {
+      if (udpCiPutU16(&e, 0, bvCv)) gV2Cand.bvCv = bvCv;
+    }
+    if (full || abs((int)bp - (int)gV2Sent.bp) >= 1) {
+      if (udpCiPutU8(&e, 1, bp)) gV2Cand.bp = bp;
+    }
   }
-  if (gLoadMv > 0) udpCiPutU16(&e, 2, (uint16_t)((gLoadMv + 5) / 10));  // bl centivolts
-  udpCiPutU8(&e, 3, (uint8_t)gCsq);                                      // c
+  if (gLoadMv > 0) {
+    uint16_t blCv = (uint16_t)((gLoadMv + 5) / 10);
+    if (full || abs((int)blCv - (int)gV2Sent.blCv) >= 2) {
+      if (udpCiPutU16(&e, 2, blCv)) gV2Cand.blCv = blCv;
+    }
+  }
+  if (full || abs((int)gCsq - (int)gV2Sent.csq) >= 2) {
+    if (udpCiPutU8(&e, 3, (uint8_t)gCsq)) gV2Cand.csq = (uint8_t)gCsq;
+  }
   if (gHaveRf) {
-    udpCiPutI16(&e, 4, (int16_t)gRsrp);  // rp
-    udpCiPutI8(&e, 5, (int8_t)gRsrq);    // rq
+    if (full || !gV2Sent.haveRf || abs((int)gRsrp - (int)gV2Sent.rsrp) >= 2) {
+      if (udpCiPutRsrpV2(&e, (int16_t)gRsrp)) gV2Cand.rsrp = (int16_t)gRsrp;
+    }
+    if (full || !gV2Sent.haveRf || abs((int)gRsrq - (int)gV2Sent.rsrq) >= 2) {
+      if (udpCiPutI8(&e, 5, (int8_t)gRsrq)) gV2Cand.rsrq = (int8_t)gRsrq;
+    }
+    gV2Cand.haveRf = true;
   }
-  if (gReg >= 0) udpCiPutU8(&e, 6, (uint8_t)gReg);  // r
+  if (gReg >= 0 && (full || (int8_t)gReg != gV2Sent.reg)) {
+    if (udpCiPutU8(&e, 6, (uint8_t)gReg)) gV2Cand.reg = (int8_t)gReg;
+  }
 
-  // Bit 7..11: version, build, seq, operator, modem_fw
-  if (full) {
+  // Bit 7..11: version, build, seq, 1-byte carrier ID, modem_fw (boot or change only)
+  if (!gV2Sent.bootSent) {
     udpCiPutStr(&e, 7, FORK_VERSION, 32);
     udpCiPutStr(&e, 8, FORK_BUILD_ID, 16);
     udpCiPutU32(&e, 9, (uint32_t)FW_OTA_SEQ);
   }
-  if (gOp[0] && (full || strcmp(gOp, gV2Sent.op) != 0)) {
-    if (udpCiPutStr(&e, 10, gOp, 40)) copyClip(gV2Cand.op, sizeof(gV2Cand.op), gOp);
+  if (gOp[0] && (!gV2Sent.bootSent || strcmp(gOp, gV2Sent.op) != 0)) {
+    if (udpCiPutCarrierV2(&e, gOp)) copyClip(gV2Cand.op, sizeof(gV2Cand.op), gOp);
   }
-  if (gModemFw[0] && (full || strcmp(gModemFw, gV2Sent.modemFw) != 0)) {
+  if (gModemFw[0] && (!gV2Sent.bootSent || strcmp(gModemFw, gV2Sent.modemFw) != 0)) {
     if (udpCiPutStr(&e, 11, gModemFw, 40)) copyClip(gV2Cand.modemFw, sizeof(gV2Cand.modemFw), gModemFw);
   }
 
-  // Bit 12..21: modem/SIM diagnostics
+  // Bit 12..21: modem/SIM diagnostics (boot or change only; omit ag/sf when steady ok)
   {
     const char* mw = modemReportWord(currentModemReport());
-    if (full || strcmp(mw, gV2Sent.modemWord) != 0) {
+    if (!gV2Sent.bootSent || strcmp(mw, gV2Sent.modemWord) != 0) {
       if (udpCiPutStr(&e, 12, mw, 16)) copyClip(gV2Cand.modemWord, sizeof(gV2Cand.modemWord), mw);
     }
     snapFromSession();
     const char* simSt = gSnap.state[0] ? gSnap.state : "unknown";
-    if (full || strcmp(simSt, gV2Sent.simState) != 0) {
+    if (!gV2Sent.bootSent || strcmp(simSt, gV2Sent.simState) != 0) {
       if (udpCiPutStr(&e, 13, simSt, 16)) copyClip(gV2Cand.simState, sizeof(gV2Cand.simState), simSt);
     }
     const char* resW = lteMsgResultWord(gSessResult, gLastResult);
     if (!resW || !resW[0]) resW = "boot";
-    if (full || strcmp(resW, "ok") != 0) udpCiPutStr(&e, 14, resW, 22);
+    if (!gV2Sent.bootSent || strcmp(resW, "ok") != 0) udpCiPutStr(&e, 14, resW, 22);
     if (gSnap.cme >= 0) udpCiPutI16(&e, 15, (int16_t)gSnap.cme);
     if (gSnap.statEn >= 0) {
       char qs[16];
       snprintf(qs, sizeof(qs), "%d,%d", gSnap.statEn, gSnap.statIns);
-      if (full || strcmp(qs, gV2Sent.qs) != 0) {
+      if (!gV2Sent.bootSent || strcmp(qs, gV2Sent.qs) != 0) {
         if (udpCiPutStr(&e, 16, qs, 12)) copyClip(gV2Cand.qs, sizeof(gV2Cand.qs), qs);
       }
     }
     if (gSnap.detEn >= 0) {
       char qd[16];
       snprintf(qd, sizeof(qd), "%d,%d", gSnap.detEn, gSnap.detLvl);
-      if (full || strcmp(qd, gV2Sent.qd) != 0) {
+      if (!gV2Sent.bootSent || strcmp(qd, gV2Sent.qd) != 0) {
         if (udpCiPutStr(&e, 17, qd, 12)) copyClip(gV2Cand.qd, sizeof(gV2Cand.qd), qd);
       }
     }
-    if (gSnap.qini >= 0 && (full || gSnap.qini != gV2Sent.qi)) {
+    if (gSnap.qini >= 0 && (!gV2Sent.bootSent || gSnap.qini != gV2Sent.qi)) {
       if (udpCiPutI16(&e, 18, (int16_t)gSnap.qini)) gV2Cand.qi = gSnap.qini;
     }
     uint32_t nowMs = millis();
-    if (gTrack.lastReadyMs && nowMs >= gTrack.lastReadyMs) {
+    if (full && gTrack.lastReadyMs && nowMs >= gTrack.lastReadyMs) {
       udpCiPutU32(&e, 19, (uint32_t)((nowMs - gTrack.lastReadyMs) / 1000UL));
     }
-    udpCiPutU16(&e, 20, (uint16_t)gTrack.failCount);
+    if (full || gTrack.failCount > 0) udpCiPutU16(&e, 20, (uint16_t)gTrack.failCount);
     if (gTrack.flap && gTrack.cme >= 0) udpCiPutI16(&e, 21, (int16_t)gTrack.cme);
   }
 
-  // Bit 22..29: location
+  // Bit 22..29: location (full resync or when changed)
   bool sendLqServer = false;
   {
     double lat = 0, lon = 0;
@@ -2706,59 +2770,72 @@ static int buildUdpCheckin(uint8_t* out, size_t cap) {
       lsrc = "manual";
     }
     if (gLocPol != LteLocPolicy::Hidden) {
-      if (!lsrc) {
-        udpCiPutStr(&e, 22, "none", 8);
-      } else {
-        udpCiPutStr(&e, 22, lsrc, 8);
-        if (gLocPol == LteLocPolicy::Coarse) {
-          lat = round(lat * 100.0) / 100.0;
-          lon = round(lon * 100.0) / 100.0;
-        }
-        udpCiPutCoord(&e, 23, lat);
-        udpCiPutCoord(&e, 24, lon);
-        if (gLocPol == LteLocPolicy::Precise && fresh) {
-          int hd = (int)lround((double)gExactHdop * 10.0);
-          if (hd < 0) hd = 0;
-          if (hd > 255) hd = 255;
-          udpCiPutU8(&e, 25, (uint8_t)hd);
-          udpCiPutU8(&e, 26, (uint8_t)(gExactSats > 255 ? 255 : (gExactSats < 0 ? 0 : gExactSats)));
-          udpCiPutU32(&e, 27, (uint32_t)((millis() - gExactMs) / 1000UL));
+      const char* srcW = lsrc ? lsrc : "none";
+      if (lsrc && gLocPol == LteLocPolicy::Coarse) {
+        lat = round(lat * 100.0) / 100.0;
+        lon = round(lon * 100.0) / 100.0;
+      }
+      bool locChanged = full || !gV2Sent.haveLoc || strcmp(srcW, gV2Sent.locSrc) != 0 ||
+                        (lsrc && (fabs(lat - gV2Sent.lat) >= 0.0001 || fabs(lon - gV2Sent.lon) >= 0.0001));
+      if (locChanged) {
+        if (udpCiPutStr(&e, 22, srcW, 8)) copyClip(gV2Cand.locSrc, sizeof(gV2Cand.locSrc), srcW);
+        if (lsrc) {
+          udpCiPutCoord(&e, 23, lat);
+          udpCiPutCoord(&e, 24, lon);
+          gV2Cand.lat = lat;
+          gV2Cand.lon = lon;
+          gV2Cand.haveLoc = true;
+          if (gLocPol == LteLocPolicy::Precise && fresh) {
+            int hd = (int)lround((double)gExactHdop * 10.0);
+            if (hd < 0) hd = 0;
+            if (hd > 255) hd = 255;
+            udpCiPutU8(&e, 25, (uint8_t)hd);
+            udpCiPutU8(&e, 26, (uint8_t)(gExactSats > 255 ? 255 : (gExactSats < 0 ? 0 : gExactSats)));
+            udpCiPutU32(&e, 27, (uint32_t)((millis() - gExactMs) / 1000UL));
+          }
         }
       }
     }
-    udpCiPutStr(&e, 28, gGpsMesh == GpsMesh::Coarse ? "coarse" : "off", 8);
+    const char* meshW = gGpsMesh == GpsMesh::Coarse ? "coarse" : "off";
+    if (full || strcmp(meshW, gV2Sent.locMesh) != 0) {
+      if (udpCiPutStr(&e, 28, meshW, 8)) copyClip(gV2Cand.locMesh, sizeof(gV2Cand.locMesh), meshW);
+    }
     const char* res = locResWord(gLocRes);
-    if (res) udpCiPutStr(&e, 29, res, 12);
+    if (res && (full || strcmp(res, gV2Sent.locRes) != 0)) {
+      if (udpCiPutStr(&e, 29, res, 12)) copyClip(gV2Cand.locRes, sizeof(gV2Cand.locRes), res);
+    }
     if (gLocReqJson == LocReq::Server) {
       sendLqServer = true;
       gLocReqJson = LocReq::None;
     }
   }
 
-  // Bit 30..31: push status, interval
+  // Bit 30..31: push status, interval (boot or change only)
   {
     char pfield[24];
     if (pushStatusField(pfield, sizeof(pfield), gPushUp ? 1 : 0, gPushPort) > 0 &&
-        (full || strcmp(pfield, gV2Sent.push) != 0)) {
+        (!gV2Sent.bootSent || strcmp(pfield, gV2Sent.push) != 0)) {
       if (udpCiPutStr(&e, 30, pfield, 32)) copyClip(gV2Cand.push, sizeof(gV2Cand.push), pfield);
     }
     gPushReported = gPushUp;
-    if (full || gInterval != gV2Sent.interval) {
+    if (!gV2Sent.bootSent || gInterval != gV2Sent.interval) {
       if (udpCiPutU32(&e, 31, (uint32_t)gInterval)) gV2Cand.interval = gInterval;
     }
   }
 
-  // Optional tagged fields (silently omitted if near 484-byte plaintext limit)
-  if (gIp[0] && (full || strcmp(gIp, gV2Sent.ip) != 0)) {
+  // Optional tagged fields
+  if (gIp[0] && (!gV2Sent.bootSent || strcmp(gIp, gV2Sent.ip) != 0)) {
     if (udpCiAddTagStr(&e, UDP_TAG_IP, gIp, 48)) copyClip(gV2Cand.ip, sizeof(gV2Cand.ip), gIp);
   }
-  if (gIccid[0] && (full || strcmp(gIccid, gV2Sent.iccid) != 0)) {
+  if (gIccid[0] && (!gV2Sent.bootSent || strcmp(gIccid, gV2Sent.iccid) != 0)) {
     if (udpCiAddTagStr(&e, UDP_TAG_IC, gIccid, 24)) copyClip(gV2Cand.iccid, sizeof(gV2Cand.iccid), gIccid);
   }
 #if defined(LTE_OTA) && LTE_OTA
   {
     char ot[72];
-    if (lteOtaReportText(ot, sizeof(ot)) > 0) udpCiAddTagStr(&e, UDP_TAG_OT, ot, 72);
+    if (lteOtaReportText(ot, sizeof(ot)) > 0 && (full || strcmp(ot, gV2Sent.ota) != 0)) {
+      if (udpCiAddTagStr(&e, UDP_TAG_OT, ot, 72)) copyClip(gV2Cand.ota, sizeof(gV2Cand.ota), ot);
+    }
   }
 #endif
   if (gDnsCount) udpCiAddTagU16(&e, UDP_TAG_DN, (uint16_t)gDnsCount);
@@ -2769,10 +2846,7 @@ static int buildUdpCheckin(uint8_t* out, size_t cap) {
     char sbuf[180];
     sbuf[0] = 0;
     gExec(scmd, sbuf);
-    char snJson[220];
-    if (sensorReadToCompactJson(sbuf, snJson, sizeof(snJson)) > 0) {
-      udpCiAddTagLongStr(&e, UDP_TAG_SN, snJson, sizeof(snJson));
-    }
+    udpCiAddSensorsBin(&e, sbuf, gV2Sent.sensors, gV2Sent.sensorN, gV2Cand.sensors, &gV2Cand.sensorN, full);
   }
   return udpCiFinish(&e);
 }
@@ -2783,7 +2857,7 @@ static bool startUdpJob(uint8_t op, const uint8_t* pt, size_t ptLen) {
   uint32_t nowSec = gClockGet ? gClockGet() : 0;
   uint16_t epoch = (nowSec >= 1700000000UL) ? udpEpoch(nowSec) : (gUdpEpoch ? gUdpEpoch : 1);
   uint32_t ctr = nextUdpCtr(epoch);
-  int n = udpSeal(key, UDP_DIR_REQ, op, gSessId, epoch, ctr, pt, ptLen, gUdpDgram, sizeof(gUdpDgram));
+  int n = udpSealVer(key, UDP_VERSION_2, UDP_DIR_REQ, op, gSessId, epoch, ctr, pt, ptLen, gUdpDgram, sizeof(gUdpDgram));
   if (n <= 0) return false;
   gUdpDgramLen = (uint16_t)n;
   gUdpSentEpoch = epoch;
@@ -2810,7 +2884,7 @@ static bool startUdpJob(uint8_t op, const uint8_t* pt, size_t ptLen) {
   j.respCap = (uint16_t)sizeof(gCap);
   j.limitMs = 25000UL;
   j.udpMode = true;
-  j.udpPort = (uint16_t)LTE_UDP_PORT;
+  j.udpPort = gUdpTriedAltPort ? (uint16_t)LTE_UDP_ALT_PORT : (uint16_t)LTE_UDP_PORT;
   j.udpRxTimeoutMs = 6000UL;
   j.pdpSeqValid = true;
   j.pdpSeq0 = gPdpSeq0;
@@ -3242,10 +3316,37 @@ static void tlsBackToPrep() {
 }
 
 static void udpFallback(const char* why) {
-  Serial.print("lte udp: fallback to https (");
+  if (!gUdpTriedAltPort && LTE_UDP_ALT_PORT != LTE_UDP_PORT) {
+    Serial.print("lte udp: retry alt port ");
+    Serial.print((unsigned)LTE_UDP_ALT_PORT);
+    Serial.print(" (");
+    Serial.print(why);
+    Serial.println(")");
+    gUdpTriedAltPort = true;
+    tlsBackToPrep();
+    return;
+  }
+  gUdpTriedAltPort = false;
+  if (gUdpConsecFails < 255) gUdpConsecFails++;
+  if (gUdpConsecFails >= kUdpHttpFallbackAfter) {
+    Serial.print("lte udp: fallback to https after ");
+    Serial.print((unsigned)gUdpConsecFails);
+    Serial.print(" fails (");
+    Serial.print(why);
+    Serial.println(")");
+    gUdpFallbackHttp = true;
+    tlsBackToPrep();
+    return;
+  }
+  Serial.print("lte udp: fail ");
+  Serial.print((unsigned)gUdpConsecFails);
+  Serial.print("/");
+  Serial.print((unsigned)kUdpHttpFallbackAfter);
+  Serial.print(" (");
   Serial.print(why);
-  Serial.println(")");
-  gUdpFallbackHttp = true;
+  Serial.println("), keeping UDP-only");
+  snprintf(gHttpWhy, sizeof(gHttpWhy), "udp %s", why);
+  advanceHttpJob(false);
   tlsBackToPrep();
 }
 
@@ -3282,9 +3383,13 @@ static void udpDeliver() {
     return;
   }
   uint8_t st = UDP_ST_UPSTREAM;
+  uint32_t latestOtaSeq = 0;
   UdpCmdItem cmds[kMaxAcks];
   int cmdN = 0;
-  if (!udpParseResp(pt, (size_t)ptLen, &st, cmds, kMaxAcks, &cmdN)) {
+  bool parsedOk = (hdr.ver == UDP_VERSION_2)
+                      ? udpParseRespV2(pt, (size_t)ptLen, &st, &latestOtaSeq, cmds, kMaxAcks, &cmdN)
+                      : udpParseResp(pt, (size_t)ptLen, &st, cmds, kMaxAcks, &cmdN);
+  if (!parsedOk) {
     udpFallback("bad resp");
     return;
   }
@@ -3296,6 +3401,9 @@ static void udpDeliver() {
     udpFallback(st == UDP_ST_AUTH ? "auth" : (st == UDP_ST_BAD_BODY ? "bad body" : "upstream"));
     return;
   }
+  gUdpConsecFails = 0;
+  gUdpTriedAltPort = false;
+  if (latestOtaSeq > 0) gUdpLatestOtaSeq = latestOtaSeq;
   Serial.print("lte udp: ok len=");
   Serial.print((unsigned)j.respLen);
   Serial.print(" cmds=");
@@ -6606,7 +6714,7 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
     char tmp[64];
     trimCopy(tmp, sizeof(tmp), v);
     if (strchr(tmp, '"')) return putReply(reply, "Err - bad apn");
-    copyClip(gApn, sizeof(gApn), tmp);
+    copyClip(gApn, sizeof(gApn), lteResolveApnPreset(tmp));
     ok = true;
   } else if (strncmp(rest, "interval ", 9) == 0) {
     long sec = 0;
