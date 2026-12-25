@@ -3,9 +3,26 @@
 MeshCore RAK LTE Repeater firmware (`RAK_4631_repeater_lte`). Newest first.
 `seq` is the OTA downgrade counter: a repeater only installs a manifest whose `seq` is higher than its own.
 
-## [Unreleased] - 2026-12-20 (local staging)
+## [1.0.1] - 2026-12-25 (Stable 2, seq 3955)
 
-- **APN preset selector (`set lte.apn`):** Added case-insensitive short presets `1nce` (`iot.1nce.net`), `simbase` (`simbase`), and `hologram` (`hologram`) alongside full APN strings, custom APNs, and blank-to-clear (`CliParse.h`, `LteCheckin.cpp`, `LteCliTable.h`). Default stays `hologram`.
+Second stable release (Stable 2) of MeshCore RAK LTE Repeater firmware, promoted from 1.0.1-beta.2. It has the same firmware as beta.2, with the version set to `1.0.1` and `seq 3955`, so a repeater on Stable 1 (`seq 3952`), 1.0.1-beta.1 (`seq 3953`) or 1.0.1-beta.2 (`seq 3954`) can move to Stable 2 over LTE.
+
+### Highlights
+- **Compact UDP check-ins (UDP Protocol v2):** routine check-ins are packed tightly, with roughly 30x less data than the earlier HTTPS check-ins, about 0.85 MB/month on the bench.
+  - 1-byte shared carrier ID table (Verizon Wireless, T-Mobile, AT&T, US Cellular, Dish, Rogers, Bell, Telus) with `0xFF` + 3-byte numeric MCC-MNC fallback (`0xFE` string fallback), sent only on boot or when changed.
+  - Binary fixed-point sensor encoding (`UDP_TAG_SN_BIN = 9`), replacing ~136 B JSON with 26 B full (8 sensors) or 8 B delta (2 changed sensors).
+  - Delta / changed-only telemetry (`UDP_FLAG_DELTA = 0x02`) with `u16` uptime delta, 1-byte offset RSRP (`rp + 140`), and change thresholds for battery, RF, location, OTA status, and sensors, plus automatic full resync every 16 check-ins (4 h).
+  - Compact v2 downlink reply (`udpParseRespV2`, 1 B plaintext / 29 B datagram when idle) carrying optional `latest_ota_seq` so daily 24 h HTTPS GitHub manifest checks are skipped while UDP v2 is healthy.
+  - Alternate UDP port retry (`LTE_UDP_ALT_PORT = 4500`) and UDP-only policy for routine check-ins, falling back to HTTPS only after 4 consecutive UDP failures.
+- **UDP check-in sensor length bug fixed (`UdpProto.cpp`):** `udpCiAddTagLongStr()` wrote the 2-byte big-endian length for `UDP_TAG_SN` and omitted `e->len += 2;` before `memcpy()`, overwriting the length with `{"` (31,522 B). Every UDP check-in from repeaters with attached sensors failed `DecodeCheckin` on the bridge (`OpError / StBadBody`) and silently fell back to full HTTPS (~8–10 KB per 15-min check-in, ~25.8 MB/month).
+- **Delta OTA:** signed `RKD1` binary delta patches continue from Stable 1. After an LTE OTA reboot, `lte update status` now says how the image was obtained: `flash ok <size>B delta <patch>B` when a delta patch was applied, `flash ok <size>B full` when the full image was downloaded and no delta was offered, or `flash ok <size>B full (fb: <reason>)` when a delta was offered or tried and the repeater fell back to the full image (for example `base mismatch`, `delta sig`, `delta sha`, `rebuilt sha`). Stable 2 ships a signed `1.0.1-beta.2 -> 1.0.1` delta patch. A repeater on Stable 1 (`1.0.0`) does not match that delta base, so it downloads the full signed `.bin`, and the image still passes the full SHA-256, CRC and pre-flash checks.
+- **GPS location settings:** `lte.gps.mesh` (`coarse` or `off`) and `lte.gps.grid` (grid size in metres) control the location shared in mesh adverts, and `lte gps auto` takes one automatic location now. These settings are unchanged from Stable 1; use `set lte.gps.mesh`, `set lte.gps.grid` and `lte gps auto`.
+- **APN preset selector (`set lte.apn`):** case-insensitive short presets `1nce` (`iot.1nce.net`), `simbase` (`simbase`), and `hologram` (`hologram`) alongside full APN strings, custom APNs, and blank-to-clear. Default stays `hologram`.
+- **MeshCore Open telemetry profile:** `telemetry/mesh-utility.rak-lte-repeater.json` and a README section describing the repeater's telemetry fields.
+
+### Upgrading
+- Repeaters on the Stable channel can update to Stable 2 over LTE. Repeaters on 1.0.1-beta.2 can use the binary delta patch; repeaters on Stable 1 download the full signed image.
+- **Upgrading from dev-signed betas (`err sig`):** if an OTA update fails with `err sig`, the repeater's OTA signing key does not match the release signature (for example, a dev-key override is still set). Run `set lte.ota.pubkey default` over the MeshCore admin CLI or USB serial to restore the built-in production signing key, then retry the update.
 
 ## [1.0.1-beta.2] - 2026-12-24 (seq 3954)
 
