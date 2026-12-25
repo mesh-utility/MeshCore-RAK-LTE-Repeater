@@ -3,6 +3,16 @@
 MeshCore RAK LTE Repeater firmware (`RAK_4631_repeater_lte`). Newest first.
 `seq` is the OTA downgrade counter: a repeater only installs a manifest whose `seq` is higher than its own.
 
+## [Unreleased]
+
+### Added
+- **Multi-delta LTE OTA (next firmware):** a repeater can now choose a delta patch for its own running image from several bases. The release pipeline publishes a second manifest, `rak-lte.v2.manifest`, next to the legacy `rak-lte.manifest`. It repeats the legacy manifest and adds up to three extra delta entries, `d2_*`, `d3_*` and `d4_*` (at most 4 deltas in total). Each extra entry is signed separately (`d<n>_sig=`) over `rak-lte-ota-delta-v2`, which binds the entry index, the base size and SHA-256, the patch size and SHA-256, and the locator. `d<n>_url` is a bare `.delta` file name, resolved next to the manifest, or a full https URL.
+- The new firmware requests `rak-lte.v2.manifest` from the same channel folder (or next to a custom `lte.ota.url` that ends in `/rak-lte.manifest`). If that file is missing or fails to download, parse or verify, it falls back to the legacy `rak-lte.manifest`. It hashes the running image against each candidate base, uses the first entry whose base matches and whose signature verifies, and otherwise downloads the full signed `.bin`. `lte update status` still reports `delta <patch>B`, `full`, or `full (fb: <reason>)` (`base mismatch`, `delta sig`).
+- The manifest size limit for this firmware is raised from 1024 to 2048 bytes. The shared response and scratch buffers already hold that much, so no buffer grows.
+- **Legacy compatibility:** firmware up to and including 1.0.1 rejects a manifest of 1025 bytes or more and reads only the legacy `delta_*` block. Those units keep fetching `rak-lte.manifest`, which stays under 1025 bytes and keeps the same format. On the stable channel its legacy delta is aimed at the latest stable release; on the beta channel it is aimed at the previous published release.
+- **Pipeline:** `tools/rak-lte/delta-bases.py` picks the delta bases. The default is the previous published release plus the latest stable, deduplicated, and the `delta_bases` workflow input can override it. `make-ota-manifest.py` gains `--extra-delta PATCH,BASE,URL_OR_FILE` and `--v2-out`, signs each extra entry, refuses a legacy manifest of 1025 bytes or more, and drops trailing extra entries if the v2 manifest would exceed 2048 bytes. `--verify` also checks the extra entry signatures. Signing stays in GitHub Actions. The rolling `beta` and `stable` releases also get `rak-lte.v2.manifest`.
+- Published `v1.0.1` and the current rolling manifests are unchanged. Multi-delta support starts with the next firmware release, and repeaters get it only after they install that firmware.
+
 ## [1.0.1] - 2026-12-25 (Stable 2, seq 3955)
 
 Second stable release (Stable 2) of MeshCore RAK LTE Repeater firmware, promoted from 1.0.1-beta.2. It has the same firmware as beta.2, with the version set to `1.0.1` and `seq 3955`, so a repeater on Stable 1 (`seq 3952`), 1.0.1-beta.1 (`seq 3953`) or 1.0.1-beta.2 (`seq 3954`) can move to Stable 2 over LTE.

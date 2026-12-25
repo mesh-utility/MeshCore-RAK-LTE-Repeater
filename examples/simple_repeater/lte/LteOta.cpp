@@ -131,6 +131,18 @@ static uint8_t gVec[8];
 static bool gHaveVec = false;
 static bool gDelBin = false;
 static const char kDeltaFile[] = "ota.pat";
+// Multi-delta: the manifest URL this job asked for (before redirects), used to fetch
+// rak-lte.v2.manifest and to resolve bare delta file names. gV2State: 0 legacy only,
+// 1 trying v2, 2 v2 accepted, 3 v2 unusable -> legacy.
+static char gManReqUrl[256];
+static uint8_t gV2State = 0;
+// Delta candidates: slot 0 = legacy delta_* block, slots 1.. = extra d2.. entries.
+static uint8_t gCandN = 0;
+static uint8_t gCand = 0;
+static bool gCandSigBad = false;
+static void buildCandidates();
+static bool candSigOk(int slot);
+static void startCandidateHash();
 static bool gDeltaMode = false;
 static bool gDeltaTried = false;
 // How this job got its image, saved to LittleFS just before flashing (OtaFlashWay.h).
@@ -886,6 +898,31 @@ static void enterMan() {
   gStep = 0;
   gHops = 0;
   gWait = false;
+  // Multi-delta-aware firmware asks for rak-lte.v2.manifest next to the legacy manifest.
+  // Legacy units keep fetching rak-lte.manifest, which stays under 1025 bytes.
+  char v2[256];
+  if (gV2State == 0 && otaManifestV2Url(urlBuf(), v2, sizeof(v2))) {
+    copyClip(gManReqUrl, sizeof(gManReqUrl), urlBuf());
+    copyClip(urlBuf(), urlCap(), v2);
+    gV2State = 1;
+  } else if (gV2State == 0) {
+    copyClip(gManReqUrl, sizeof(gManReqUrl), urlBuf());
+  }
+}
+
+// v2 manifest missing or unusable: fetch the legacy manifest instead.
+static bool v2FallbackToLegacy(const char* why) {
+  if (gV2State != 1) return false;
+  Serial.print("lte ota: v2 manifest unavailable (");
+  Serial.print(why ? why : "err");
+  Serial.println("), using rak-lte.manifest");
+  gV2State = 3;
+  copyClip(urlBuf(), urlCap(), gManReqUrl);
+  gHops = 0;
+  gOtaTlsTry = 0;
+  gStep = 0;
+  gWait = false;
+  return true;
 }
 
 static void beginHash() {
@@ -928,24 +965,23 @@ static void finishHash() {
     fail(gate.err);
     return;
   }
-  if (!gDeltaTried && gMan.have_delta) {
-    feedWdt();
-    yield();
-    bool dsigOk = otaManifestDeltaVerify(&gMan, activePub());
-    feedWdt();
-    yield();
-    if (dsigOk) {
-      shaInit(&gRun);
-      gOff = 0;
-      gPh = Ph::DeltaHash;
-      gStep = 0;
-      gWait = false;
-      setWord("checking delta");
+  if (!gDeltaTried && (gMan.have_delta || gMan.extra_count > 0)) {
+    buildCandidates();
+    if (gMan.extra_count == 0) {
+      // Legacy single-delta manifest: unchanged order (signature first, then base hash).
+      bool dsigOk = candSigOk(0);
+      if (dsigOk) {
+        startCandidateHash();
+        return;
+      }
+      Serial.println("lte ota: delta sig invalid, using full image");
+      otaWayCleanReason("delta sig", gDeltaWhy, sizeof(gDeltaWhy));
+      gDeltaTried = true;
+    } else {
+      // Multi-delta: hash the running image against each candidate base in turn.
+      startCandidateHash();
       return;
     }
-    Serial.println("lte ota: delta sig invalid, using full image");
-    otaWayCleanReason("delta sig", gDeltaWhy, sizeof(gDeltaWhy));
-    gDeltaTried = true;
   }
   gDeltaMode = false;
   copyClip(gFile, sizeof(gFile), "ota.bin");
@@ -959,6 +995,85 @@ static void finishHash() {
   Serial.print("lte ota: full download ");
   Serial.print((unsigned long)gSize);
   Serial.println(" B");
+}
+
+
+// ---- Multi-delta candidate selection ----
+// Slot 0 is the legacy delta_* block (when present); slots 1.. are extra d2.. entries.
+
+static void buildCandidates() {
+  gCandN = 0;
+  gCand = 0;
+  gCandSigBad = false;
+  if (gMan.have_delta) gCandN = 1;
+  for (int i = 0; i < OTA_DELTA_MAX - 1; i++) {
+    if (gMan.extra[i].present) {
+      if (gCandN == 0 && !gMan.have_delta) {
+        // extras without a legacy block: keep slot numbering simple by counting from 1
+      }
+      gCandN++;
+    }
+  }
+}
+
+// Maps candidate ordinal k (0..gCandN-1) to a slot.
+static int candSlot(uint8_t k) {
+  uint8_t seen = 0;
+  if (gMan.have_delta) {
+    if (k == 0) return 0;
+    seen = 1;
+  }
+  for (int i = 0; i < OTA_DELTA_MAX - 1; i++) {
+    if (!gMan.extra[i].present) continue;
+    if (seen == k) return i + 1;
+    seen++;
+  }
+  return -1;
+}
+
+static uint32_t candFromSize(int slot) {
+  return slot == 0 ? gMan.delta_from_size : gMan.extra[slot - 1].from_size;
+}
+
+static const uint8_t* candFromSha(int slot) {
+  return slot == 0 ? gMan.delta_from_sha256 : gMan.extra[slot - 1].from_sha256;
+}
+
+static bool candSigOk(int slot) {
+  feedWdt();
+  yield();
+  bool ok = slot == 0 ? (gMan.have_delta_sig && otaManifestDeltaVerify(&gMan, activePub()))
+                      : otaManifestExtraDeltaVerify(&gMan, &gMan.extra[slot - 1], activePub());
+  feedWdt();
+  yield();
+  return ok;
+}
+
+// Copies the chosen extra entry into the legacy delta fields so download, verify and
+// apply use one path. Returns false if its locator cannot be resolved.
+static bool candSelect(int slot) {
+  if (slot == 0) return true;
+  const OtaDeltaEntry* e = &gMan.extra[slot - 1];
+  char url[256];
+  if (!otaDeltaResolveLoc(gManReqUrl, e, url, sizeof(url))) return false;
+  gMan.delta_from_size = e->from_size;
+  memcpy(gMan.delta_from_sha256, e->from_sha256, 32);
+  memcpy(gMan.delta_from_sha_hex, e->from_sha_hex, 65);
+  gMan.delta_size = e->size;
+  memcpy(gMan.delta_sha256, e->sha256, 32);
+  memcpy(gMan.delta_sha_hex, e->sha_hex, 65);
+  copyClip(gMan.delta_url, sizeof(gMan.delta_url), url);
+  gMan.have_delta = true;
+  return true;
+}
+
+static void startCandidateHash() {
+  shaInit(&gRun);
+  gOff = 0;
+  gPh = Ph::DeltaHash;
+  gStep = 0;
+  gWait = false;
+  setWord("checking delta");
 }
 
 static void startFullDownload() {
@@ -1008,11 +1123,49 @@ static void fallbackToFull(const char* why) {
   startFullDownload();
 }
 
+static void deltaNoMatch() {
+  if (gCandSigBad) {
+    Serial.println("lte ota: delta sig invalid, using full image");
+    otaWayCleanReason("delta sig", gDeltaWhy, sizeof(gDeltaWhy));
+  } else {
+    Serial.println("lte ota: delta base mismatch, using full image");
+    otaWayCleanReason("base mismatch", gDeltaWhy, sizeof(gDeltaWhy));
+  }
+  gDeltaTried = true;
+  startFullDownload();
+}
+
+static void nextCandidateOrFull() {
+  gCand++;
+  if (gCand < gCandN) {
+    startCandidateHash();
+    return;
+  }
+  deltaNoMatch();
+}
+
 static void pumpDeltaHash() {
-  if (gOff >= gMan.delta_from_size) {
+  int slot = candSlot(gCand);
+  if (slot < 0) {
+    deltaNoMatch();
+    return;
+  }
+  uint32_t fromSize = candFromSize(slot);
+  if (gOff >= fromSize) {
     uint8_t dig[32];
     shaFinal(&gRun, dig);
-    if (memcmp(dig, gMan.delta_from_sha256, 32) == 0) {
+    if (memcmp(dig, candFromSha(slot), 32) == 0) {
+      if (!candSigOk(slot)) {
+        Serial.println("lte ota: delta sig invalid for matching base");
+        gCandSigBad = true;
+        nextCandidateOrFull();
+        return;
+      }
+      if (!candSelect(slot)) {
+        Serial.println("lte ota: delta url invalid");
+        nextCandidateOrFull();
+        return;
+      }
       gDeltaMode = true;
       gDeltaTried = true;
       gDelPat = true;
@@ -1032,12 +1185,16 @@ static void pumpDeltaHash() {
       Serial.println(" B full)");
       return;
     }
+    if (gMan.extra_count > 0) {
+      nextCandidateOrFull();
+      return;
+    }
     Serial.println("lte ota: delta base mismatch, using full image");
     otaWayCleanReason("base mismatch", gDeltaWhy, sizeof(gDeltaWhy));
     startFullDownload();
     return;
   }
-  uint32_t n = gMan.delta_from_size - gOff;
+  uint32_t n = fromSize - gOff;
   if (n > 4096u) n = 4096u;
   const uint8_t* p = (const uint8_t*)(kOtaAppBase + gOff);
   shaUpdate(&gRun, p, n);
@@ -1171,19 +1328,23 @@ static bool otaTlsFinished() {
 }
 
 static void manifestText(char* man) {
-  if (!httpPayloadBody(man, strlen(man), man, 1025)) {
+  if (!httpPayloadBody(man, strlen(man), man, OTA_MANIFEST_MAX_BYTES + 1)) {
+    if (v2FallbackToLegacy("manifest body")) return;
     fail("manifest");
     return;
   }
   char why[32];
   if (!parseManifest(man, why, sizeof(why))) {
+    if (v2FallbackToLegacy(why)) return;
     fail(why);
     return;
   }
   if (!sigOkNow()) {
+    if (v2FallbackToLegacy("sig")) return;
     fail("sig");
     return;
   }
+  if (gV2State == 1) gV2State = 2;
   OtaGate gate;
   if (!otaGate(gSize, nullptr, &gate)) {
     fail(gate.err);
@@ -1217,6 +1378,7 @@ static void pumpMan() {
         gWaitUntil = millis() + 3000UL;
         return;
       }
+      if (v2FallbackToLegacy(j.why[0] ? j.why : "manifest tls")) return;
       fail(j.why[0] ? j.why : "manifest tls");
       return;
     }
@@ -1227,18 +1389,22 @@ static void pumpMan() {
       return;
     }
     if (j.status != 200) {
+      if (v2FallbackToLegacy("manifest http")) return;
       fail("manifest http");
       return;
     }
     int b = tsHttpBodyOffset(resp, j.respLen);
     if (b < 0) {
+      if (v2FallbackToLegacy("manifest")) return;
       fail("manifest");
       return;
     }
-    // Manifest text goes in the shared Location buffer (free during parse). Cap stays 1025.
+    // Manifest text goes in the shared Location buffer (free during parse).
+    // Cap is OTA_MANIFEST_MAX_BYTES (2048); the buffer holds HTTP_URL_MAX + 1 = 2049.
     char* man = httpParsedScratch()->location;
     size_t bl = j.respLen - (size_t)b;
-    if (bl >= 1025) {
+    if (bl > OTA_MANIFEST_MAX_BYTES || bl >= (size_t)HTTP_URL_MAX + 1) {
+      if (v2FallbackToLegacy("manifest size")) return;
       fail("manifest");
       return;
     }
@@ -1916,6 +2082,10 @@ static void startJob(Job job) {
   gDeltaWhy[0] = 0;
   gDeltaPatch = 0;
   gHaveMan = false;
+  gV2State = 0;
+  gCandN = 0;
+  gCand = 0;
+  gCandSigBad = false;
   lteBridgeClearHold();
   setWord("checking");
   if (job == Job::Check || job == Job::Start) setResult("update: checking");

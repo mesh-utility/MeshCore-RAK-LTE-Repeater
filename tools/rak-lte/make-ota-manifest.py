@@ -49,6 +49,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ota_ed25519
 
 APP_BASE = 0x26000
+LEGACY_MANIFEST_LIMIT = 1025   # legacy firmware rejects a manifest of 1025 bytes or more
+V2_MANIFEST_LIMIT = 2048       # OTA_MANIFEST_MAX_BYTES in multi-delta firmware
+MAX_DELTAS = 4                 # legacy block + d2..d4
 APP_MAX = 0xC7000
 RAM_LO = 0x20000000
 RAM_HI = 0x20040000
@@ -126,6 +129,44 @@ def delta_canonical(board, version, build, size, sha_hex, seq,
         "delta_url=%s\n"
     ) % (int(delta_from_size), delta_from_sha256, int(delta_size), delta_sha256, delta_url)
     return text
+
+
+def extra_delta_canonical(board, version, build, size, sha_hex, seq, index,
+                         delta_from_size, delta_from_sha256, delta_size, delta_sha256, loc):
+    text = (
+        "rak-lte-ota-delta-v2\n"
+        "board=%s\n"
+        "version=%s\n"
+        "build=%s\n"
+        "size=%d\n"
+        "sha256=%s\n"
+    ) % (board, version, build, int(size), sha_hex)
+    if seq is not None:
+        text += "seq=%d\n" % int(seq)
+    text += (
+        "index=%d\n"
+        "delta_from_size=%d\n"
+        "delta_from_sha256=%s\n"
+        "delta_size=%d\n"
+        "delta_sha256=%s\n"
+        "delta_url=%s\n"
+    ) % (int(index), int(delta_from_size), delta_from_sha256, int(delta_size), delta_sha256, loc)
+    return text
+
+
+def extra_file_ok(s):
+    if not s or len(s) < 7 or len(s) > 120 or not s.endswith(".delta") or s.startswith("."):
+        return False
+    if ".." in s:
+        return False
+    return all(c.isascii() and (c.isalnum() or c in "._-") for c in s)
+
+
+def parse_extra_spec(spec):
+    parts = spec.split(",")
+    if len(parts) != 3 or not all(x.strip() for x in parts):
+        die("--extra-delta must be PATCH,BASE_BIN,URL_OR_FILE")
+    return [x.strip() for x in parts]
 
 
 def repo_root():
@@ -333,6 +374,49 @@ def verify_manifest(path, pub_spec):
             print("FAIL")
             return 1
 
+    # Extra multi-delta entries d2..d4 (only expected in rak-lte.v2.manifest).
+    extra_sigs = {}
+    idx = set()
+    for line in text.splitlines():
+        s = line.strip()
+        m = re.match(r"^d([0-9]+)_sig=(.*)$", s)
+        if m:
+            extra_sigs[int(m.group(1))] = m.group(2).strip()
+            idx.add(int(m.group(1)))
+    for k in fields:
+        m = re.match(r"^d([0-9]+)_sig$", k)
+        if m:
+            idx.add(int(m.group(1)))
+    for n in sorted(idx):
+        if n < 2 or n > MAX_DELTAS:
+            print("FAIL")
+            return 1
+        keys = ["d%d_from_size" % n, "d%d_from_sha256" % n, "d%d_size" % n, "d%d_sha256" % n, "d%d_url" % n]
+        if any(k not in fields for k in keys) or n not in extra_sigs:
+            print("FAIL")
+            return 1
+        try:
+            dfs = int(fields[keys[0]], 10)
+            ds = int(fields[keys[2]], 10)
+            dfh = fields[keys[1]].lower()
+            dh = fields[keys[3]].lower()
+            sig_b = bytes.fromhex(extra_sigs[n])
+        except ValueError:
+            print("FAIL")
+            return 1
+        loc = fields[keys[4]]
+        if len(extra_sigs[n]) != 128 or len(dfh) != 64 or len(dh) != 64:
+            print("FAIL")
+            return 1
+        if not (loc.startswith("https://") or extra_file_ok(loc)):
+            print("FAIL")
+            return 1
+        dmsg = extra_delta_canonical(fields["board"], fields["version"], fields["build"], size, sha, seq, n,
+                                     dfs, dfh, ds, dh, loc)
+        if not ota_ed25519.verify(pub, sig_b, dmsg.encode("ascii")):
+            print("FAIL")
+            return 1
+
     print("ok")
     return 0
 
@@ -357,6 +441,9 @@ def main():
     p.add_argument("--delta", default=None, help="optional RKD1 .delta patch file (requires --delta-from and --delta-url)")
     p.add_argument("--delta-from", default=None, help="base firmware .bin used to build --delta")
     p.add_argument("--delta-url", default=None, help="https URL of the .delta patch (max 255)")
+    p.add_argument("--extra-delta", action="append", default=[], metavar="PATCH,BASE_BIN,URL_OR_FILE",
+                   help="additional delta for rak-lte.v2.manifest (repeatable; a bare file name is resolved next to the manifest)")
+    p.add_argument("--v2-out", default=None, help="also write rak-lte.v2.manifest (legacy content plus signed d2.. entries)")
     p.add_argument("-o", dest="out", help="write this path instead of stdout")
     p.add_argument("--key", help="seed file (64 hex chars). Appends sig= (and delta_sig= when --delta is set).")
     args = p.parse_args()
@@ -444,12 +531,87 @@ def main():
             dsig = ota_ed25519.sign(seed, dmsg.encode("ascii"))
             text += "delta_sig=%s\n" % dsig.hex()
 
-    if len(text.encode("ascii")) >= 1025:
-        print(
-            "make-ota-manifest: WARNING manifest is %d bytes (>= 1025); beta.5-beta.7 cap is 1024 bytes"
-            % len(text.encode("ascii")),
-            file=sys.stderr,
-        )
+    if len(text.encode("ascii")) >= LEGACY_MANIFEST_LIMIT:
+        die("legacy manifest is %d bytes (>= %d); legacy firmware would reject it"
+            % (len(text.encode("ascii")), LEGACY_MANIFEST_LIMIT))
+
+    if args.v2_out:
+        extras = []
+        for spec in args.extra_delta:
+            patch_p, base_p, loc = parse_extra_spec(spec)
+            if loc.startswith("https://"):
+                check_url(loc, "extra delta url")
+            elif not extra_file_ok(loc):
+                die("extra delta locator must be an https URL or a bare .delta file name")
+            with open(base_p, "rb") as f:
+                base_blob = f.read()
+            check_image(base_blob)
+            with open(patch_p, "rb") as f:
+                patch_blob = f.read()
+            check_delta_patch(patch_blob, len(base_blob), len(blob))
+            extras.append({
+                "from_size": len(base_blob),
+                "from_sha256": hashlib.sha256(base_blob).hexdigest(),
+                "size": len(patch_blob),
+                "sha256": hashlib.sha256(patch_blob).hexdigest(),
+                "loc": loc,
+            })
+        if (1 if delta_info else 0) + len(extras) > MAX_DELTAS:
+            die("%d delta entries; firmware supports at most %d" % ((1 if delta_info else 0) + len(extras), MAX_DELTAS))
+        # v2 = legacy manifest body, extra d<n> entries, then sig=, legacy delta_sig=, d<n>_sig=.
+        # sig= covers the same canonical message as the legacy manifest.
+        body0 = []
+        legacy_sig = None
+        legacy_dsig = None
+        for line in text.splitlines():
+            if line.startswith("sig="):
+                legacy_sig = line
+            elif line.startswith("delta_sig="):
+                legacy_dsig = line
+            else:
+                body0.append(line)
+        seed = read_seed(args.key) if args.key else None
+        dropped = 0
+        while True:
+            body = list(body0)
+            n = 2
+            extra_sig_lines = []
+            for ex in extras:
+                body += [
+                    "d%d_from_size=%d" % (n, ex["from_size"]),
+                    "d%d_from_sha256=%s" % (n, ex["from_sha256"]),
+                    "d%d_size=%d" % (n, ex["size"]),
+                    "d%d_sha256=%s" % (n, ex["sha256"]),
+                    "d%d_url=%s" % (n, ex["loc"]),
+                ]
+                if seed is not None:
+                    dmsg = extra_delta_canonical(args.board, version, args.build, len(blob), digest, seq, n,
+                                                 ex["from_size"], ex["from_sha256"], ex["size"], ex["sha256"], ex["loc"])
+                    extra_sig_lines.append("d%d_sig=%s" % (n, ota_ed25519.sign(seed, dmsg.encode("ascii")).hex()))
+                n += 1
+            v2 = "\n".join(body) + "\n"
+            if legacy_sig:
+                v2 += legacy_sig + "\n"
+            if legacy_dsig:
+                v2 += legacy_dsig + "\n"
+            for l in extra_sig_lines:
+                v2 += l + "\n"
+            if len(v2.encode("ascii")) <= V2_MANIFEST_LIMIT or not extras:
+                break
+            extras.pop()
+            dropped += 1
+        if len(v2.encode("ascii")) > V2_MANIFEST_LIMIT:
+            die("v2 manifest is %d bytes (> %d)" % (len(v2.encode("ascii")), V2_MANIFEST_LIMIT))
+        if dropped:
+            print("make-ota-manifest: dropped %d extra delta(s) to keep the v2 manifest within %d bytes"
+                  % (dropped, V2_MANIFEST_LIMIT), file=sys.stderr)
+        total = (1 if delta_info else 0) + len(extras)
+        with open(args.v2_out, "w", encoding="ascii", newline="\n") as f:
+            f.write(v2)
+        print("make-ota-manifest: wrote %s (%d bytes, %d delta entries)" % (args.v2_out, len(v2.encode("ascii")), total),
+              file=sys.stderr)
+    elif args.extra_delta:
+        die("--extra-delta requires --v2-out")
 
     image = os.path.basename(args.firmware)
     beta = "https://github.com/mesh-utility/MeshCore-RAK-LTE-Repeater/releases/download/beta/rak-lte.manifest"

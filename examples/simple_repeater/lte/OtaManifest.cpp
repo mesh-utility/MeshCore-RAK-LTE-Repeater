@@ -78,6 +78,27 @@ static bool parseU32Strict(const char* s, uint32_t* out) {
   return true;
 }
 
+
+// "d<n>_..." with n = 2..OTA_DELTA_MAX: returns n - 2, else -1.
+static int extraKeyIndex(const char* key) {
+  if (!key || key[0] != 'd' || key[1] < '2' || key[1] > '0' + OTA_DELTA_MAX || key[2] != '_') return -1;
+  return key[1] - '2';
+}
+
+static bool extraFileOk(const char* s) {
+  size_t n = strlen(s);
+  if (n < 7 || n > 120) return false;
+  if (strcmp(s + n - 6, ".delta") != 0) return false;
+  if (s[0] == '.') return false;
+  for (size_t i = 0; i < n; i++) {
+    char c = s[i];
+    bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '.' || c == '_' || c == '-';
+    if (!ok) return false;
+  }
+  return strstr(s, "..") == nullptr;
+}
+
 bool otaManifestParse(const char* text, size_t len, OtaManifest* out, const char** why) {
   setWhy(why, "manifest");
   if (!text || !out) return false;
@@ -85,6 +106,8 @@ bool otaManifestParse(const char* text, size_t len, OtaManifest* out, const char
   bool gotB = false, gotV = false, gotS = false, gotH = false, gotU = false;
   bool gotDFS = false, gotDFH = false, gotDS = false, gotDH = false, gotDU = false;
   bool deltaBad = false;
+  bool extraBad[OTA_DELTA_MAX - 1] = {false};
+  uint8_t extraGot[OTA_DELTA_MAX - 1] = {0};  // bit per field: 1 from_size, 2 from_sha, 4 size, 8 sha, 16 loc, 32 sig
   size_t i = 0;
   while (i < len) {
     size_t start = i;
@@ -124,6 +147,10 @@ bool otaManifestParse(const char* text, size_t len, OtaManifest* out, const char
         return false;
       }
       if (strncmp(key, "delta_", 6) == 0) deltaBad = true;
+      {
+        int xi = extraKeyIndex(key);
+        if (xi >= 0) extraBad[xi] = true;
+      }
       continue;
     }
     memcpy(tmp, vs, vn);
@@ -235,6 +262,44 @@ bool otaManifestParse(const char* text, size_t len, OtaManifest* out, const char
       } else {
         gotDU = true;
       }
+    } else if (extraKeyIndex(key) >= 0) {
+      int xi = extraKeyIndex(key);
+      OtaDeltaEntry* e = &out->extra[xi];
+      const char* f = key + 3;
+      e->index = (uint8_t)(xi + 2);
+      if (strcmp(f, "from_size") == 0) {
+        uint32_t v = 0;
+        if (!parseU32Strict(tmp, &v) || v <= kMinExclusive || v > kMaxSize) extraBad[xi] = true;
+        else { e->from_size = v; extraGot[xi] |= 1; }
+      } else if (strcmp(f, "from_sha256") == 0) {
+        if (!hexLower(tmp, strlen(tmp), e->from_sha_hex, sizeof(e->from_sha_hex)) || strlen(e->from_sha_hex) != 64 ||
+            !otaHexToBytes(e->from_sha_hex, e->from_sha256, 32)) extraBad[xi] = true;
+        else extraGot[xi] |= 2;
+      } else if (strcmp(f, "size") == 0) {
+        uint32_t v = 0;
+        if (!parseU32Strict(tmp, &v) || v <= 16u || v > kMaxSize) extraBad[xi] = true;
+        else { e->size = v; extraGot[xi] |= 4; }
+      } else if (strcmp(f, "sha256") == 0) {
+        if (!hexLower(tmp, strlen(tmp), e->sha_hex, sizeof(e->sha_hex)) || strlen(e->sha_hex) != 64 ||
+            !otaHexToBytes(e->sha_hex, e->sha256, 32)) extraBad[xi] = true;
+        else extraGot[xi] |= 8;
+      } else if (strcmp(f, "url") == 0) {
+        if (urlOk(tmp)) {
+          copyTok(e->loc, sizeof(e->loc), tmp, strlen(tmp));
+          e->loc_is_url = true;
+          extraGot[xi] |= 16;
+        } else if (extraFileOk(tmp)) {
+          copyTok(e->loc, sizeof(e->loc), tmp, strlen(tmp));
+          e->loc_is_url = false;
+          extraGot[xi] |= 16;
+        } else {
+          extraBad[xi] = true;
+        }
+      } else if (strcmp(f, "sig") == 0) {
+        if (strlen(tmp) != 128 || !otaHexToBytes(tmp, e->sig, 64)) extraBad[xi] = true;
+        else extraGot[xi] |= 32;
+      }
+      // Unknown d<n>_ fields are ignored, like other unknown keys.
     } else if (strcmp(key, "delta_sig") == 0) {
       uint8_t sig[64];
       if (strlen(tmp) != 128 || !otaHexToBytes(tmp, sig, 64)) {
@@ -258,6 +323,13 @@ bool otaManifestParse(const char* text, size_t len, OtaManifest* out, const char
   } else {
     out->have_delta = false;
     out->have_delta_sig = false;
+  }
+  out->extra_count = 0;
+  for (int xi = 0; xi < OTA_DELTA_MAX - 1; xi++) {
+    OtaDeltaEntry* e = &out->extra[xi];
+    e->index = (uint8_t)(xi + 2);
+    e->present = !extraBad[xi] && extraGot[xi] == 63;
+    if (e->present) out->extra_count++;
   }
   setWhy(why, nullptr);
   return true;
@@ -386,4 +458,87 @@ bool otaParseQfupl(const char* line, uint32_t* size, uint16_t* xor16) {
   *size = (uint32_t)sz;
   *xor16 = (uint16_t)cs;
   return true;
+}
+
+size_t otaManifestExtraDeltaCanonical(const OtaManifest* m, const OtaDeltaEntry* e, char* out, size_t cap) {
+  if (!m || !e || !out || cap == 0 || !e->present) return 0;
+  out[0] = 0;
+  int n = snprintf(out, cap,
+                   "rak-lte-ota-delta-v2\n"
+                   "board=%s\n"
+                   "version=%s\n"
+                   "build=%s\n"
+                   "size=%lu\n"
+                   "sha256=%s\n",
+                   m->board, m->version, m->build, (unsigned long)m->size, m->sha_hex);
+  if (n < 0 || (size_t)n >= cap) {
+    out[0] = 0;
+    return 0;
+  }
+  if (m->have_seq) {
+    int mseq = snprintf(out + n, cap - (size_t)n, "seq=%lu\n", (unsigned long)m->seq);
+    if (mseq < 0 || (size_t)mseq >= cap - (size_t)n) {
+      out[0] = 0;
+      return 0;
+    }
+    n += mseq;
+  }
+  int md = snprintf(out + n, cap - (size_t)n,
+                    "index=%u\n"
+                    "delta_from_size=%lu\n"
+                    "delta_from_sha256=%s\n"
+                    "delta_size=%lu\n"
+                    "delta_sha256=%s\n"
+                    "delta_url=%s\n",
+                    (unsigned)e->index, (unsigned long)e->from_size, e->from_sha_hex,
+                    (unsigned long)e->size, e->sha_hex, e->loc);
+  if (md < 0 || (size_t)md >= cap - (size_t)n) {
+    out[0] = 0;
+    return 0;
+  }
+  return (size_t)(n + md);
+}
+
+bool otaManifestExtraDeltaVerify(const OtaManifest* m, const OtaDeltaEntry* e, const uint8_t pub[32]) {
+  if (!m || !e || !pub || !e->present) return false;
+  char msg[896];
+  size_t n = otaManifestExtraDeltaCanonical(m, e, msg, sizeof(msg));
+  if (n == 0) return false;
+  return ed25519_verify(m ? e->sig : e->sig, (const unsigned char*)msg, n, pub) == 1;
+}
+
+bool otaManifestV2Url(const char* url, char* out, size_t cap) {
+  if (!out || cap == 0) return false;
+  out[0] = 0;
+  if (!url) return false;
+  static const char kLegacy[] = "/rak-lte.manifest";
+  static const char kV2[] = "/rak-lte.v2.manifest";
+  size_t n = strlen(url);
+  size_t ln = sizeof(kLegacy) - 1;
+  if (n <= ln || strcmp(url + n - ln, kLegacy) != 0) return false;
+  size_t v2n = sizeof(kV2) - 1;
+  size_t total = n - ln + v2n;
+  if (total + 1 > cap || total > 255) return false;
+  memcpy(out, url, n - ln);
+  memcpy(out + n - ln, kV2, v2n + 1);
+  return urlOk(out);
+}
+
+bool otaDeltaResolveLoc(const char* manifestUrl, const OtaDeltaEntry* e, char* out, size_t cap) {
+  if (!out || cap == 0) return false;
+  out[0] = 0;
+  if (!e || !e->present) return false;
+  if (e->loc_is_url) {
+    if (!copyTok(out, cap, e->loc, strlen(e->loc))) return false;
+    return urlOk(out);
+  }
+  if (!manifestUrl || !extraFileOk(e->loc)) return false;
+  const char* slash = strrchr(manifestUrl, '/');
+  if (!slash || slash < manifestUrl + 8) return false;  // need a path after "https://"
+  size_t dir = (size_t)(slash - manifestUrl) + 1;
+  size_t fn = strlen(e->loc);
+  if (dir + fn + 1 > cap) return false;
+  memcpy(out, manifestUrl, dir);
+  memcpy(out + dir, e->loc, fn + 1);
+  return urlOk(out);
 }

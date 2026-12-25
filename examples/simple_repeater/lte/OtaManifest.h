@@ -4,6 +4,27 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// Largest manifest (bytes, excluding the NUL) this firmware accepts. Legacy firmware
+// (v1.0.1 and earlier) rejects 1025 or more, so rolling rak-lte.manifest stays below 1025
+// and multi-delta data lives in the separate rak-lte.v2.manifest.
+#define OTA_MANIFEST_MAX_BYTES 2048
+// Total delta entries a manifest may carry: the legacy delta_* block plus d2..d4.
+#define OTA_DELTA_MAX 4
+
+struct OtaDeltaEntry {
+  bool present;    // all fields parsed and well formed, and d<n>_sig present
+  uint8_t index;   // 2..OTA_DELTA_MAX, part of the signed message
+  uint32_t from_size;
+  uint8_t from_sha256[32];
+  char from_sha_hex[65];
+  uint32_t size;
+  uint8_t sha256[32];
+  char sha_hex[65];
+  char loc[256];   // https URL or bare file name
+  bool loc_is_url;
+  uint8_t sig[64];
+};
+
 // Parsed rak-lte OTA manifest. No Arduino types. The signed message is
 // otaManifestCanonical(), not the raw file bytes.
 struct OtaManifest {
@@ -35,6 +56,12 @@ struct OtaManifest {
   char delta_url[256];
   uint8_t delta_sig[64];
   bool have_delta_sig;
+  // Extra delta entries (multi-delta manifest, rak-lte.v2.manifest). Index n = 2..OTA_DELTA_MAX.
+  // Keys: d<n>_from_size, d<n>_from_sha256, d<n>_size, d<n>_sha256, d<n>_url, d<n>_sig.
+  // d<n>_url is either a full https URL or a bare file name resolved next to the manifest.
+  // Each is signed separately by d<n>_sig over otaManifestExtraDeltaCanonical().
+  uint8_t extra_count;  // OTA_DELTA_MAX - 1
+  OtaDeltaEntry extra[OTA_DELTA_MAX - 1];
 };
 
 // seq against the running image's FW_OTA_SEQ.
@@ -102,3 +129,25 @@ bool otaHexToBytes(const char* hex, uint8_t* out, size_t n);
 
 // "+QFUPL: <decimal>,<hex xor16>" with no 0x prefix. xor16 is base 16.
 bool otaParseQfupl(const char* line, uint32_t* size, uint16_t* xor16);
+
+// Canonical message signed by d<n>_sig (e->index == n):
+//   rak-lte-ota-delta-v2
+//   board, version, build, size, sha256 (same lines as rak-lte-ota-delta-v1)
+//   seq=<decimal>        only when have_seq is set
+//   index=<n>
+//   delta_from_size, delta_from_sha256, delta_size, delta_sha256
+//   delta_url=<loc>      exactly as written (URL or file name)
+size_t otaManifestExtraDeltaCanonical(const OtaManifest* m, const OtaDeltaEntry* e, char* out, size_t cap);
+
+// e->present and ed25519_verify over otaManifestExtraDeltaCanonical().
+bool otaManifestExtraDeltaVerify(const OtaManifest* m, const OtaDeltaEntry* e, const uint8_t pub[32]);
+
+// Builds the multi-delta manifest URL for a legacy manifest URL: when url ends in
+// "/rak-lte.manifest" writes the same URL ending in "/rak-lte.v2.manifest" and returns true.
+// Returns false (out emptied) for any other URL or when it does not fit.
+bool otaManifestV2Url(const char* url, char* out, size_t cap);
+
+// Resolves an extra entry locator against the manifest URL that was requested.
+// Full https URLs are copied. A bare file name replaces the last path segment of
+// manifestUrl. Returns false when the result is not a valid https URL.
+bool otaDeltaResolveLoc(const char* manifestUrl, const OtaDeltaEntry* e, char* out, size_t cap);
