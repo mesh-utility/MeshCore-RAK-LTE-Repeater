@@ -3,15 +3,35 @@
 MeshCore RAK LTE Repeater firmware (`RAK_4631_repeater_lte`). Newest first.
 `seq` is the OTA downgrade counter: a repeater only installs a manifest whose `seq` is higher than its own.
 
-## [Unreleased]
+## [1.0.1-beta.3] - 2026-12-30 (seq 3956, local build, not released)
+
+Beta after Stable 2 (1.0.1). Built on `multi-delta-ota` (7cff9406), so it includes the multi-delta LTE OTA work below. `seq 3956` is higher than Stable 2 (`seq 3955`) and 1.0.1-beta.2 (`seq 3954`), so repeaters on either can install it over LTE. Not tagged, signed, released or flashed.
 
 ### Added
-- **Multi-delta LTE OTA (next firmware):** a repeater can now choose a delta patch for its own running image from several bases. The release pipeline publishes a second manifest, `rak-lte.v2.manifest`, next to the legacy `rak-lte.manifest`. It repeats the legacy manifest and adds up to three extra delta entries, `d2_*`, `d3_*` and `d4_*` (at most 4 deltas in total). Each extra entry is signed separately (`d<n>_sig=`) over `rak-lte-ota-delta-v2`, which binds the entry index, the base size and SHA-256, the patch size and SHA-256, and the locator. `d<n>_url` is a bare `.delta` file name, resolved next to the manifest, or a full https URL.
+- **APN auto-detect (`set lte.apn auto`):** when `lte.apn` is `auto` or unset/blank, the repeater reads the SIM ICCID (already read with `AT+QCCID`) and picks the APN from the issuer prefix (`ApnAuto.h`):
+
+  | ICCID prefix | Issuer | APN |
+  | --- | --- | --- |
+  | `898822` | 1NCE (issuer 228) | `sensor.net` |
+  | `898828` | 1NCE (issuer 280) | `sensor.net` |
+  | `8944` | Hologram Global-1 (G1) | `hologram` |
+  | `8935` | Hologram Global-2 (G2) | `hologram` |
+  | `894642` | Hologram Global-3 (G3) | `hologram` |
+  | anything else, or ICCID not read | unknown | empty APN: the network assigns one (visible in `AT+CGCONTRDP`) |
+
+  `auto` is the default only for fresh installs or configs with no saved APN. A repeater that already saved an APN (including the old default `hologram`) keeps it. `set lte.apn <preset|apn>` is always manual and wins; `set lte.apn auto` (or a blank value) returns to auto. The USB `lte status` dump adds a line `apn: <apn>  src=manual|iccid|network  set=<saved>`; with `src=network` it shows the APN the network assigned, taken from the `CGCONTRDP` reply that DNS already fetches (no extra AT command, DNS handling unchanged). The HTTPS fallback check-in carries a compact `"apn":"<source>"` on the first successful check-in after boot and whenever the source changes. The UDP check-in does not carry it yet: the UDP bridge rejects unknown tagged fields, so adding one needs a bridge update first.
+- **Multi-delta LTE OTA (folded in from `multi-delta-ota`):** a repeater can now choose a delta patch for its own running image from several bases. The release pipeline publishes a second manifest, `rak-lte.v2.manifest`, next to the legacy `rak-lte.manifest`. It repeats the legacy manifest and adds up to three extra delta entries, `d2_*`, `d3_*` and `d4_*` (at most 4 deltas in total). Each extra entry is signed separately (`d<n>_sig=`) over `rak-lte-ota-delta-v2`, which binds the entry index, the base size and SHA-256, the patch size and SHA-256, and the locator. `d<n>_url` is a bare `.delta` file name, resolved next to the manifest, or a full https URL.
 - The new firmware requests `rak-lte.v2.manifest` from the same channel folder (or next to a custom `lte.ota.url` that ends in `/rak-lte.manifest`). If that file is missing or fails to download, parse or verify, it falls back to the legacy `rak-lte.manifest`. It hashes the running image against each candidate base, uses the first entry whose base matches and whose signature verifies, and otherwise downloads the full signed `.bin`. `lte update status` still reports `delta <patch>B`, `full`, or `full (fb: <reason>)` (`base mismatch`, `delta sig`).
 - The manifest size limit for this firmware is raised from 1024 to 2048 bytes. The shared response and scratch buffers already hold that much, so no buffer grows.
 - **Legacy compatibility:** firmware up to and including 1.0.1 rejects a manifest of 1025 bytes or more and reads only the legacy `delta_*` block. Those units keep fetching `rak-lte.manifest`, which stays under 1025 bytes and keeps the same format. On the stable channel its legacy delta is aimed at the latest stable release; on the beta channel it is aimed at the previous published release.
 - **Pipeline:** `tools/rak-lte/delta-bases.py` picks the delta bases. The default is the previous published release plus the latest stable, deduplicated, and the `delta_bases` workflow input can override it. `make-ota-manifest.py` gains `--extra-delta PATCH,BASE,URL_OR_FILE` and `--v2-out`, signs each extra entry, refuses a legacy manifest of 1025 bytes or more, and drops trailing extra entries if the v2 manifest would exceed 2048 bytes. `--verify` also checks the extra entry signatures. Signing stays in GitHub Actions. The rolling `beta` and `stable` releases also get `rak-lte.v2.manifest`.
 - Published `v1.0.1` and the current rolling manifests are unchanged. Multi-delta support starts with the next firmware release, and repeaters get it only after they install that firmware.
+
+### Fixed
+- **`1nce` APN preset:** `set lte.apn 1nce` now maps to `sensor.net` (1NCE Platform 2.0 default) instead of `iot.1nce.net`. A repeater that already saved `iot.1nce.net` keeps it until changed.
+
+### Changed
+- **SIM diagnostic check-in fields once per problem:** `qi`, `ag`/`ago`, `sf` and `fl`/`flap` are sent while a SIM problem is open (CME 13/14 episode, or SIM not ready / not inserted / PIN / PUK) and once more on the first successful check-in after it clears. Later check-ins on the same boot leave them out until a new SIM problem happens. This applies to both the UDP check-in and the HTTPS fallback, including UDP full resyncs.
 
 ## [1.0.1] - 2026-12-25 (Stable 2, seq 3955)
 

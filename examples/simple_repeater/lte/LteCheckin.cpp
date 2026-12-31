@@ -18,6 +18,7 @@
 #include "TlsSock.h"
 #include "UdpProto.h"
 #include "CliParse.h"
+#include "ApnAuto.h"
 #include "LteCliTable.h"
 #include "SensorRead.h"
 #include <nrf.h>
@@ -189,6 +190,23 @@ static char gId[40];
 static char gToken[88];
 static char gEnroll[68];
 static char gApn[64];
+// beta.3 APN auto-detect. gApn is the saved setting ("auto"/blank = detect from the ICCID prefix).
+// gSessApn / the effective APN is what QICSGP is given. gNetApn is the APN the network assigned,
+// read from the CGCONTRDP reply DNS already fetches (display only).
+static char gEffApn[64];
+static LteApnSrc gApnSrc = LTE_APN_MANUAL;
+static char gNetApn[48];
+static char gApnFlagSent[12];   // source last reported in a successful check-in ("" = none this boot)
+static char gApnFlagCand[12];
+// beta.3: SIM diagnostic fields (qi, ag, sf, fl) go out only while a SIM problem is open and once
+// more on the first successful check-in after it clears. Later check-ins leave them out until a
+// new SIM problem. Episodes are counted by gTrack.failCount (CME 13/14) plus SIM-not-ready states.
+static uint16_t gSimDiagSeenFails = 0;   // failCount at the last successful check-in
+static bool gSimDiagWasBad = false;      // SIM not ready at the last successful check-in
+static bool gSimDiagPendClear = false;   // a problem happened; the after-clear report is still owed
+static bool gSimDiagCandPend = false;
+static uint16_t gSimDiagCandFails = 0;
+static bool gSimDiagCandBad = false;
 static LteLocPolicy gLocPol = LteLocPolicy::Precise;
 static char gIccid[24];
 static bool gDoEnroll = false;
@@ -1635,13 +1653,75 @@ static void hostFromUrl(const char* url) {
   if (sl) *sl = 0;
 }
 
+static bool simDiagBadNow() {
+  const char* st = gSnap.state;
+  if (!st || !st[0]) return false;
+  return strcmp(st, "ready") != 0 && strcmp(st, "unknown") != 0;
+}
+
+// Decide whether this check-in carries the SIM diagnostic fields, and remember what a
+// successful send would commit.
+static bool simDiagDue() {
+  snapFromSession();
+  const bool bad = simDiagBadNow() || gTrack.failOpen || gTrack.flap;
+  bool pend = gSimDiagPendClear;
+  if (gTrack.failCount > gSimDiagSeenFails) pend = true;   // new CME 13/14 episode
+  if (bad && !gSimDiagWasBad) pend = true;                 // SIM went not ready / missing / PIN
+  const bool due = bad || pend;
+  gSimDiagCandPend = bad ? true : false;  // still open: the after-clear report is still owed
+  gSimDiagCandFails = gTrack.failCount;
+  gSimDiagCandBad = simDiagBadNow();
+  return due;
+}
+
+static void simDiagCommit() {
+  gSimDiagPendClear = gSimDiagCandPend;
+  gSimDiagSeenFails = gSimDiagCandFails;
+  gSimDiagWasBad = gSimDiagCandBad;
+}
+
+// USB-only line for "lte status": the APN in use, where it came from, and the saved setting.
+static const char* effApn();
+static void printApnStatus() {
+  const char* apn = effApn();
+  Serial.print("  apn: ");
+  if (gApnSrc == LTE_APN_NETWORK) {
+    Serial.print(gNetApn[0] ? gNetApn : "(network-assigned)");
+  } else {
+    Serial.print(apn[0] ? apn : "(empty)");
+  }
+  Serial.print("  src=");
+  Serial.print(lteApnSrcName(gApnSrc));
+  Serial.print("  set=");
+  Serial.println(gApn[0] ? gApn : "(unset)");
+}
+
+
+// APN to configure now, from the saved setting and the cached ICCID.
+static const char* effApn() {
+  gApnSrc = lteApnResolve(gApn, gIccid, gEffApn, sizeof(gEffApn));
+  return gEffApn;
+}
+
+// Source flag for the check-in: "manual", "iccid" or "network".
+static const char* apnSrcFlag() {
+  effApn();
+  return lteApnSrcName(gApnSrc);
+}
+
+// True when the compact apn=<source> flag should go in this check-in: first successful
+// check-in after boot, or the source changed since the last reported one.
+static bool apnFlagDue() {
+  return gApnFlagSent[0] == 0 || strcmp(gApnFlagSent, apnSrcFlag()) != 0;
+}
+
 static void copySess() {
   copyClip(gSessUrl, sizeof(gSessUrl), gUrl);
   size_t n = strlen(gSessUrl);
   if (n > 9 && gSessUrl[n - 1] == '/') gSessUrl[n - 1] = 0;
   copyClip(gSessId, sizeof(gSessId), gId);
   copyClip(gSessToken, sizeof(gSessToken), gToken);
-  copyClip(gSessApn, sizeof(gSessApn), gApn);
+  copyClip(gSessApn, sizeof(gSessApn), effApn());
   hostFromUrl(gSessUrl);
 }
 
@@ -2074,19 +2154,22 @@ static bool buildStatusJson() {
         copyClip(gV2Cand.qd, sizeof(gV2Cand.qd), qd);
       }
     }
-    if (gSnap.qini >= 0 && (full || gSnap.qini != gV2Sent.qi)) {
+    const bool simDiag = simDiagDue();
+    if (simDiag && gSnap.qini >= 0 && (full || gSnap.qini != gV2Sent.qi)) {
       snprintf(num, sizeof(num), ",\"qi\":%d", gSnap.qini);
       if (!jbAdd(gJson, sizeof(gJson), &u, num)) return false;
       gV2Cand.qi = gSnap.qini;
     }
     uint32_t nowMs = millis();
-    if (gTrack.lastReadyMs && nowMs >= gTrack.lastReadyMs) {
+    if (simDiag && gTrack.lastReadyMs && nowMs >= gTrack.lastReadyMs) {
       snprintf(num, sizeof(num), ",\"ag\":%lu", (unsigned long)((nowMs - gTrack.lastReadyMs) / 1000UL));
       if (!jbAdd(gJson, sizeof(gJson), &u, num)) return false;
     }
-    snprintf(num, sizeof(num), ",\"sf\":%u", (unsigned)gTrack.failCount);
-    if (!jbAdd(gJson, sizeof(gJson), &u, num)) return false;
-    if (gTrack.flap && gTrack.cme >= 0) {
+    if (simDiag) {
+      snprintf(num, sizeof(num), ",\"sf\":%u", (unsigned)gTrack.failCount);
+      if (!jbAdd(gJson, sizeof(gJson), &u, num)) return false;
+    }
+    if (simDiag && gTrack.flap && gTrack.cme >= 0) {
       snprintf(num, sizeof(num), ",\"fl\":%d", gTrack.cme);
       if (!jbAdd(gJson, sizeof(gJson), &u, num)) return false;
     }
@@ -2209,6 +2292,13 @@ static bool buildStatusJson() {
         copyClip(gV2Cand.iccid, sizeof(gV2Cand.iccid), gIccid);
       }
     }
+  }
+  // beta.3: compact APN source flag, first successful check-in after boot or when it changed.
+  gApnFlagCand[0] = 0;
+  if (apnFlagDue()) {
+    char extra[24];
+    snprintf(extra, sizeof(extra), ",\"apn\":\"%s\"", apnSrcFlag());
+    if (jbAdd(gJson, sizeof(gJson), &u, extra)) copyClip(gApnFlagCand, sizeof(gApnFlagCand), apnSrcFlag());
   }
   if (!jbAdd(gJson, sizeof(gJson), &u, "}")) return false;
   return jsonShapeOk(gJson);
@@ -2744,15 +2834,16 @@ static int buildUdpCheckin(uint8_t* out, size_t cap) {
         if (udpCiPutStr(&e, 17, qd, 12)) copyClip(gV2Cand.qd, sizeof(gV2Cand.qd), qd);
       }
     }
-    if (gSnap.qini >= 0 && (!gV2Sent.bootSent || gSnap.qini != gV2Sent.qi)) {
+    const bool simDiag = simDiagDue();
+    if (simDiag && gSnap.qini >= 0 && (!gV2Sent.bootSent || gSnap.qini != gV2Sent.qi)) {
       if (udpCiPutI16(&e, 18, (int16_t)gSnap.qini)) gV2Cand.qi = gSnap.qini;
     }
     uint32_t nowMs = millis();
-    if (full && gTrack.lastReadyMs && nowMs >= gTrack.lastReadyMs) {
+    if (simDiag && gTrack.lastReadyMs && nowMs >= gTrack.lastReadyMs) {
       udpCiPutU32(&e, 19, (uint32_t)((nowMs - gTrack.lastReadyMs) / 1000UL));
     }
-    if (full || gTrack.failCount > 0) udpCiPutU16(&e, 20, (uint16_t)gTrack.failCount);
-    if (gTrack.flap && gTrack.cme >= 0) udpCiPutI16(&e, 21, (int16_t)gTrack.cme);
+    if (simDiag) udpCiPutU16(&e, 20, (uint16_t)gTrack.failCount);
+    if (simDiag && gTrack.flap && gTrack.cme >= 0) udpCiPutI16(&e, 21, (int16_t)gTrack.cme);
   }
 
   // Bit 22..29: location (full resync or when changed)
@@ -3025,6 +3116,8 @@ static void advanceHttpJob(bool ok) {
     if (ok) {
       gV2Sent = gV2Cand;
       gV2Sent.bootSent = true;
+      simDiagCommit();
+      if (gApnFlagCand[0]) copyClip(gApnFlagSent, sizeof(gApnFlagSent), gApnFlagCand);
       if (gSkipPhase2) {
         gHttpIndex = 0;
         gHttpPhase = (gAckN > 0 || gUserAtN > 0) ? 3 : 4;
@@ -3962,6 +4055,7 @@ static void startCheckinStep() {
       // examples start with AT+QIDEACT=1. Drop it, then configure and activate fresh.
       issue("AT+QIDEACT=1", 40000);
     } else {
+      copyClip(gSessApn, sizeof(gSessApn), effApn());  // ICCID may have been read since copySess()
       snprintf(gCmd, sizeof(gCmd), "AT+QICSGP=1,1,\"%s\",\"\",\"\",0", gSessApn);
       issue(gCmd, 8000);
     }
@@ -4114,6 +4208,7 @@ static void onCheckin(BG77Modem::Status st) {
     bool active = probed && lteCtxActiveText(gModem.response());
     uint32_t now = millis();
     uint16_t seqNow = gModem.pdpDeactSeq();
+    copyClip(gSessApn, sizeof(gSessApn), effApn());  // beta.3: ICCID may be known now
     if (lteCheckinStartReusesCtx(active, gCtxGoodValid, gCtxGoodMs, now, gCtxUpSeq, seqNow,
                                  strcmp(gCtxApn, gSessApn) == 0)) {
       Serial.print("lte pdp: keeping context (good ");
@@ -4292,7 +4387,7 @@ static void startPushStep() {
     return;
   }
   if (gPushStep == kPushGp) {
-    snprintf(gCmd, sizeof(gCmd), "AT+QICSGP=1,1,\"%s\",\"\",\"\",0", gApn);
+    snprintf(gCmd, sizeof(gCmd), "AT+QICSGP=1,1,\"%s\",\"\",\"\",0", effApn());
     if (!issue(gCmd, 8000)) {
       gPushRetry = millis() + 30000UL;
       pushToIdle();
@@ -6175,6 +6270,7 @@ static void printLteStatus() {
   Serial.println(enrollStateWord());
   Serial.print("  loc: ");
   Serial.println(lteLocName(gLocPol));
+  printApnStatus();
   Serial.print("  last: ");
   if (gLastResult[0]) {
     Serial.print(gLastResult);
@@ -6882,7 +6978,8 @@ bool lteCheckinHandleCli(char* command, char* reply, bool remote, bool adminAuth
 
 #if defined(LTE_OTA) && LTE_OTA
 BG77Modem& lteBridgeModem() { return gModem; }
-const char* lteBridgeApn() { return gApn; }
+const char* lteBridgeApn() { return effApn(); }
+void lteBridgeNoteNetApn(const char* resp) { lteParseContRdpApn(resp, gNetApn, sizeof(gNetApn)); }
 uint16_t lteBridgeBattMv() { return gLastMv; }
 uint16_t lteBridgeForceBatt(mesh::MainBoard* board) {
   gLastVsample = 0;

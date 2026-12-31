@@ -62,11 +62,13 @@ inline bool cliEqNoCase(const char* a, const char* b) {
   return *a == 0 && *b == 0;
 }
 
-// Resolve short APN preset names (1nce -> iot.1nce.net, simbase -> simbase,
-// hologram -> hologram). Full APN strings, custom APNs, and blank pass through unchanged.
+// Resolve short APN preset names (1nce -> sensor.net, simbase -> simbase,
+// hologram -> hologram, auto -> auto). Full APN strings, custom APNs, and blank pass through unchanged.
+// "auto" (or blank) lets the firmware pick the APN from the SIM ICCID prefix (ApnAuto.h).
 inline const char* lteResolveApnPreset(const char* apn) {
   if (!apn || !*apn) return apn;
-  if (cliEqNoCase(apn, "1nce")) return "iot.1nce.net";
+  if (cliEqNoCase(apn, "1nce")) return "sensor.net";
+  if (cliEqNoCase(apn, "auto")) return "auto";
   if (cliEqNoCase(apn, "simbase")) return "simbase";
   if (cliEqNoCase(apn, "hologram")) return "hologram";
   return apn;

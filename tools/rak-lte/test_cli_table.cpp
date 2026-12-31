@@ -167,8 +167,8 @@ int main() {
   expect("help page 2 get url", std::strstr(lteCliHelpPage2(), "get lte.url") != nullptr &&
                                     std::strstr(lteCliHelpPage2(), "set/get lte.url") == nullptr);
 
-  expect("apn preset 1nce", std::strcmp(lteResolveApnPreset("1nce"), "iot.1nce.net") == 0);
-  expect("apn preset 1NCE case", std::strcmp(lteResolveApnPreset("1NCE"), "iot.1nce.net") == 0);
+  expect("apn preset 1nce", std::strcmp(lteResolveApnPreset("1nce"), "sensor.net") == 0);
+  expect("apn preset 1NCE case", std::strcmp(lteResolveApnPreset("1NCE"), "sensor.net") == 0);
   expect("apn preset simbase", std::strcmp(lteResolveApnPreset("simbase"), "simbase") == 0);
   expect("apn preset hologram", std::strcmp(lteResolveApnPreset("hologram"), "hologram") == 0);
   expect("apn full string passthrough", std::strcmp(lteResolveApnPreset("iot.1nce.net"), "iot.1nce.net") == 0);

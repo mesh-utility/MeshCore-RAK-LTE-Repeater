@@ -1,5 +1,7 @@
 #include "TlsSock.h"
 
+extern void lteBridgeNoteNetApn(const char* resp);
+
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -323,6 +325,7 @@ bool networkDns(char* d1, size_t c1, char* d2, size_t c2, uint32_t ms = 8000UL) 
   d1[0] = d2[0] = 0;
   if (at("AT+CGCONTRDP=1", ms) != St::Ok) return false;
   lteParseContRdpDns(gM->response(), d1, c1, d2, c2);
+  lteBridgeNoteNetApn(gM->response());  // beta.3: remember the network APN for lte status (display only)
   return d1[0] != 0;
 }
 
