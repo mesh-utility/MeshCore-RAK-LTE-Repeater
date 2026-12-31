@@ -6,8 +6,9 @@
 // APN auto-detect (1.0.1-beta.3).
 //
 // lte.apn "auto" (the default for fresh installs) or unset/blank means: pick the APN from the
-// SIM's ICCID issuer prefix. Any other saved value is a manual APN and always wins.
-// Devices that already saved an APN (for example the old default "hologram") keep it.
+// SIM's ICCID issuer prefix. A saved value equal to the old default "hologram" is also treated
+// as auto; a Hologram SIM still gets "hologram" from the table. Any other saved value is a manual
+// APN and always wins.
 //
 // Prefix table (ICCID = 89 + issuer; BG77 AT+QCCID returns 20 digits incl. the Luhn digit):
 //   898822  1NCE (issuer 228)          -> sensor.net
@@ -32,6 +33,7 @@ static const LteApnPrefix kLteApnPrefixes[] = {
 
 inline bool lteApnIsAuto(const char* saved) {
   if (!saved || !saved[0]) return true;
+  if (strcmp(saved, "hologram") == 0) return true;  // old default
   const char* a = "auto";
   for (size_t i = 0;; i++) {
     char c = saved[i];

@@ -16,7 +16,12 @@ int main() {
   char out[64];
   expect("auto word", lteApnIsAuto("auto") && lteApnIsAuto("AUTO") && lteApnIsAuto("Auto"));
   expect("unset is auto", lteApnIsAuto("") && lteApnIsAuto(nullptr));
-  expect("saved hologram is manual", !lteApnIsAuto("hologram"));
+  expect("saved old default hologram is auto", lteApnIsAuto("hologram"));
+  expect("saved hologram + 1nce -> sensor.net", lteApnResolve("hologram", "8988220000000000001", out, sizeof(out)) == LTE_APN_ICCID && strcmp(out, "sensor.net") == 0);
+  expect("saved hologram + hologram SIM -> hologram", lteApnResolve("hologram", "8946420000000000001", out, sizeof(out)) == LTE_APN_ICCID && strcmp(out, "hologram") == 0);
+  expect("saved hologram + unknown -> network", lteApnResolve("hologram", "8901260000000000001", out, sizeof(out)) == LTE_APN_NETWORK && out[0] == 0);
+  expect("saved other APN stays manual", lteApnResolve("simbase", "8988220000000000001", out, sizeof(out)) == LTE_APN_MANUAL && strcmp(out, "simbase") == 0);
+  expect("similar saved APN stays manual", lteApnResolve("hologram.custom", "8988220000000000001", out, sizeof(out)) == LTE_APN_MANUAL && strcmp(out, "hologram.custom") == 0);
   expect("saved sensor.net is manual", !lteApnIsAuto("sensor.net"));
 
   expect("1nce 898822", strcmp(lteApnForIccid("8988220000000000001"), "sensor.net") == 0);
@@ -32,7 +37,7 @@ int main() {
   expect("unset + hologram -> iccid", lteApnResolve("", "8946420000000000001", out, sizeof(out)) == LTE_APN_ICCID && strcmp(out, "hologram") == 0);
   expect("auto + unknown -> network", lteApnResolve("auto", "8901260000000000001", out, sizeof(out)) == LTE_APN_NETWORK && out[0] == 0);
   expect("auto + no iccid -> network", lteApnResolve("auto", "", out, sizeof(out)) == LTE_APN_NETWORK && out[0] == 0);
-  expect("manual wins over iccid", lteApnResolve("hologram", "8988220000000000001", out, sizeof(out)) == LTE_APN_MANUAL && strcmp(out, "hologram") == 0);
+  expect("manual wins over iccid", lteApnResolve("custom.iot.apn", "8988220000000000001", out, sizeof(out)) == LTE_APN_MANUAL && strcmp(out, "custom.iot.apn") == 0);
   expect("manual custom", lteApnResolve("iot.1nce.net", "8946420000000000001", out, sizeof(out)) == LTE_APN_MANUAL && strcmp(out, "iot.1nce.net") == 0);
   expect("source names", strcmp(lteApnSrcName(LTE_APN_MANUAL), "manual") == 0 && strcmp(lteApnSrcName(LTE_APN_ICCID), "iccid") == 0 && strcmp(lteApnSrcName(LTE_APN_NETWORK), "network") == 0);
 
